@@ -4,22 +4,42 @@
 //! record their layout as they paint; the mouse handlers on the transcript
 //! turn pointer positions into (segment, byte offset) ends.
 use gpui::*;
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    rc::Rc,
+};
 
 /// A segment's place in the transcript: its block, then its order inside it.
 pub type Key = (usize, usize);
 /// One end of a selection: a segment and a byte offset into its text.
 pub type Point2 = (Key, usize);
 
-struct Segment {
+/// Text that belongs to the transcript independently of whether its row is
+/// currently mounted by the virtual list. This is the source of truth for
+/// copying and finding.
+#[derive(Clone)]
+struct LogicalSegment {
+    text: SharedString,
+}
+
+/// Geometry exists only while GPUI has painted a segment. Keeping it separate
+/// from `LogicalSegment` is what makes an off-screen result searchable without
+/// retaining stale bounds after a list row is recycled.
+struct PaintedSegment {
     layout: TextLayout,
     bounds: Bounds<Pixels>,
-    text: SharedString,
 }
 
 #[derive(Default)]
 pub struct Selection {
-    segments: BTreeMap<Key, Segment>,
+    logical: BTreeMap<Key, LogicalSegment>,
+    painted: BTreeMap<Key, PaintedSegment>,
+    /// Source snapshots for the currently selected virtual transcript. This
+    /// makes an append cheap: unchanged historic blocks need no Markdown pass.
+    transcript_thread: Option<usize>,
+    transcript_sources: BTreeMap<usize, String>,
     anchor: Option<Point2>,
     head: Option<Point2>,
     pub dragging: bool,
@@ -37,6 +57,9 @@ pub struct Selection {
 pub struct Reveal {
     pub block: usize,
     pub nth: usize,
+    /// An exact current-find target, when navigation already knows the key.
+    /// Search-result cards only have `block`/`nth` and leave this empty.
+    pub key: Option<Key>,
     pub needle: String,
     pub frames: u8,
 }
@@ -78,9 +101,125 @@ impl Selection {
         self.head = None;
         self.dragging = false;
     }
-    /// Forget where segments were drawn; each paints itself back in.
+    /// Forget all data for non-transcript users. Code and diff panes share this
+    /// type and expect their next paint to be the complete source of truth.
     pub fn forget_layout(&mut self) {
-        self.segments.clear();
+        self.logical.clear();
+        self.painted.clear();
+        self.transcript_thread = None;
+        self.transcript_sources.clear();
+    }
+
+    /// Forget only transient geometry at the start of a virtual transcript
+    /// frame. Its logical text is refreshed when block data changes, not while
+    /// wheel scrolling mounts and unmounts rows.
+    pub fn begin_virtual_frame(&mut self) {
+        self.painted.clear();
+    }
+
+    /// Begin an incremental sync of selectable transcript blocks. A thread
+    /// switch invalidates text identity, but leaves a pending global-search
+    /// reveal intact so it can resolve against the newly indexed thread.
+    pub fn begin_transcript_sync(&mut self, thread: usize) {
+        if self.transcript_thread == Some(thread) {
+            return;
+        }
+        self.transcript_thread = Some(thread);
+        self.transcript_sources.clear();
+        self.logical.clear();
+        self.painted.clear();
+        self.clear();
+        self.flash = None;
+        if let Some(find) = self.find.as_mut() {
+            find.current = None;
+        }
+    }
+
+    /// Whether a block's renderer source is unchanged since the prior sync.
+    pub fn transcript_source_matches(&self, block: usize, source: &str) -> bool {
+        self.transcript_sources
+            .get(&block)
+            .is_some_and(|previous| previous == source)
+    }
+
+    /// Compare a sign-in command to its renderer source without allocating the
+    /// fenced Markdown wrapper on every ordinary transcript frame.
+    pub fn transcript_fenced_source_matches(&self, block: usize, command: &str) -> bool {
+        self.transcript_sources.get(&block).is_some_and(|previous| {
+            previous
+                .strip_prefix("```sh\n")
+                .and_then(|source| source.strip_suffix("\n```"))
+                == Some(command)
+        })
+    }
+
+    /// Replace exactly one transcript block after its Markdown segments were
+    /// recomputed. The caller must only invoke this for changed/new source.
+    pub fn update_transcript_block(
+        &mut self,
+        block: usize,
+        source: String,
+        segments: Vec<SharedString>,
+    ) {
+        let replaced = self.transcript_sources.insert(block, source).is_some();
+        if replaced {
+            let keys: Vec<_> = self
+                .logical
+                .range((block, 0)..=(block, usize::MAX))
+                .map(|(key, _)| *key)
+                .collect();
+            for key in keys {
+                self.logical.remove(&key);
+                self.painted.remove(&key);
+            }
+        }
+        self.logical.extend(
+            segments
+                .into_iter()
+                .enumerate()
+                .map(|(segment, text)| ((block, segment), LogicalSegment { text })),
+        );
+        self.invalidate_for_blocks(std::iter::once(block));
+    }
+
+    /// Drop blocks that disappeared from rows because a fold changed or the
+    /// underlying thread shrank. This preserves selections in untouched rows.
+    pub fn finish_transcript_sync(&mut self, shown: &BTreeSet<usize>) {
+        let removed: Vec<_> = self
+            .transcript_sources
+            .keys()
+            .copied()
+            .filter(|block| !shown.contains(block))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        self.transcript_sources
+            .retain(|block, _| shown.contains(block));
+        self.logical.retain(|(block, _), _| shown.contains(block));
+        self.painted.retain(|(block, _), _| shown.contains(block));
+        self.invalidate_for_blocks(removed);
+    }
+
+    fn invalidate_for_blocks(&mut self, blocks: impl IntoIterator<Item = usize>) {
+        let blocks: BTreeSet<_> = blocks.into_iter().collect();
+        if self.anchor.is_some_and(|(key, _)| blocks.contains(&key.0))
+            || self.head.is_some_and(|(key, _)| blocks.contains(&key.0))
+        {
+            self.clear();
+        }
+        let current = self.find.as_ref().and_then(|find| {
+            find.current.filter(|(key, offset)| {
+                self.logical.get(key).is_some_and(|segment| {
+                    super::search::find(&segment.text, &find.needle)
+                        .into_iter()
+                        .any(|range| range.start == *offset)
+                })
+            })
+        });
+        if let Some(find) = self.find.as_mut() {
+            find.current = current;
+        }
     }
     fn ordered(&self) -> Option<(Point2, Point2)> {
         let (a, b) = (self.anchor?, self.head?);
@@ -107,7 +246,7 @@ impl Selection {
     pub fn text(&self) -> Option<String> {
         let (start, end) = self.ordered().filter(|(a, b)| a != b)?;
         let mut parts = Vec::new();
-        for (key, segment) in self.segments.range(start.0..=end.0) {
+        for (key, segment) in self.logical.range(start.0..=end.0) {
             if let Some(range) = self.range(*key, segment.text.len()) {
                 parts.push(segment.text.get(range).unwrap_or_default().to_string());
             } else if start.0 < *key && *key < end.0 {
@@ -117,30 +256,49 @@ impl Selection {
         Some(parts.join("\n"))
     }
 
-    /// Every match of the find bar's needle, in reading order, as of the last paint.
+    /// Every match of the find bar's needle, in full transcript reading order.
     /// The segment a pending reveal points at, once it has been drawn: the
     /// block's `nth` segment holding the needle, else its last such, else its first.
     pub fn revealed(&self, reveal: &Reveal) -> Option<Key> {
-        let mut block = self.segments.range((reveal.block, 0)..=(reveal.block, usize::MAX)).peekable();
+        if let Some(key) = reveal.key {
+            return self.logical.contains_key(&key).then_some(key);
+        }
+        let mut block = self
+            .logical
+            .range((reveal.block, 0)..=(reveal.block, usize::MAX))
+            .peekable();
         let first = *block.peek()?.0;
         let holding: Vec<Key> = block.filter(|(_, s)| !super::search::find(&s.text, &reveal.needle).is_empty()).map(|(k, _)| *k).collect();
         Some(holding.get(reveal.nth).or(holding.last()).copied().unwrap_or(first))
     }
     /// Where a segment was drawn.
     pub fn bounds(&self, key: Key) -> Option<Bounds<Pixels>> {
-        self.segments.get(&key).map(|s| s.bounds)
+        self.painted.get(&key).map(|s| s.bounds)
+    }
+    /// Top edge of a block's first drawn segment.
+    pub fn block_top(&self, block: usize) -> Option<Pixels> {
+        self.painted
+            .range((block, 0)..)
+            .find(|(k, _)| k.0 == block)
+            .map(|(_, s)| s.bounds.top())
     }
     pub fn matches(&self) -> Vec<(Key, Range<usize>)> {
         let Some(find) = &self.find else { return Vec::new() };
-        self.segments
+        self.logical
             .iter()
             .flat_map(|(key, segment)| super::search::find(&segment.text, &find.needle).into_iter().map(move |r| (*key, r)))
             .collect()
     }
     /// Where a match starts on screen as of the last paint, and its line's height.
     pub fn position(&self, (key, offset): Point2) -> Option<(Point<Pixels>, Pixels)> {
-        let segment = self.segments.get(&key)?;
-        Some((segment.layout.position_for_index(offset.min(segment.text.len()))?, segment.layout.line_height()))
+        let segment = self.painted.get(&key)?;
+        let text = self.logical.get(&key)?;
+        Some((
+            segment
+                .layout
+                .position_for_index(offset.min(text.text.len()))?,
+            segment.layout.line_height(),
+        ))
     }
 
     /// Where the selection starts and ends on screen, as of the last paint: the
@@ -151,8 +309,14 @@ impl Selection {
             return (None, None);
         };
         let at = |(key, offset): Point2| {
-            let segment = self.segments.get(&key)?;
-            Some((segment.layout.position_for_index(offset.min(segment.text.len()))?, segment.layout.line_height()))
+            let segment = self.painted.get(&key)?;
+            let text = self.logical.get(&key)?;
+            Some((
+                segment
+                    .layout
+                    .position_for_index(offset.min(text.text.len()))?,
+                segment.layout.line_height(),
+            ))
         };
         (at(start).map(|(p, _)| p), at(end).map(|(p, line)| point(p.x, p.y + line)))
     }
@@ -161,17 +325,32 @@ impl Selection {
     /// finds nothing; otherwise the nearest text before the pointer is used, so
     /// a drag past the edge of a paragraph still selects to its end.
     fn hit(&self, position: Point<Pixels>, strict: bool) -> Option<Point2> {
-        if let Some((key, segment)) = self.segments.iter().find(|(_, s)| s.bounds.contains(&position)) {
-            return Some((*key, offset(segment, position)));
+        if let Some((key, segment)) = self
+            .painted
+            .iter()
+            .find(|(_, s)| s.bounds.contains(&position))
+        {
+            return Some((
+                *key,
+                offset(segment, position, self.logical.get(key)?.text.len()),
+            ));
         }
         if strict {
             return None;
         }
-        let before = self.segments.iter().rfind(|(_, s)| s.bounds.top() <= position.y);
+        let before = self
+            .painted
+            .iter()
+            .rfind(|(_, s)| s.bounds.top() <= position.y);
         match before {
-            Some((key, segment)) if position.y > segment.bounds.bottom() => Some((*key, segment.text.len())),
-            Some((key, segment)) => Some((*key, offset(segment, position))),
-            None => self.segments.iter().next().map(|(key, _)| (*key, 0)),
+            Some((key, segment)) if position.y > segment.bounds.bottom() => {
+                Some((*key, self.logical.get(key)?.text.len()))
+            }
+            Some((key, segment)) => Some((
+                *key,
+                offset(segment, position, self.logical.get(key)?.text.len()),
+            )),
+            None => self.painted.iter().next().map(|(key, _)| (*key, 0)),
         }
     }
     /// Start a selection where the mouse went down: a click places it, a double
@@ -187,7 +366,7 @@ impl Selection {
             self.clear();
             return false;
         };
-        let text = self.segments[&key].text.clone();
+        let text = self.logical[&key].text.clone();
         let (from, to) = match clicks {
             2 => word(&text, at),
             n if n >= 3 => (0, text.len()),
@@ -215,9 +394,9 @@ impl Selection {
     }
 }
 
-fn offset(segment: &Segment, position: Point<Pixels>) -> usize {
+fn offset(segment: &PaintedSegment, position: Point<Pixels>, len: usize) -> usize {
     match segment.layout.index_for_position(position) {
-        Ok(i) | Err(i) => i.min(segment.text.len()),
+        Ok(i) | Err(i) => i.min(len),
     }
 }
 
@@ -286,7 +465,36 @@ impl Element for Selectable {
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), hitbox: &mut Hitbox, window: &mut Window, cx: &mut App) {
         let (range, found, flash) = {
             let mut state = self.state.borrow_mut();
-            state.segments.insert(self.key, Segment { layout: self.layout.clone(), bounds, text: self.text.clone() });
+            // A mounted virtual row supplies only geometry: transcript
+            // membership is pre-indexed. Non-virtual code/diff panes retain
+            // their established paint-as-source behavior after `forget_layout`.
+            match state.logical.get(&self.key) {
+                Some(segment) if segment.text == self.text => {
+                    state.painted.insert(
+                        self.key,
+                        PaintedSegment {
+                            layout: self.layout.clone(),
+                            bounds,
+                        },
+                    );
+                }
+                None => {
+                    state.logical.insert(
+                        self.key,
+                        LogicalSegment {
+                            text: self.text.clone(),
+                        },
+                    );
+                    state.painted.insert(
+                        self.key,
+                        PaintedSegment {
+                            layout: self.layout.clone(),
+                            bounds,
+                        },
+                    );
+                }
+                Some(_) => {}
+            }
             if state.flash.as_ref().is_some_and(|f| f.strength() <= 0.) {
                 state.flash = None;
             }
@@ -359,12 +567,126 @@ fn highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usize>) -
 
 #[cfg(test)]
 mod tests {
-    use super::word;
+    use super::{Find, Key, Reveal, Selection};
+    use gpui::SharedString;
 
     #[test]
     fn words_stop_at_punctuation() {
-        assert_eq!(word("let foo_bar = 1;", 6), (4, 11));
-        assert_eq!(word("a = b", 2), (2, 3));
-        assert_eq!(word("héllo wörld", 8), (7, 13));
+        assert_eq!(super::word("let foo_bar = 1;", 6), (4, 11));
+        assert_eq!(super::word("a = b", 2), (2, 3));
+        assert_eq!(super::word("héllo wörld", 8), (7, 13));
+    }
+
+    #[test]
+    fn finds_and_copies_logical_segments_without_painting_them() {
+        let mut selection = Selection::default();
+        selection.begin_transcript_sync(1);
+        selection.update_transcript_block(3, "first needle".into(), vec!["first needle".into()]);
+        selection.update_transcript_block(8, "second needle".into(), vec!["second needle".into()]);
+        selection.find = Some(Find {
+            needle: "needle".into(),
+            current: None,
+            tint: Default::default(),
+            current_tint: Default::default(),
+        });
+
+        assert_eq!(
+            selection
+                .matches()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<Key>>(),
+            [(3, 0), (8, 0)]
+        );
+
+        selection.anchor = Some(((3, 0), 6));
+        selection.head = Some(((8, 0), 6));
+        assert_eq!(selection.text().as_deref(), Some("needle\nsecond"));
+    }
+
+    #[test]
+    fn replacing_text_discards_invalid_selection_and_old_matches() {
+        let mut selection = Selection::default();
+        selection.begin_transcript_sync(1);
+        selection.update_transcript_block(1, "before".into(), vec!["before".into()]);
+        selection.anchor = Some(((1, 0), 0));
+        selection.head = Some(((1, 0), 6));
+        selection.find = Some(Find {
+            needle: "before".into(),
+            current: Some(((1, 0), 0)),
+            tint: Default::default(),
+            current_tint: Default::default(),
+        });
+
+        selection.update_transcript_block(1, "after".into(), vec!["after".into()]);
+
+        assert!(selection.is_empty());
+        assert!(selection.matches().is_empty());
+    }
+
+    #[test]
+    fn deep_unpainted_match_keeps_its_exact_reveal_target() {
+        let mut selection = Selection::default();
+        selection.begin_transcript_sync(1);
+        selection.update_transcript_block(
+            12,
+            "tall row".into(),
+            (0..400)
+                .map(|segment| {
+                    let text = if segment == 317 {
+                        "A tall row's hidden needle"
+                    } else {
+                        "ordinary paragraph"
+                    };
+                    SharedString::from(text)
+                })
+                .collect(),
+        );
+        selection.find = Some(Find {
+            needle: "needle".into(),
+            current: Some(((12, 317), 20)),
+            tint: Default::default(),
+            current_tint: Default::default(),
+        });
+
+        assert_eq!(selection.matches(), vec![((12, 317), 20..26)]);
+        assert_eq!(
+            selection.revealed(&Reveal {
+                block: 12,
+                nth: 0,
+                key: Some((12, 317)),
+                needle: "needle".into(),
+                frames: 4,
+            }),
+            Some((12, 317)),
+        );
+        assert!(
+            selection.position(((12, 317), 20)).is_none(),
+            "the target is deliberately unpainted"
+        );
+    }
+
+    #[test]
+    fn transcript_source_cache_changes_only_the_edited_block() {
+        let mut selection = Selection::default();
+        selection.begin_transcript_sync(7);
+        selection.update_transcript_block(1, "first".into(), vec!["first".into()]);
+        selection.update_transcript_block(2, "second".into(), vec!["second".into()]);
+
+        assert!(selection.transcript_source_matches(1, "first"));
+        assert!(selection.transcript_source_matches(2, "second"));
+
+        selection.update_transcript_block(2, "second edited".into(), vec!["second edited".into()]);
+
+        assert!(selection.transcript_source_matches(1, "first"));
+        assert!(selection.transcript_source_matches(2, "second edited"));
+        assert_eq!(
+            selection
+                .logical
+                .iter()
+                .map(|(key, segment)| (*key, segment.text.as_ref()))
+                .collect::<Vec<_>>(),
+            [((1, 0), "first"), ((2, 0), "second edited")],
+        );
     }
 }

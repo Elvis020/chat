@@ -4,7 +4,6 @@
 use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
-use gpui_component::scroll::ScrollableElement;
 use crate::lsp::{Server, Status};
 use crate::menu::{Entry, Item};
 use std::collections::VecDeque;
@@ -185,7 +184,7 @@ impl Workspace {
         col()
             .size_full()
             .child(header)
-            .child(div().relative().flex_1().min_h_0().child(body).vertical_scrollbar(&scroll))
+            .child(div().relative().flex_1().min_h_0().child(body).slim_vertical_scrollbar(&scroll))
             .into_any_element()
     }
 
@@ -328,14 +327,14 @@ impl Workspace {
         let trigger = div()
             .id("servers-button")
             .debug_selector(|| "servers-button".into())
-            .size(px(22.))
+            .size(px(CHROME_BUTTON))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(px(7.))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
-            .child(icon(Glyph::Zap).size(px(14.)).text_color(rgb(tint)))
+            .child(icon(Glyph::Zap).size(px(CHROME_ICON)).text_color(rgb(tint)))
             .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Language servers").build(w, cx));
         Some(self.popover_trigger(SERVERS, trigger, Corner::BottomLeft, 260., None, servers_menu, cx).into_any_element())
     }

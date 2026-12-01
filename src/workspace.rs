@@ -2,6 +2,7 @@
 //! the panels around them. Views live in the submodules.
 mod chat;
 mod commands;
+mod composer_keys;
 mod dashboard;
 mod effort;
 mod file_kind;
@@ -12,17 +13,23 @@ mod media;
 mod mentions;
 mod missions;
 mod panes;
+mod points;
+mod remote;
 mod retro_mac;
 mod preferences;
+mod scrollbar;
+use scrollbar::SlimScrollableElement;
 mod search;
 mod select;
 mod side;
+mod skill_usage;
 mod symbols;
 mod lsp;
 mod servers;
 mod git_panel;
 mod syntax;
 mod terminal;
+mod transcript;
 mod usage;
 pub use terminal::init_terminal_keys;
 mod ui;
@@ -33,7 +40,7 @@ use crate::{
     agent::{self, Command, Event, Role, Setting},
     store,
     menu::{self as popover, Menu},
-    model::{Block, Project, Session, Thread, ThreadState, tilde},
+    model::{AuditHistorySummary, Block, InstructionDoc, Project, Session, SkillDoc, Thread, ThreadState, tilde},
     settings::{ActivityMode, FollowUpMode, Settings, ThreadSort},
     theme::{Palette, mono, palette},
 };
@@ -41,7 +48,7 @@ use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{input::InputState, resizable::ResizableState};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -60,9 +67,18 @@ actions!(
         NextTab,
         PreviousTab,
         Submit,
+        SteerNow,
+        SmartNewline,
+        NumberLines,
+        MovePointUp,
+        MovePointDown,
+        SelectComposerVisualUp,
+        SelectComposerVisualDown,
         ShowContext,
         ShowChanges,
         ShowFiles,
+        ShowBudget,
+        ShowSkills,
         OpenTerminal,
         OpenPreferences,
         AddToChat,
@@ -98,6 +114,12 @@ pub enum TabKind {
     GitDiff(PathBuf, bool),
     /// A shell, by the folder it started in: one per project folder.
     Terminal(PathBuf),
+    /// A one-purpose terminal that runs an agent's login command directly.
+    LoginTerminal {
+        id: usize,
+        cwd: PathBuf,
+        label: String,
+    },
     /// A language server's log, by its name and root.
     ServerLog(String, PathBuf),
 }
@@ -121,14 +143,18 @@ pub enum Side {
     Context,
     Changes,
     Files,
+    Budget,
+    Skills,
 }
 impl Side {
-    pub const ALL: [Side; 3] = [Side::Context, Side::Changes, Side::Files];
+    pub const ALL: [Side; 5] = [Side::Context, Side::Changes, Side::Files, Side::Budget, Side::Skills];
     pub fn title(self) -> &'static str {
         match self {
             Side::Context => "Context",
             Side::Changes => "Changes",
             Side::Files => "Files",
+            Side::Budget => "Budget",
+            Side::Skills => "Skills",
         }
     }
 }
@@ -146,8 +172,16 @@ struct ProjectView {
     git_repo: Option<PathBuf>,
 }
 
-/// Shells by the folder each started in, or why one couldn't start.
-type Terminals = HashMap<PathBuf, Result<Entity<terminal::TerminalView>, SharedString>>;
+/// The stable key for a terminal view. Normal terminals are shared per folder;
+/// login terminals are always new, short-lived PTYs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TerminalKey {
+    Folder(PathBuf),
+    Login(usize),
+}
+
+/// Shells by stable terminal key, or why one couldn't start.
+type Terminals = HashMap<TerminalKey, Result<Entity<terminal::TerminalView>, SharedString>>;
 
 /// A file or folder in the Files page.
 #[derive(Clone, PartialEq)]
@@ -171,6 +205,15 @@ struct FileMention {
     icon: SharedString,
 }
 
+/// A thread's live composer and its chip metadata. Keeping the input entity
+/// intact preserves its selection, scroll offset, and edit history while the
+/// user moves among threads or projects.
+struct Draft {
+    composer: Entity<InputState>,
+    composer_visual_x: Option<(Entity<InputState>, usize, Pixels)>,
+    mentions: Rc<RefCell<Vec<FileMention>>>,
+}
+
 /// Folders that are never worth walking into.
 const SKIPPED: &[&str] = &[".git", ".DS_Store", "node_modules", "target"];
 /// Agent processes kept running at once. Past this, the least recently shown
@@ -178,8 +221,48 @@ const SKIPPED: &[&str] = &[".git", ".DS_Store", "node_modules", "target"];
 const LIVE_SESSIONS: usize = 4;
 /// The tab strip's terminal button, where the folder picker opens.
 const TERMINAL_BUTTON: &str = "open-terminal";
+/// A reveal is eligible only for its first short entrance, even if its element
+/// is temporarily unmounted while the user changes tabs or threads.
+const ENTRANCE_WINDOW: Duration = Duration::from_millis(180);
 /// Files larger than this aren't opened in a tab.
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct MotionAction {
+    id: u64,
+    opened_at: Instant,
+}
+
+impl MotionAction {
+    pub(super) fn active(self) -> bool {
+        self.opened_at.elapsed() < ENTRANCE_WINDOW
+    }
+
+    pub(super) fn id(self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn started_at(self) -> Instant {
+        self.opened_at
+    }
+}
+
+#[cfg(test)]
+mod motion_action_tests {
+    use super::{ENTRANCE_WINDOW, MotionAction};
+    use std::time::Instant;
+
+    #[test]
+    fn expired_action_is_static_after_a_remount() {
+        let action = MotionAction {
+            id: 7,
+            opened_at: Instant::now() - ENTRANCE_WINDOW,
+        };
+
+        assert!(!action.active());
+        assert_eq!(action.id(), 7);
+    }
+}
 
 pub struct Workspace {
     focus: FocusHandle,
@@ -188,6 +271,10 @@ pub struct Workspace {
     window_active: bool,
     settings: Settings,
     projects: Vec<Project>,
+    /// Folder projects hidden from the sidebar during this run. They stay in
+    /// memory so running sessions and their saved threads are undisturbed; the
+    /// next settings save simply leaves them out of the configured rail.
+    hidden_projects: HashSet<PathBuf>,
     project: usize,
     thread: usize,
     next_thread: usize,
@@ -195,13 +282,21 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     next_tab: usize,
+    next_login_terminal: usize,
     /// The tab strip's scroll, and the tab it last brought into view (by id),
     /// so a newly active tab scrolls in once without fighting the wheel after.
     tabs_scroll: ScrollHandle,
     tab_in_view: std::cell::Cell<Option<usize>>,
     side: Side,
     threads_open: bool,
+    threads_exiting: bool,
+    threads_exit_generation: u64,
     side_open: bool,
+    side_exiting: bool,
+    side_exit_generation: u64,
+    /// Pointer-opened panels get a visual entrance; keyboard routes stay immediate.
+    threads_motion: Option<MotionAction>,
+    side_motion: Option<MotionAction>,
     /// Folders open in the Files page.
     expanded: HashSet<PathBuf>,
     /// Folder listings, read when a folder is opened and again whenever git
@@ -244,29 +339,45 @@ pub struct Workspace {
     /// The search under way: for which project and query.
     thread_searching: Option<(usize, String, Task<()>)>,
     composer: Entity<InputState>,
+    /// Desired x across repeated Shift-Up/Down presses. It survives short
+    /// wrapped rows and is discarded when the active selection head changes.
+    composer_visual_x: Option<(Entity<InputState>, usize, Pixels)>,
     /// Dropped files displayed as basename chips in the composer. Their paths
     /// are substituted only in the prompt sent to the agent.
     file_mentions: Rc<RefCell<Vec<FileMention>>>,
     command_index: usize,
     command_scroll: ScrollHandle,
     thread_scroll: ScrollHandle,
+    project_scroll: ScrollHandle,
     /// The right panel's page (context or files) and the Git changes list.
     side_scroll: ScrollHandle,
     git_changes_scroll: ScrollHandle,
     commands_dismissed: bool,
-    /// Empty the composer on the next render, outside the action that sent it.
-    clear_composer: bool,
-    transcript: ScrollHandle,
+    transcript: transcript::TranscriptScroll,
+    /// The shared rows currently bound to the virtual list.
+    transcript_bound_rows: RefCell<Option<Rc<Vec<chat::TranscriptRow>>>>,
+    /// Cached immutable transcript rows, prompt rail previews, and block lookup.
+    transcript_plan: RefCell<chat::TranscriptPlanCache>,
+    /// Fold disclosure changes are local UI state, outside a thread's revision.
+    transcript_summary_revision: Cell<u64>,
+    #[cfg(test)]
+    transcript_probe: Rc<RefCell<transcript::TranscriptRenderProbe>>,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
     follow: bool,
     /// While a press is down in the transcript (on its scrollbar, say), where the
     /// view sat when it began. New output waits to pin until it lifts.
     holding_transcript: Option<Pixels>,
+    smooth_scroll_generation: u64,
     thread_panels: Entity<ResizableState>,
     side_panels: Entity<ResizableState>,
     popup: Option<Entity<Menu>>,
     popup_position: Point<Pixels>,
+    /// The pointer action that opened this menu, if any. A fresh id prevents a
+    /// newly opened menu from inheriting an earlier action's settled animation.
+    popup_motion: Option<MotionAction>,
+    /// Monotonic identity for pointer-initiated surface entrances.
+    next_motion_action: u64,
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
     popup_corner: Corner,
     popup_anchor: Option<&'static str>,
@@ -275,19 +386,51 @@ pub struct Workspace {
     /// Where each popover trigger was last painted.
     anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     prefs_open: bool,
+    prefs_exiting: bool,
+    prefs_motion: bool,
+    prefs_exit_generation: u64,
     prefs_focus: FocusHandle,
     /// The settings page showing, the search across them, and the page's scroll.
     prefs_section: preferences::Section,
     prefs_search: Entity<InputState>,
+    pref_agent_name: Entity<InputState>,
+    pref_agent_command: Entity<InputState>,
+    pref_agent_args: Entity<InputState>,
     prefs_page_scroll: ScrollHandle,
     /// Installed font families, listed once when a font menu first opens.
     font_names: Rc<std::cell::OnceCell<Vec<String>>>,
     /// Instruction files found for each project (by folder; `None` for chats).
-    instructions: HashMap<Option<PathBuf>, Vec<(PathBuf, &'static str)>>,
+    instructions: HashMap<Option<PathBuf>, Vec<InstructionDoc>>,
+    /// Skills (`SKILL.md`) discovered for each project + global skill folders.
+    skills: HashMap<Option<PathBuf>, Vec<SkillDoc>>,
+    /// Whether the full available-skills catalog is expanded in the Skills tab.
+    skills_expanded: bool,
+    /// Optional, on-demand paired Codex probe. It never uses catalog estimates.
+    skill_measurement: skill_usage::MeasurementState,
+    /// Exact inputs that produced `skill_measurement`; results never cross this boundary.
+    skill_measurement_key: Option<skill_usage::MeasurementKey>,
+    /// Owning the probe lets any key change cancel an in-flight comparison.
+    skill_measurement_task: Option<Task<()>>,
+    /// Bumped for every run and settings change so stale background probes cannot publish.
+    skill_measurement_generation: u64,
+    /// When the user last copied a context audit report, for brief visual confirmation.
+    audit_copied_at: Option<Instant>,
+    /// Cross-thread context audit baseline loaded from SQLite.
+    audit_history: AuditHistorySummary,
+    /// Local `ztk` shell compression binary & hook status.
+    ztk_status: crate::ztk::ZtkStatus,
+    /// Last hook sync error when toggling `ztk`, if any.
+    ztk_error: Option<String>,
     /// Tool calls opened to show their full command and output, by thread and block.
     open_tools: HashSet<(usize, usize)>,
+    /// Pointer-opened tool details get a one-shot reveal; keyboard disclosure is instant.
+    tool_detail_motion: HashMap<(usize, usize), MotionAction>,
     /// Finished turns whose folded activity is shown, by thread and the turn's closing block.
     open_summaries: HashSet<(usize, usize)>,
+    /// Settled Ask cards expanded to show the full question & answer, by (thread, ask.id).
+    open_asks: HashSet<(usize, u64)>,
+    /// Pointer-opened activity runs get a one-shot reveal; keyboard disclosure is instant.
+    summary_detail_motion: HashMap<(usize, usize), MotionAction>,
     /// The last thought line shown in each collapsed thought block. Entries are
     /// created only after hovering, so a growing block otherwise follows its
     /// newest line automatically.
@@ -334,8 +477,12 @@ pub struct Workspace {
     servers: lsp::Servers,
     /// The reasoning effort slider is showing.
     effort_open: bool,
+    /// Whether the current effort popover was opened by the pointer.
+    effort_motion: Option<MotionAction>,
     /// The usage widget is open while this redraws it.
     usage_tick: Option<Task<()>>,
+    /// Whether the current usage widget was opened by the pointer.
+    usage_motion: Option<MotionAction>,
     /// The dashboard, while it shows in place of the threads and tabs.
     dashboard: Option<dashboard::Dashboard>,
     /// Where the effort slider's track was last painted, to map the pointer to a step.
@@ -355,11 +502,19 @@ pub struct Workspace {
     /// A question just arrived on the showing thread; the next frame moves the keys to it.
     focus_ask: bool,
     rename_position: Point<Pixels>,
-    /// The thread the composer's text belongs to, and what other threads had
-    /// typed when they were left: text and the files mentioned in it.
+    /// The thread the displayed composer belongs to. Other thread editors stay
+    /// live in `drafts`, rather than being copied through `set_value`.
     draft_owner: Option<usize>,
-    drafts: HashMap<usize, (String, Vec<FileMention>)>,
+    /// The thread requested while the displayed editor still belongs to
+    /// `draft_owner`. Keeping these separate makes rapid A -> B -> C switches
+    /// save A exactly once rather than filing it under B.
+    pending_draft_owner: Option<usize>,
+    drafts: HashMap<usize, Draft>,
+    /// Observers are attached only while their editor is on screen. This
+    /// avoids inactive drafts changing the visible command or mention menus.
+    composer_subscriptions: Vec<Subscription>,
     restore_draft: bool,
+    focus_draft: bool,
     /// A project's commit message and thread search, kept while it isn't showing.
     project_inputs: HashMap<usize, (String, String)>,
     restore_project_inputs: bool,
@@ -374,18 +529,22 @@ pub struct Workspace {
     /// The commit box was resized and the new height isn't saved yet; it is
     /// when the drag ends.
     commit_height_unsaved: bool,
-    /// While a project is dragged along the rail: which one, and the gap it
+    /// While a project is dragged in the sidebar: which one, and the gap it
     /// would drop into, counted as the index of the project below that gap.
     drop_slot: Option<(usize, usize)>,
     /// The usage limits each agent (by index) last reported, by window. They
     /// belong to the account, so any of the agent's threads updates them.
     limits: HashMap<usize, HashMap<String, agent::RateLimit>>,
+    /// Best-effort local/live authentication state per configured agent index.
+    agent_auth: Vec<agent::AuthStatus>,
     /// Other apps a file can be opened in, found once at startup.
     editors: Rc<crate::editors::Editors>,
     /// The mission in the mailbox and the streak; for the app, not a project.
     missions: crate::missions::Missions,
     /// What the mission card shows beyond the mission itself.
     mission_ui: missions::MissionUi,
+    /// Phones paired to reach this Mac, and the ones connected.
+    remote: remote::RemoteState,
     _quit: Option<Subscription>,
 }
 
@@ -400,6 +559,14 @@ enum GitRunning {
 }
 
 impl Workspace {
+    pub(super) fn next_motion_action(&mut self) -> MotionAction {
+        self.next_motion_action += 1;
+        MotionAction {
+            id: self.next_motion_action,
+            opened_at: Instant::now(),
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let thread_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
         let file_mentions = Rc::new(RefCell::new(Vec::new()));
@@ -418,7 +585,6 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        cx.observe(&composer, |_, _, cx| cx.notify()).detach();
         let thread_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread"));
         cx.subscribe(&thread_find, |s, _, e: &gpui_component::input::InputEvent, cx| {
             if let gpui_component::input::InputEvent::Change = e {
@@ -435,6 +601,36 @@ impl Workspace {
         .detach();
         let prefs_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
         cx.observe(&prefs_search, |_, _, cx| cx.notify()).detach();
+        let pref_agent_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. Antigravity")
+                .validate(|value, _| !value.contains(['\r', '\n']))
+        });
+        let pref_agent_command = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. agy or npx")
+                .validate(|value, _| !value.contains(['\r', '\n']))
+        });
+        let pref_agent_args = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. acp or -y @pkg/acp")
+                .validate(|value, _| !value.contains(['\r', '\n']))
+        });
+        for input in [&pref_agent_name, &pref_agent_command, &pref_agent_args] {
+            cx.subscribe_in(
+                input,
+                window,
+                |s, _, event: &gpui_component::input::InputEvent, window, cx| match event {
+                    gpui_component::input::InputEvent::Change => cx.notify(),
+                    gpui_component::input::InputEvent::PressEnter { secondary: false } => {
+                        cx.stop_propagation();
+                        s.add_custom_agent(window, cx);
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+        }
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
         cx.subscribe_in(&rename_input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
             if let gpui_component::input::InputEvent::PressEnter { .. } = e {
@@ -459,14 +655,22 @@ impl Workspace {
             project: projects.len().min(2) - 1,
             settings,
             projects,
+            hidden_projects: HashSet::new(),
             thread: 0,
             next_thread,
             tabs: vec![Tab { id: 0, kind: TabKind::Chat, pinned: false }],
             active: 0,
             next_tab: 1,
+            next_login_terminal: 0,
             side: Side::Context,
             threads_open: true,
+            threads_exiting: false,
+            threads_exit_generation: 0,
             side_open: true,
+            side_exiting: false,
+            side_exit_generation: 0,
+            threads_motion: None,
+            side_motion: None,
             expanded: HashSet::new(),
             listings: HashMap::new(),
             listings_revision: 0,
@@ -490,36 +694,64 @@ impl Workspace {
             thread_hits: None,
             thread_searching: None,
             composer,
+            composer_visual_x: None,
             file_mentions,
             command_index: 0,
             tabs_scroll: ScrollHandle::new(),
             tab_in_view: std::cell::Cell::new(None),
             command_scroll: ScrollHandle::new(),
             thread_scroll: ScrollHandle::new(),
+            project_scroll: ScrollHandle::new(),
             side_scroll: ScrollHandle::new(),
             git_changes_scroll: ScrollHandle::new(),
             commands_dismissed: false,
-            clear_composer: false,
-            transcript: ScrollHandle::new(),
+            transcript: transcript::TranscriptScroll::new(),
+            transcript_bound_rows: RefCell::default(),
+            transcript_plan: RefCell::default(),
+            transcript_summary_revision: Cell::new(0),
+            #[cfg(test)]
+            transcript_probe: Rc::default(),
             follow: true,
             holding_transcript: None,
+            smooth_scroll_generation: 0,
             thread_panels: cx.new(|_| ResizableState::default()),
             side_panels: cx.new(|_| ResizableState::default()),
             popup: None,
             popup_position: Point::default(),
+            popup_motion: None,
+            next_motion_action: 0,
             popup_corner: Corner::TopLeft,
             popup_anchor: None,
             dismissed: None,
             anchors: Rc::default(),
             prefs_open: false,
+            prefs_exiting: false,
+            prefs_motion: false,
+            prefs_exit_generation: 0,
             prefs_focus: cx.focus_handle(),
             prefs_section: Default::default(),
             prefs_search,
+            pref_agent_name,
+            pref_agent_command,
+            pref_agent_args,
             prefs_page_scroll: ScrollHandle::new(),
             font_names: Rc::default(),
             instructions: HashMap::new(),
+            skills: HashMap::new(),
+            skills_expanded: false,
+            skill_measurement: Default::default(),
+            skill_measurement_key: None,
+            skill_measurement_task: None,
+            skill_measurement_generation: 0,
+            audit_copied_at: None,
+            audit_history: store.as_ref().map(|s| s.audit_summary()).unwrap_or_default(),
+            ztk_status: crate::ztk::detect(None),
+            ztk_error: None,
             open_tools: HashSet::new(),
+            tool_detail_motion: HashMap::new(),
             open_summaries: HashSet::new(),
+            open_asks: HashSet::new(),
+            summary_detail_motion: HashMap::new(),
             thought_selection: HashMap::new(),
             live: Vec::new(),
             saving: false,
@@ -545,7 +777,9 @@ impl Workspace {
             symbol: None,
             servers: lsp::Servers::default(),
             effort_open: false,
+            effort_motion: None,
             usage_tick: None,
+            usage_motion: None,
             dashboard: None,
             effort_track: Rc::default(),
             effort_dragging: false,
@@ -558,8 +792,11 @@ impl Workspace {
             focus_ask: false,
             rename_position: Point::default(),
             draft_owner: None,
+            pending_draft_owner: None,
             drafts: HashMap::new(),
+            composer_subscriptions: Vec::new(),
             restore_draft: false,
+            focus_draft: false,
             project_inputs: HashMap::new(),
             restore_project_inputs: false,
             mention_index: None,
@@ -570,18 +807,36 @@ impl Workspace {
             sideways: Rc::default(),
             drop_slot: None,
             limits: HashMap::new(),
+            agent_auth: Vec::new(),
             commit_height_unsaved: false,
             window_active: window.is_window_active(),
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
             mission_ui: missions::MissionUi::new(cx),
+            remote: remote::RemoteState::new(),
             store,
             _quit: None,
         };
         cx.spawn(async move |this, cx| {
-            let editors = cx.background_executor().spawn(async { crate::editors::load() }).await;
+            let (editors, codex_limits) = cx
+                .background_executor()
+                .spawn(async { (crate::editors::load(), agent::latest_codex_rate_limits()) })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.editors = Rc::new(editors);
+                if !codex_limits.is_empty() {
+                    let codex_agents: Vec<usize> = s
+                        .settings
+                        .agents
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| a.uses_codex_adapter())
+                        .map(|(i, _)| i)
+                        .collect();
+                    for idx in codex_agents {
+                        s.record_limits(idx, &codex_limits);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -599,6 +854,7 @@ impl Workspace {
             workspace.settings.mono_font_size,
             cx,
         );
+        crate::theme::set_preset(workspace.settings.theme_preset, window, cx);
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),
@@ -612,10 +868,15 @@ impl Workspace {
             let first = workspace.first_listed();
             workspace.select_thread(first, cx);
         }
+        workspace.refresh_agent_auth();
         workspace.start_git_watch(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
+        workspace.remote_init(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
+            if s.window_active {
+                s.refresh_agent_auth();
+            }
             // Coming back to the window is seeing the thread on show.
             if s.window_active && let Some(t) = s.current_thread_mut() {
                 crate::notify::withdraw(t.id);
@@ -625,10 +886,12 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            if s.window_active {
+                cx.notify();
+            }
         })
         .detach();
-        workspace.observe_command_draft(cx);
-        workspace.observe_mention_draft(cx);
+        workspace.observe_composer(cx);
         workspace.composer.update(cx, |s, cx| s.focus(window, cx));
         workspace
     }
@@ -636,11 +899,29 @@ impl Workspace {
     fn current_project(&self) -> &Project {
         &self.projects[self.project]
     }
+
+    fn project_visible(&self, index: usize) -> bool {
+        self.projects.get(index).is_some_and(|project| {
+            project
+                .path
+                .as_ref()
+                .is_none_or(|path| !self.hidden_projects.contains(path))
+        })
+    }
+
+    fn visible_project_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.projects.len()).filter(|&index| self.project_visible(index))
+    }
     fn current_thread(&self) -> Option<&Thread> {
         self.current_project().threads.get(self.thread)
     }
     fn current_thread_mut(&mut self) -> Option<&mut Thread> {
-        self.projects[self.project].threads.get_mut(self.thread)
+        let thread = self.projects[self.project].threads.get_mut(self.thread)?;
+        // Callers receive direct access to persisted transcript state. Treat it
+        // as a conservative mutation boundary so hydration and test fixtures
+        // cannot leave the render plan stale.
+        thread.invalidate_transcript();
+        Some(thread)
     }
     /// The setting of the current thread that plays `role`, if its agent offers one.
     fn setting(&self, role: Role) -> Option<&Setting> {
@@ -653,10 +934,34 @@ impl Workspace {
     // ── Projects and threads ────────────────────────────────────────────────
 
     fn select_project(&mut self, index: usize, cx: &mut Context<Self>) {
+        // Notifications, dashboard rows, and other global routes may point at
+        // a project removed from the rail while one of its sessions was still
+        // active. Opening it is an intentional reveal, never an invisible
+        // selection; persist that reveal for the next launch as well.
+        let path = self
+            .projects
+            .get(index)
+            .and_then(|project| project.path.clone());
+        let revealed = path.is_some_and(|path| self.hidden_projects.remove(&path));
+        if revealed {
+            if let Some(path) = self
+                .projects
+                .get(index)
+                .and_then(|project| project.path.as_ref())
+            {
+                self.settings
+                    .removed_projects
+                    .retain(|entry| &entry.path != path);
+            }
+            self.save_projects_logged();
+        }
         self.close_dashboard(cx);
         if self.project == index {
             return;
         }
+        // A measurement belongs to one project's agent configuration. Do not
+        // leave a spinning/result card behind when the user changes project.
+        self.reset_skill_measurement();
         // Tabs, the file tree and the terminal belong to the project that was
         // showing: put them away as they are, and bring back the new one's.
         let leaving = ProjectView {
@@ -702,18 +1007,88 @@ impl Workspace {
         }
         self.refresh_git(cx);
     }
-    /// Show a thread, starting its agent if it has none, so its models and
-    /// settings are there before the next message.
-    /// Put the composer's text away for the thread it belongs to.
-    fn stash_draft(&mut self, cx: &App) {
-        let Some(owner) = self.draft_owner else { return };
-        let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            self.drafts.remove(&owner);
-        } else {
-            self.drafts.insert(owner, (text, self.file_mentions.borrow().clone()));
+    /// Make a composer for a thread that has never been opened. Its metadata
+    /// belongs to this entity alone, so chips cannot cross thread boundaries.
+    fn new_draft(window: &mut Window, cx: &mut Context<Self>) -> Draft {
+        let mentions = Rc::new(RefCell::new(Vec::new()));
+        let colors = mentions.clone();
+        let composer = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .auto_grow(2, 12)
+                .placeholder("Ask for a change, or how something works…")
+        });
+        composer.update(cx, |input, _| {
+            input.lsp.document_color_provider = Some(Rc::new(chat::FileMentionColors::new(colors)));
+        });
+        Draft {
+            composer,
+            composer_visual_x: None,
+            mentions,
         }
     }
+
+    /// Keep the active input entity itself, not just its text. In particular,
+    /// this preserves the input component's caret, selection, scroll and
+    /// undo/redo history for a thread left in the middle of an edit.
+    fn stash_draft(&mut self) {
+        let Some(owner) = self.draft_owner else { return };
+        self.composer_subscriptions.clear();
+        self.drafts.insert(
+            owner,
+            Draft {
+                composer: self.composer.clone(),
+                composer_visual_x: self.composer_visual_x.clone(),
+                mentions: self.file_mentions.clone(),
+            },
+        );
+    }
+
+    /// Attach the small set of view-level listeners only to the editor being
+    /// rendered. Inactive drafts retain their own input state but cannot cause
+    /// a menu or repaint for the thread currently on screen.
+    fn observe_composer(&mut self, cx: &mut Context<Self>) {
+        let composer = self.composer.clone();
+        self.composer_subscriptions
+            .push(cx.observe(&composer, |_, _, cx| cx.notify()));
+        self.observe_command_draft(cx);
+        self.observe_mention_draft(cx);
+        self.observe_composer_visual_selection(cx);
+    }
+
+    /// Swap in the selected thread's live draft. This runs from render because
+    /// `InputState::new` needs a window for a first-time thread.
+    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.pending_draft_owner.take() else {
+            return;
+        };
+        let was_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let draft = self
+            .drafts
+            .remove(&owner)
+            .unwrap_or_else(|| Self::new_draft(window, cx));
+        self.composer = draft.composer;
+        self.composer_visual_x = draft.composer_visual_x;
+        self.file_mentions = draft.mentions;
+        self.draft_owner = Some(owner);
+        self.composer_subscriptions.clear();
+        self.observe_composer(cx);
+        let requested_focus = std::mem::take(&mut self.focus_draft);
+        if was_focused || requested_focus {
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// User actions can arrive after thread selection but before the next
+    /// frame. Route them to the requested thread's editor rather than using
+    /// the still-displayed draft from the thread just left.
+    fn activate_pending_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.restore_draft) {
+            self.restore_draft(window, cx);
+        }
+    }
+
     /// Look through the threads' contents for the search query, off the main
     /// thread, once typing pauses.
     fn search_threads(&mut self, cx: &mut Context<Self>) {
@@ -780,19 +1155,31 @@ impl Workspace {
 
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
+        if self.thread != index {
+            self.reset_skill_measurement();
+        }
         let id = self.current_project().threads.get(index).map(|t| t.id);
-        if id != self.draft_owner {
-            self.stash_draft(cx);
-            self.draft_owner = id;
-            // The composer is refilled on the next render, which has the window it needs.
-            self.restore_draft = true;
+        if id != self.pending_draft_owner.or(self.draft_owner) {
+            if self.draft_owner.is_none() {
+                self.draft_owner = id;
+            } else {
+                if !self.restore_draft {
+                    self.stash_draft();
+                }
+                self.pending_draft_owner = id;
+                self.restore_draft = true;
+            }
         }
         self.thread = index;
         // A saved thread's blocks are read in when it's first shown.
         if let (Some(store), Some(t)) = (&self.store, self.projects[self.project].threads.get_mut(index)) {
             store.load_blocks(t);
         }
-        self.selection.borrow_mut().clear();
+        {
+            let mut selection = self.selection.borrow_mut();
+            selection.clear();
+            selection.flash = None;
+        }
         self.active = 0;
         self.follow = true;
         self.transcript.scroll_to_bottom();
@@ -816,18 +1203,40 @@ impl Workspace {
     /// Put a fresh thread at the top of the current project and connect its agent,
     /// so its models are there to pick from before the first message.
     fn start_thread(&mut self, cx: &mut Context<Self>) {
-        // An untouched thread is already what a new one would be.
-        if let Some(blank) = self.current_project().threads.iter().position(|t| t.is_blank()) {
+        let disabled_skills = self.projects[self.project]
+            .path
+            .as_deref()
+            .map(|path| self.settings.disabled_skills_for(path))
+            .unwrap_or_default();
+        // An untouched thread is reusable only when it was created with the
+        // current agent and skill-policy snapshot. A policy change needs a
+        // genuinely new thread rather than silently resuming old behavior.
+        if let Some(blank) = self.current_project().threads.iter().position(|thread| {
+            thread.is_blank()
+                && thread.agent == self.settings.agent
+                && thread.disabled_skills == disabled_skills
+                && self.pending_draft_owner != Some(thread.id)
+                && self
+                    .drafts
+                    .get(&thread.id)
+                    .is_none_or(|draft| draft.composer.read(cx).value().trim().is_empty())
+                && (self.draft_owner != Some(thread.id)
+                    || self.composer.read(cx).value().trim().is_empty())
+        }) {
             return self.select_thread(blank, cx);
         }
         self.next_thread += 1;
-        let thread = Thread::new(self.next_thread, self.settings.agent);
+        let thread =
+            Thread::with_disabled_skills(self.next_thread, self.settings.agent, disabled_skills);
         self.projects[self.project].threads.insert(0, thread);
         self.select_thread(0, cx);
     }
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
         self.start_thread(cx);
-        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        self.focus_draft = true;
+        if !self.restore_draft {
+            self.composer.update(cx, |s, cx| s.focus(window, cx));
+        }
     }
     fn add_project(&mut self, _: &AddProject, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -842,30 +1251,155 @@ impl Workspace {
             };
             let _ = this.update(cx, |s, cx| {
                 for path in paths {
-                    match s.projects.iter().position(|p| p.path.as_deref() == Some(&path)) {
-                        Some(existing) => s.select_project(existing, cx),
-                        None => {
-                            let entry = crate::settings::ProjectEntry { path, name: None, folders: Vec::new() };
-                            let mut project = Project::open(entry);
-                            // A folder added back keeps the threads it had.
-                            if let Some(store) = &s.store {
-                                project.threads = store.load(&project, &s.settings.agents, s.settings.agent, &mut s.next_thread);
-                            }
-                            s.projects.push(project);
-                            s.select_project(s.projects.len() - 1, cx);
-                        }
-                    }
+                    s.add_project_path(path, cx);
                 }
-                s.save_projects();
+                s.save_projects_logged();
                 cx.notify();
             });
         })
         .detach();
     }
-    /// Write the rail back to settings: paths, names and folders.
-    fn save_projects(&mut self) {
-        self.settings.projects = self.projects.iter().filter_map(Project::entry).collect();
-        let _ = self.settings.save();
+
+    fn add_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self
+            .projects
+            .iter()
+            .position(|project| project.path.as_deref() == Some(&path))
+        {
+            Some(existing) => {
+                self.hidden_projects.remove(&path);
+                self.settings
+                    .removed_projects
+                    .retain(|entry| entry.path != path);
+                self.select_project(existing, cx);
+            }
+            None => {
+                let entry = self
+                    .settings
+                    .removed_projects
+                    .iter()
+                    .position(|entry| entry.path == path)
+                    .map(|index| self.settings.removed_projects.remove(index))
+                    .unwrap_or(crate::settings::ProjectEntry {
+                        path,
+                        name: None,
+                        folders: Vec::new(),
+                    });
+                let mut project = Project::open(entry);
+                // A folder added after a restart reloads its history from the
+                // store; a same-run re-add takes the existing branch above.
+                if let Some(store) = &self.store {
+                    project.threads = store.load(
+                        &project,
+                        &self.settings.agents,
+                        self.settings.agent,
+                        &mut self.next_thread,
+                    );
+                }
+                self.projects.push(project);
+                self.select_project(self.projects.len() - 1, cx);
+            }
+        }
+    }
+    /// Change this project's default for threads created from now on. Existing
+    /// threads keep their persisted snapshot and therefore never change agent
+    /// behavior under the user's feet.
+    pub fn set_skill_disabled_for_future(
+        &mut self,
+        path: &Path,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(project) = self.current_project().path.clone() else {
+            return Err("Skills can only be configured for a project folder.".into());
+        };
+        let before = self.settings.project_disabled_skills.clone();
+        self.settings.set_skill_disabled(&project, path, disabled);
+        if let Err(error) = self.settings.save() {
+            self.settings.project_disabled_skills = before;
+            return Err(format!("Couldn't save the skill setting: {error}"));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// The current project's sorted, canonical future-thread exclusions.
+    pub fn disabled_project_skills(&self) -> &[PathBuf] {
+        let Some(project) = self.current_project().path.as_deref() else {
+            return &[];
+        };
+        let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        self.settings
+            .project_disabled_skills
+            .get(&project)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Write the project list back to settings: paths, names and folders.
+    fn save_projects(&mut self) -> anyhow::Result<()> {
+        // Keep unreadable/missing entries that could not be opened into a
+        // live project, while omitting projects explicitly removed from the
+        // sidebar. This avoids a harmless sidebar edit deleting configuration
+        // the app cannot currently inspect.
+        let live_paths: HashSet<&PathBuf> = self
+            .projects
+            .iter()
+            .filter_map(|project| project.path.as_ref())
+            .collect();
+        let mut entries: Vec<_> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.project_visible(*index))
+            .filter_map(|(_, project)| project.entry())
+            .collect();
+        entries.extend(
+            self.settings
+                .projects
+                .iter()
+                .filter(|entry| {
+                    !live_paths.contains(&entry.path) && !self.hidden_projects.contains(&entry.path)
+                })
+                .cloned(),
+        );
+        let previous = std::mem::replace(&mut self.settings.projects, entries);
+        if let Err(error) = self.settings.save() {
+            self.settings.projects = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn save_projects_logged(&mut self) {
+        if let Err(error) = self.save_projects() {
+            eprintln!("chat: couldn't save sidebar projects: {error}");
+        }
+    }
+
+    /// Hide a folder project from the sidebar without closing its sessions or
+    /// deleting its local history. Re-adding the same folder in this run
+    /// reveals this exact object; after a restart the store reloads it.
+    fn remove_project(&mut self, project: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.projects.get(project).and_then(Project::entry) else {
+            return;
+        };
+        let path = entry.path.clone();
+        if self.project == project {
+            self.select_project(0, cx);
+        }
+        self.hidden_projects.insert(path);
+        let removed_before = self.settings.removed_projects.clone();
+        self.settings
+            .removed_projects
+            .retain(|saved| saved.path != entry.path);
+        self.settings.removed_projects.push(entry.clone());
+        if let Err(error) = self.save_projects() {
+            self.hidden_projects.remove(&entry.path);
+            self.settings.removed_projects = removed_before;
+            eprintln!("chat: couldn't remove project from sidebar: {error}");
+        }
+        cx.notify();
     }
     /// Add folders to a project. Its agents are told about them from their next session on.
     fn add_folders(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -889,7 +1423,10 @@ impl Workspace {
                         p.folders.push(path);
                     }
                 }
-                s.save_projects();
+                if project == s.project {
+                    s.reset_skill_measurement();
+                }
+                s.save_projects_logged();
                 s.refresh_git(cx);
                 cx.notify();
             });
@@ -898,14 +1435,17 @@ impl Workspace {
     }
     fn remove_folder(&mut self, project: usize, folder: &Path, cx: &mut Context<Self>) {
         self.projects[project].folders.retain(|f| f != folder);
+        if project == self.project {
+            self.reset_skill_measurement();
+        }
         if self.git_repo.as_deref() == Some(folder) {
             self.git_repo = None;
         }
-        self.save_projects();
+        self.save_projects_logged();
         self.refresh_git(cx);
         cx.notify();
     }
-    /// Move a project to another place on the rail. Chats stay first.
+    /// Move a project to another place in the sidebar. Chats stay first.
     fn move_project(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         let len = self.projects.len();
         if from == to || from == 0 || to == 0 || from >= len || to >= len {
@@ -924,7 +1464,7 @@ impl Workspace {
         self.renaming = self.renaming.map(moved);
         self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (moved(k), v)).collect();
-        self.save_projects();
+        self.save_projects_logged();
         cx.notify();
     }
     /// Show the rename field over the project, at `position`.
@@ -953,7 +1493,7 @@ impl Workspace {
                 (Some(path), true) => crate::model::folder_name(path),
                 _ => name,
             };
-            self.save_projects();
+            self.save_projects_logged();
         }
         self.composer.update(cx, |c, cx| c.focus(window, cx));
         cx.notify();
@@ -974,7 +1514,19 @@ impl Workspace {
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
         let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
-        let (commands, mut events, run) = agent::connect(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool);
+        let (commands, mut events, run) = agent::connect(
+            spec,
+            cwd,
+            extra,
+            t.session_id.clone(),
+            t.picks.clone(),
+            tool,
+            agent::LaunchOptions {
+                ztk_compression: self.settings.ztk_compression,
+                disabled_skills: t.disabled_skills.clone(),
+                ..Default::default()
+            },
+        );
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -995,6 +1547,7 @@ impl Workspace {
         self.live.push(id);
         self.stop_idle_agents();
     }
+
     /// Take reports from agents' tools as they come.
     fn listen_for_worktrees(&mut self, cx: &mut Context<Self>) {
         let (tx, mut reports) = futures::channel::mpsc::unbounded();
@@ -1111,12 +1664,34 @@ impl Workspace {
                     }
                 })
                 .await;
+            let _ = this.update(cx, |s, _| {
+                if let Some(store) = &s.store {
+                    s.audit_history = store.audit_summary();
+                }
+            });
         })
         .detach();
     }
     /// What to write now, with the connection to write it on. Threads put
     /// away a while are let go of here, once what they hold is in the plan.
     fn save_plan(&mut self) -> Option<(std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>, store::Plan)> {
+        // Snapshot context audits for loaded threads so token drains and loaded
+        // skills are persisted for later workflow analysis.
+        for project in &mut self.projects {
+            let root = project.path.clone();
+            let inst = self.instructions.entry(root.clone()).or_insert_with(|| instruction_files(root.as_deref()));
+            let skills = self.skills.entry(root.clone()).or_insert_with(|| discover_skills(root.as_deref()));
+            for t in &mut project.threads {
+                if t.unloaded || t.is_blank() {
+                    continue;
+                }
+                if t.usage.is_some() || !t.turn_history.is_empty() || !t.blocks.is_empty() {
+                    let agent_name = self.settings.agents.get(t.agent).map_or("", |a| a.name.as_str());
+                    let ztk_active = ztk_active_in(&self.settings, &self.ztk_status, t.agent);
+                    t.latest_audit = Some(t.context_audit(agent_name, inst, skills, ztk_active).snapshot());
+                }
+            }
+        }
         let store = self.store.as_mut()?;
         let plan = store.plan(&mut self.projects, &self.settings.agents);
         let writer = store.writer();
@@ -1134,6 +1709,19 @@ impl Workspace {
     /// show, not the one a project goes back to, with no agent running. Only
     /// those with nothing new to write, so a read can't race the write. They're
     /// read back in when next opened.
+    fn record_limits(&mut self, agent_idx: usize, limits: &[agent::RateLimit]) {
+        if let Some(store) = &mut self.store {
+            store.note_limits(
+                self.settings.agents.get(agent_idx).map_or("", |a| a.name.as_str()),
+                limits,
+            );
+        }
+        let known = self.limits.entry(agent_idx).or_default();
+        for limit in limits {
+            known.insert(limit.window.clone(), limit.clone());
+        }
+    }
+
     fn unload_put_away(&mut self, saved: &HashSet<i64>) {
         let showing = self.current_thread().map(|t| t.id);
         let kept: HashSet<usize> = self.views.values().filter_map(|v| v.thread).chain(showing).collect();
@@ -1141,7 +1729,9 @@ impl Workspace {
             if t.stored.is_some_and(|id| saved.contains(&id)) && !t.unloaded && t.session.is_none() && !t.is_active() && !kept.contains(&t.id) {
                 t.blocks = Vec::new();
                 t.saved = Vec::new();
+                t.turn_history = Vec::new();
                 t.unloaded = true;
+                t.invalidate_context_audit();
             }
         }
     }
@@ -1151,16 +1741,52 @@ impl Workspace {
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
         };
+        let agent_index = thread.agent;
+        match &event {
+            Event::Ready { .. } => {
+                if let Some(slot) = self.agent_auth.get_mut(agent_index) {
+                    *slot = agent::AuthStatus::SignedIn;
+                }
+            }
+            Event::Closed(Some(agent::Failure::SignedOut { .. })) => {
+                if let Some(slot) = self.agent_auth.get_mut(agent_index) {
+                    *slot = agent::AuthStatus::SignedOut;
+                }
+            }
+            _ => {}
+        }
         // A connection that fails before it opens usually means the agent isn't installed or signed in.
         let failed_to_open = matches!(&event, Event::Closed(Some(_))) && !thread.ready;
+        let is_codex_turn_end = matches!(&event, Event::TurnEnded(_))
+            && self
+                .settings
+                .agents
+                .get(agent_index)
+                .is_some_and(|a| a.uses_codex_adapter());
         if let Event::RateLimit(limits) = &event {
             if let Some(store) = &mut self.store {
-                store.note_limits(self.settings.agents.get(thread.agent).map_or("", |a| a.name.as_str()), limits);
+                store.note_limits(self.settings.agents.get(agent_index).map_or("", |a| a.name.as_str()), limits);
             }
-            let known = self.limits.entry(thread.agent).or_default();
+            let known = self.limits.entry(agent_index).or_default();
             for limit in limits {
                 known.insert(limit.window.clone(), limit.clone());
             }
+        }
+        if is_codex_turn_end {
+            cx.spawn(async move |this, cx| {
+                let limits = cx
+                    .background_executor()
+                    .spawn(async { agent::latest_codex_rate_limits() })
+                    .await;
+                if limits.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |s, cx| {
+                    s.record_limits(agent_index, &limits);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         let was_busy = thread.state.busy();
         if current && matches!(event, Event::Ask { .. }) {
@@ -1210,23 +1836,52 @@ impl Workspace {
         self.save_soon(cx);
         cx.notify();
     }
+    pub(super) fn refresh_agent_auth(&mut self) {
+        self.agent_auth = self.settings.agents.iter().map(crate::settings::AgentSpec::auth_status).collect();
+    }
+
+    pub(super) fn agent_auth(&self, index: usize) -> agent::AuthStatus {
+        self.agent_auth
+            .get(index)
+            .copied()
+            .unwrap_or(agent::AuthStatus::Unknown)
+    }
+
     /// Switch the current thread to another agent. Only a thread with no history
     /// can: an agent's session holds the conversation, and it doesn't travel.
     fn set_agent(&mut self, agent: usize, cx: &mut Context<Self>) {
+        if self.agent_auth(agent) == agent::AuthStatus::SignedOut {
+            return;
+        }
         self.settings.agent = agent;
         let _ = self.settings.save();
         let (project, index) = (self.project, self.thread);
-        if let Some(thread) = self.current_thread_mut()
-            && thread.blocks.is_empty()
-            && thread.agent != agent
-        {
+        let replace_agent = self
+            .current_thread()
+            .is_some_and(|thread| thread.blocks.is_empty() && thread.agent != agent);
+        if replace_agent {
+            self.reset_skill_measurement();
+        }
+        if replace_agent && let Some(thread) = self.current_thread_mut() {
             thread.agent = agent;
+            // Drop all session state owned by the previous agent so its session id
+            // and model/effort picks never bleed into the newly selected provider.
+            thread.session_id = None;
+            thread.settings.clear();
+            thread.picks.clear();
+            thread.defaults.clear();
+            thread.commands.clear();
+            thread.usage = None;
+            thread.cost = None;
+            thread.invalidate_context_audit();
             self.connect(project, index, cx);
         }
         cx.notify();
     }
     /// Change a session setting (model, effort, mode) on the live session.
     fn set_setting(&mut self, setting: String, choice: String, cx: &mut Context<Self>) {
+        // A paired probe must not publish after the selected model/effort has changed.
+        self.reset_skill_measurement();
         if let Some(thread) = self.current_thread_mut() {
             // Show the pick at once; the agent's reply settles what it really is.
             if let Some(s) = thread.settings.iter_mut().find(|s| s.id == setting) {
@@ -1461,9 +2116,18 @@ impl Workspace {
         }
         cx.notify();
     }
-    /// Send the composer's text, either steering the active turn or queueing a
-    /// follow-up according to the saved preference.
-    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    /// Send the composer's text. Desktop's primary action queues active turns;
+    /// explicit steering has its own action so it cannot happen by accident.
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_composer(false, window, cx);
+    }
+
+    fn steer_now(&mut self, _: &SteerNow, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_composer(true, window, cx);
+    }
+
+    fn submit_composer(&mut self, steer_now: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_pending_draft(window, cx);
         let draft = self.composer.read(cx).value();
         let mentions = self.file_mentions.borrow();
         let title = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Names);
@@ -1471,12 +2135,11 @@ impl Workspace {
         let text = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Paths);
         drop(mentions);
         let (project, index) = (self.project, self.thread);
-        let mode = self.settings.follow_up_mode;
         let Some(thread) = self.current_thread() else {
             return;
         };
         // Nothing typed on a cut-off thread: pick it back up.
-        let (shown, text) = if text.is_empty() && thread.interrupted() {
+        let (shown, text) = if !steer_now && text.is_empty() && thread.interrupted() {
             ("Continue".to_string(), "Continue where you left off.".to_string())
         } else {
             (shown, text)
@@ -1484,16 +2147,24 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
-        if thread.session.is_none() {
+        if !steer_now && thread.session.is_none() {
             self.connect(project, index, cx);
         }
         let thread = &mut self.projects[project].threads[index];
-        if thread.blocks.is_empty() {
+        if !steer_now && thread.blocks.is_empty() {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
-        thread.submit(shown, text, mode == FollowUpMode::Steer);
-        self.file_mentions.borrow_mut().clear();
-        self.clear_composer = true;
+        if steer_now {
+            if !thread.steer_now(shown, text) {
+                return;
+            }
+        } else {
+            thread.submit(shown, text, false);
+        }
+        // `set_value` retains input history; preserve mention metadata so an
+        // undo cannot resurrect a chip without its path or snippet payload.
+        self.composer
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.active = 0;
         self.follow = true;
         self.transcript.scroll_to_bottom();
@@ -1505,9 +2176,15 @@ impl Workspace {
 
     /// Focus the tab showing `kind`, opening one beside the chat if needed.
     fn open(&mut self, kind: TabKind, cx: &mut Context<Self>) {
-        if let TabKind::Terminal(cwd) = &kind && !self.terminals.contains_key(cwd) {
-            let view = terminal::TerminalView::new(cwd.clone(), cx).map_err(|e| SharedString::from(e.to_string()));
-            self.terminals.insert(cwd.clone(), view);
+        if let TabKind::Terminal(cwd) = &kind
+            && !self
+                .terminals
+                .contains_key(&TerminalKey::Folder(cwd.clone()))
+        {
+            let view = terminal::TerminalView::new(cwd.clone(), cx)
+                .map_err(|e| SharedString::from(e.to_string()));
+            self.terminals
+                .insert(TerminalKey::Folder(cwd.clone()), view);
         }
         if let TabKind::File(path) = &kind {
             if let Some(media) = media::kind(path) {
@@ -1572,8 +2249,13 @@ impl Workspace {
         cx.notify();
     }
     fn focus_terminal(&self, cx: &mut Context<Self>) {
-        if let TabKind::Terminal(cwd) = &self.tabs[self.active].kind
-            && let Some(Ok(terminal)) = self.terminals.get(cwd)
+        let key = match &self.tabs[self.active].kind {
+            TabKind::Terminal(cwd) => Some(TerminalKey::Folder(cwd.clone())),
+            TabKind::LoginTerminal { id, .. } => Some(TerminalKey::Login(*id)),
+            _ => None,
+        };
+        if let Some(key) = key
+            && let Some(Ok(terminal)) = self.terminals.get(&key)
         {
             terminal.update(cx, |s, cx| {
                 s.request_focus = true;
@@ -1583,7 +2265,7 @@ impl Workspace {
     }
     /// Open a terminal: straight away in a single-folder project, otherwise
     /// asking which folder to start it in.
-    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_terminal(&mut self, pointer_opened: bool, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.current_project().roots();
         if roots.len() < 2 {
             let cwd = roots.into_iter().next().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
@@ -1595,7 +2277,10 @@ impl Workspace {
             let s = w.read(cx);
             let mut entries = vec![crate::menu::Entry::Label("Open terminal in".into())];
             for root in s.current_project().roots() {
-                let running = s.terminals.get(&root).is_some_and(|t| t.is_ok());
+                let running = s
+                    .terminals
+                    .get(&TerminalKey::Folder(root.clone()))
+                    .is_some_and(|t| t.is_ok());
                 let mut item = crate::menu::Item::new(crate::model::folder_name(&root)).icon(gpui_component::IconName::Folder);
                 if running {
                     item = item.detail("running");
@@ -1607,14 +2292,69 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover(TERMINAL_BUTTON, Point::default(), Corner::TopRight, 240., None, build, window, cx);
+        self.open_popover(
+            pointer_opened,
+            TERMINAL_BUTTON,
+            Point::default(),
+            Corner::TopRight,
+            240.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
+    /// Open a fresh, closable PTY that runs only this agent's structured login
+    /// program. It deliberately never reuses a project's interactive shell.
+    pub(super) fn open_agent_login(&mut self, agent: usize, cx: &mut Context<Self>) {
+        let Some(spec) = self.settings.agents.get(agent).cloned() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async { crate::agent::shell_path() })
+                .await;
+            let _ = this.update(cx, |s, cx| s.open_agent_login_with_path(spec, path, cx));
+        })
+        .detach();
+    }
+
+    fn open_agent_login_with_path(
+        &mut self,
+        spec: crate::settings::AgentSpec,
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let launch = spec.resolve_login_command(path.as_deref());
+        let label = spec.name.clone();
+        // Login should not inherit a project's working directory or its shell
+        // state; the app's scratch folder is a neutral, writable home for it.
+        let cwd = Settings::scratch();
+        let id = self.next_login_terminal;
+        self.next_login_terminal += 1;
+        let view = launch
+            .map_err(SharedString::from)
+            .and_then(|(program, args)| {
+                terminal::TerminalView::new_command(cwd.clone(), program, args, path, cx)
+                    .map_err(|e| SharedString::from(e.to_string()))
+            });
+        self.terminals.insert(TerminalKey::Login(id), view);
+        self.open(TabKind::LoginTerminal { id, cwd, label }, cx);
     }
     fn close(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.tabs.get(index).is_none_or(Tab::fixed) {
             return;
         }
-        if let TabKind::Terminal(cwd) = &self.tabs[index].kind {
-            self.terminals.remove(cwd);
+        match &self.tabs[index].kind {
+            TabKind::Terminal(cwd) => {
+                self.terminals.remove(&TerminalKey::Folder(cwd.clone()));
+            }
+            TabKind::LoginTerminal { id, .. } => {
+                self.terminals.remove(&TerminalKey::Login(*id));
+                self.refresh_agent_auth();
+            }
+            _ => {}
         }
         let kind = self.tabs.remove(index).kind;
         if let TabKind::File(path) = &kind {
@@ -1674,8 +2414,122 @@ impl Workspace {
     fn show_side(&mut self, side: Side, cx: &mut Context<Self>) {
         // Picking the page that's already showing folds the panel away.
         self.side_open = !(self.side_open && self.side == side);
+        self.side_motion = None;
         self.side = side;
         cx.notify();
+    }
+
+    pub(super) fn set_threads_open_from_click(
+        &mut self,
+        open: bool,
+        animate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.threads_open == open {
+            return;
+        }
+        self.threads_open = open;
+        self.threads_exit_generation = self.threads_exit_generation.wrapping_add(1);
+        if open {
+            self.threads_exiting = false;
+            self.threads_motion = animate.then(|| self.next_motion_action());
+        } else if animate && !crate::motion::reduced() {
+            self.threads_exiting = true;
+            self.threads_motion = Some(self.next_motion_action());
+            let generation = self.threads_exit_generation;
+            let weak = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(crate::motion::Surface::LeftPanel.duration(false) + Duration::from_millis(16))
+                    .await;
+                let _ = weak.update(cx, |s, cx| {
+                    if !s.threads_open && s.threads_exit_generation == generation {
+                        s.threads_exiting = false;
+                        s.threads_motion = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.threads_exiting = false;
+            self.threads_motion = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_side_open_from_click(
+        &mut self,
+        open: bool,
+        animate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.side_open == open {
+            return;
+        }
+        self.side_open = open;
+        self.side_exit_generation = self.side_exit_generation.wrapping_add(1);
+        if open {
+            self.side_exiting = false;
+            self.side_motion = animate.then(|| self.next_motion_action());
+        } else if animate && !crate::motion::reduced() {
+            self.side_exiting = true;
+            self.side_motion = Some(self.next_motion_action());
+            let generation = self.side_exit_generation;
+            let weak = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(crate::motion::Surface::RightPanel.duration(false) + Duration::from_millis(16))
+                    .await;
+                let _ = weak.update(cx, |s, cx| {
+                    if !s.side_open && s.side_exit_generation == generation {
+                        s.side_exiting = false;
+                        s.side_motion = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.side_exiting = false;
+            self.side_motion = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn scroll_transcript_smoothly(&mut self, target_y: Pixels, cx: &mut Context<Self>) {
+        self.smooth_scroll_generation = self.smooth_scroll_generation.wrapping_add(1);
+        let offset = self.transcript.offset();
+        if crate::motion::reduced() || (target_y - offset.y).abs() < px(2.) {
+            self.transcript.set_offset(point(offset.x, target_y));
+            cx.notify();
+            return;
+        }
+        let start_y = offset.y;
+        let generation = self.smooth_scroll_generation;
+        let started = Instant::now();
+        let duration = Duration::from_millis(240);
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let keep_going = weak.update(cx, |s, cx| {
+                    if s.smooth_scroll_generation != generation {
+                        return false;
+                    }
+                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
+                    let eased = crate::motion::ease_out(t);
+                    let current_x = s.transcript.offset().x;
+                    s.transcript.set_offset(point(current_x, start_y + (target_y - start_y) * eased));
+                    cx.notify();
+                    t < 1.
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     fn toggle_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         if !self.expanded.remove(path) {
@@ -1747,6 +2601,7 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn open_popover(
         &mut self,
+        pointer_opened: bool,
         anchor: &'static str,
         fallback: Point<Pixels>,
         corner: Corner,
@@ -1756,6 +2611,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.popup_motion = pointer_opened.then(|| self.next_motion_action());
         let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx));
         menu.update(cx, |m, cx| m.focus(window, cx));
         cx.subscribe_in(&menu, window, |s, _, _: &DismissEvent, window, cx| {
@@ -1793,17 +2649,166 @@ impl Workspace {
     }
 }
 
+/// Whether `ztk` shell compression is active for the configured agent at `agent_idx`.
+pub(crate) fn ztk_active_in(settings: &Settings, status: &crate::ztk::ZtkStatus, agent_idx: usize) -> bool {
+    if !status.installed() {
+        return false;
+    }
+    let Some(spec) = settings.agents.get(agent_idx) else {
+        return settings.ztk_compression;
+    };
+    if spec.uses_claude_adapter() {
+        status.claude_hook || settings.ztk_compression
+    } else if spec.uses_antigravity_adapter() {
+        status.gemini_hook || settings.ztk_compression
+    } else {
+        settings.ztk_compression
+    }
+}
+
 /// Instruction files agents conventionally read: the project's own, then the
-/// ones in your home folder that Claude Code and Codex read for every project.
-fn instruction_files(root: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
+/// ones in your home folder that Claude Code, Codex, and Gemini read for every project.
+fn instruction_files(root: Option<&Path>) -> Vec<InstructionDoc> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let project = root.into_iter().flat_map(|r| {
-        ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"].map(|name| (r.join(name), "project"))
+        ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", "GEMINI.md"]
+            .map(|name| (r.join(name), "project"))
     });
     let global = home.into_iter().flat_map(|h| {
-        [(h.join(".claude/CLAUDE.md"), "global · Claude"), (h.join(".codex/AGENTS.md"), "global · Codex")]
+        [
+            (h.join(".claude/CLAUDE.md"), "global · Claude"),
+            (h.join(".codex/AGENTS.md"), "global · Codex"),
+            (h.join(".gemini/GEMINI.md"), "global · Gemini"),
+        ]
     });
-    project.chain(global).filter(|(path, _)| path.is_file()).collect()
+    project
+        .chain(global)
+        .filter(|(path, _)| path.is_file())
+        .map(|(path, scope)| {
+            let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+            InstructionDoc {
+                path,
+                scope,
+                bytes,
+                est_tokens: crate::model::est_tokens_bytes(bytes),
+            }
+        })
+        .collect()
+}
+
+/// Extract `name` and `description` from a `SKILL.md` YAML frontmatter block.
+fn parse_skill_frontmatter(head: &str) -> (Option<String>, Option<String>) {
+    let mut lines = head.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (None, None);
+    }
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut in_desc = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if in_desc {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if let Some(d) = description.as_mut() {
+                    if !trimmed.is_empty() {
+                        if !d.is_empty() {
+                            d.push(' ');
+                        }
+                        d.push_str(trimmed);
+                    }
+                }
+                continue;
+            }
+            in_desc = false;
+        }
+        if let Some((key, raw_val)) = line.split_once(':') {
+            let key = key.trim();
+            let val = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
+            match key {
+                "name" if !val.is_empty() => name = Some(val.to_string()),
+                "description" => {
+                    if val == ">" || val == "|" || val == ">-" || val == "|-" || val.is_empty() {
+                        description = Some(String::new());
+                        in_desc = true;
+                    } else {
+                        description = Some(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (name, description.filter(|d| !d.is_empty()))
+}
+
+/// Discover skills (`SKILL.md`) in project and global skill folders, deduplicated
+/// by canonical file path so symlinked skills appear once.
+fn discover_skills(root: Option<&Path>) -> Vec<SkillDoc> {
+    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(r) = root {
+        for rel in [".agents/skills", ".claude/skills", ".codex/skills", ".gemini/skills"] {
+            dirs.push((r.join(rel), "project"));
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        // Scan shared `.agents/skills` first so symlinks from `.claude/skills`
+        // or `.codex/skills` deduplicate under the shared scope.
+        dirs.push((h.join(".agents/skills"), "global · Agents"));
+        dirs.push((h.join(".claude/skills"), "global · Claude"));
+        dirs.push((h.join(".codex/skills"), "global · Codex"));
+        dirs.push((h.join(".gemini/config/skills"), "global · Gemini"));
+    }
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+    for (base, scope) in dirs {
+        let Ok(entries) = std::fs::read_dir(&base) else { continue };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let skill_md = dir.join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&skill_md).unwrap_or_else(|_| skill_md.clone());
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let bytes = std::fs::metadata(&skill_md).map_or(0, |m| m.len());
+            let head = std::fs::File::open(&skill_md)
+                .ok()
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let mut buf = vec![0u8; 4096];
+                    let n = f.read(&mut buf).ok()?;
+                    buf.truncate(n);
+                    Some(String::from_utf8_lossy(&buf).into_owned())
+                })
+                .unwrap_or_default();
+            let (fm_name, fm_desc) = parse_skill_frontmatter(&head);
+            let folder_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("skill")
+                .to_string();
+            let name = fm_name.unwrap_or(folder_name);
+            let description = fm_desc.unwrap_or_default();
+            let fm_bytes = (name.len() + description.len() + 24) as u64;
+            out.push(SkillDoc {
+                name,
+                description,
+                path: canonical,
+                dir,
+                scope,
+                frontmatter_tokens: crate::model::est_tokens_bytes(fm_bytes),
+                body_tokens: crate::model::est_tokens_bytes(bytes),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.frontmatter_tokens.cmp(&a.frontmatter_tokens).then_with(|| a.name.cmp(&b.name)));
+    out
 }
 
 /// A folder's entries: folders first, then files, each by name.
@@ -1930,6 +2935,7 @@ impl Render for Workspace {
         if window.focused(cx).is_none() {
             self.focus.focus(window);
         }
+        self.activate_pending_draft(window, cx);
         self.prepare_ask_inputs(window, cx);
         if std::mem::take(&mut self.focus_ask) {
             // Not while a message is being typed: the card can wait for a click or Tab.
@@ -1938,14 +2944,6 @@ impl Render for Workspace {
                 self.ask_cursor = Some((thread, ask, 0, 0));
                 self.ask_cursor_start(window, cx);
             }
-        }
-        if std::mem::take(&mut self.clear_composer) {
-            self.composer.update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        if std::mem::take(&mut self.restore_draft) {
-            let (text, mentions) = self.draft_owner.and_then(|o| self.drafts.remove(&o)).unwrap_or_default();
-            *self.file_mentions.borrow_mut() = mentions;
-            self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
         }
         if std::mem::take(&mut self.restore_project_inputs) {
             let (commit, search) = self.project_inputs.remove(&self.project).unwrap_or_default();
@@ -1962,10 +2960,13 @@ impl Render for Workspace {
                 self.commit_message.update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
-        // Instruction files are looked for once per project.
+        // Instruction files and skills are looked for once per project.
         let root = self.current_project().path.clone();
         if !self.instructions.contains_key(&root) {
             self.instructions.insert(root.clone(), instruction_files(root.as_deref()));
+        }
+        if !self.skills.contains_key(&root) {
+            self.skills.insert(root.clone(), discover_skills(root.as_deref()));
         }
         // The Files page lists the project root as soon as it is first shown.
         if let Some(root) = self.current_project().path.clone()
@@ -1974,12 +2975,27 @@ impl Render for Workspace {
             self.listings.insert(root.clone(), list(&root, false));
         }
         let colors = palette(cx);
-        let center = ui::col()
+        let show_tabs = self.tabs.len() > 1
+            || !matches!(self.tabs.first().map(|tab| &tab.kind), Some(TabKind::Chat));
+        let center = div()
             .size_full()
             .min_w_0()
-            .child(self.tabs_view(window, cx))
-            .child(div().flex_1().min_h_0().child(self.content(window, cx)));
-        let body = if self.side_open {
+            .p(px(6.))
+            .pt_0()
+            .bg(rgb(colors.chrome))
+            .child(
+                ui::col()
+                    .size_full()
+                    .min_w_0()
+                    .bg(rgb(colors.background))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .overflow_hidden()
+                    .when(show_tabs, |s| s.child(self.tabs_view(window, cx)))
+                    .child(div().flex_1().min_h_0().child(self.content(window, cx))),
+            );
+        let body = if self.side_open || self.side_exiting {
             h_resizable("side-panels")
                 .with_state(&self.side_panels)
                 .child(resizable_panel().size_range(px(420.)..Pixels::MAX).child(center))
@@ -1987,32 +3003,69 @@ impl Render for Workspace {
                     resizable_panel()
                         .size(px(300.))
                         .size_range(px(240.)..px(480.))
-                        .child(self.side_view(cx)),
+                        .child(
+                            crate::motion::entrance_fill(
+                                "workspace-side-panel",
+                                self.side_open,
+                                if self.side_motion.is_some() && !crate::motion::reduced() {
+                                    crate::motion::Surface::RightPanel
+                                } else {
+                                    crate::motion::Surface::Instant
+                                },
+                                self.side_view(cx),
+                            )
+                            .started_at(
+                                self.side_motion
+                                    .map_or_else(Instant::now, MotionAction::started_at),
+                            ),
+                        ),
                 )
                 .into_any_element()
         } else {
             center.into_any_element()
         };
-        let main = if self.dashboard_open() {
-            self.dashboard_view(cx)
-        } else if self.threads_open {
+        let content = if self.dashboard_open() {
+            self.dashboard_view(cx).into_any_element()
+        } else {
+            body
+        };
+        let main = if self.threads_open || self.threads_exiting {
             h_resizable("thread-panels")
                 .with_state(&self.thread_panels)
                 .child(
                     resizable_panel()
                         .size(px(260.))
                         .size_range(px(200.)..px(400.))
-                        .child(self.threads_view(cx)),
+                        .child(
+                            crate::motion::entrance_fill(
+                                "workspace-thread-panel",
+                                self.threads_open,
+                                if self.threads_motion.is_some() && !crate::motion::reduced() {
+                                    crate::motion::Surface::LeftPanel
+                                } else {
+                                    crate::motion::Surface::Instant
+                                },
+                                self.threads_view(cx),
+                            )
+                            .started_at(
+                                self.threads_motion
+                                    .map_or_else(Instant::now, MotionAction::started_at),
+                            ),
+                        ),
                 )
-                .child(resizable_panel().size_range(px(480.)..Pixels::MAX).child(body))
+                .child(
+                    resizable_panel()
+                        .size_range(px(480.)..Pixels::MAX)
+                        .child(content),
+                )
                 .into_any_element()
         } else {
-            body
+            content
         };
         ui::col()
             .relative()
             .size_full()
-            .bg(rgb(colors.background))
+            .bg(rgb(colors.chrome))
             .text_color(rgb(colors.text))
             .font_family(crate::theme::ui_font())
             .text_size(px(crate::theme::ui_size()))
@@ -2020,13 +3073,38 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::steer_now))
+            .on_action(cx.listener(|s, _: &SmartNewline, window, cx| {
+                s.apply_composer_command(points::Command::SmartNewline, window, cx)
+            }))
+            .on_action(cx.listener(|s, _: &NumberLines, window, cx| {
+                s.apply_composer_command(points::Command::NumberLines, window, cx)
+            }))
+            .on_action(cx.listener(|s, _: &MovePointUp, window, cx| {
+                s.apply_composer_command(points::Command::MoveUp, window, cx)
+            }))
+            .on_action(cx.listener(|s, _: &MovePointDown, window, cx| {
+                s.apply_composer_command(points::Command::MoveDown, window, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SelectComposerVisualUp, window, cx| {
+                s.select_composer_visual_row(false, window, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SelectComposerVisualDown, window, cx| {
+                s.select_composer_visual_row(true, window, cx)
+            }))
             .on_action(cx.listener(Self::add_to_chat))
             .on_action(cx.listener(|s, _: &ToggleThreads, _, cx| {
                 s.threads_open = !s.threads_open;
+                s.threads_exiting = false;
+                s.threads_exit_generation = s.threads_exit_generation.wrapping_add(1);
+                s.threads_motion = None;
                 cx.notify();
             }))
             .on_action(cx.listener(|s, _: &ToggleSide, _, cx| {
                 s.side_open = !s.side_open;
+                s.side_exiting = false;
+                s.side_exit_generation = s.side_exit_generation.wrapping_add(1);
+                s.side_motion = None;
                 cx.notify();
             }))
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close(s.active, cx)))
@@ -2035,7 +3113,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Context, cx)))
             .on_action(cx.listener(|s, _: &ShowChanges, _, cx| s.show_side(Side::Changes, cx)))
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
-            .on_action(cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(window, cx)))
+            .on_action(cx.listener(|s, _: &ShowBudget, _, cx| s.show_side(Side::Budget, cx)))
+            .on_action(cx.listener(|s, _: &ShowSkills, _, cx| s.show_side(Side::Skills, cx)))
+            .on_action(
+                cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(false, window, cx)),
+            )
             .on_action(cx.listener(Self::open_prefs))
             .on_action(cx.listener(|s, _: &GoToDefinition, window, cx| s.go_to_definition(window, cx)))
             .on_action(cx.listener(|s, _: &FindReferences, window, cx| s.find_references(window, cx)))
@@ -2098,6 +3180,8 @@ impl Render for Workspace {
                 }
                 if s.servers.hover.as_ref().is_some_and(|h| h.text.is_some()) {
                     s.close_card(cx);
+                } else if s.remote.open {
+                    s.close_remote(cx);
                 } else if s.effort_open {
                     s.close_effort(cx);
                 } else if s.usage_open() {
@@ -2126,59 +3210,154 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.rail(cx))
                     .child(div().flex_1().min_w_0().child(main)),
             )
             .child(self.status(cx))
-            .when(self.prefs_open, |root| root.child(self.preferences_view(cx)))
-            .when_some(self.effort_open.then(|| self.effort_view(cx)).flatten(), |root, view| {
-                let at = self.anchors.borrow().get("effort").map(|b| b.top_right() - point(px(0.), px(6.)));
+            .when(self.prefs_open || self.prefs_exiting, |root| {
+                root.child(self.preferences_view(cx))
+            })
+            .when(self.remote.open, |root| {
+                let at = self
+                    .anchors
+                    .borrow()
+                    .get(remote::ANCHOR)
+                    .map(|bounds| point(bounds.left(), bounds.top() - px(6.)));
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Corner::BottomLeft)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
-                            .child(view),
+                            .child(self.remote_view(cx)),
                     )
                     .with_priority(2),
                 )
             })
-            .when_some(self.usage_open().then(|| self.usage_view(cx)).flatten(), |root, view| {
-                let at = self.anchors.borrow().get("usage").map(|b| b.top_right() - point(px(0.), px(6.)));
-                root.child(
-                    deferred(
-                        anchored()
-                            .anchor(Corner::BottomRight)
-                            .position(at.unwrap_or_default())
-                            .snap_to_window_with_margin(px(8.))
-                            .child(view),
+            .when_some(
+                self.effort_open.then(|| self.effort_view(cx)).flatten(),
+                |root, view| {
+                    let at = self
+                        .anchors
+                        .borrow()
+                        .get("effort")
+                        .map(|b| b.top_right() - point(px(0.), px(6.)));
+                    let motion = self.effort_motion;
+                    let surface =
+                        if motion.is_some_and(MotionAction::active) && !crate::motion::reduced() {
+                            crate::motion::Surface::popover(Corner::BottomRight)
+                        } else {
+                            crate::motion::Surface::Instant
+                        };
+                    root.child(
+                        deferred(
+                            anchored()
+                                .anchor(Corner::BottomRight)
+                                .position(at.unwrap_or_default())
+                                .snap_to_window_with_margin(px(8.))
+                                .child(
+                                    crate::motion::entrance(
+                                        SharedString::from(format!(
+                                            "effort-entrance-{}",
+                                            motion.map_or(0, MotionAction::id)
+                                        )),
+                                        true,
+                                        surface,
+                                        view,
+                                    )
+                                    .started_at(
+                                        motion.map_or_else(Instant::now, MotionAction::started_at),
+                                    ),
+                                ),
+                        )
+                        .with_priority(2),
                     )
-                    .with_priority(2),
-                )
-            })
-            .when_some(self.renaming.is_some().then(|| self.rename_view(cx)), |root, view| {
-                root.child(
-                    deferred(
-                        anchored()
-                            .anchor(Corner::TopLeft)
-                            .position(self.rename_position)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(view),
+                },
+            )
+            .when_some(
+                self.usage_open().then(|| self.usage_view(cx)).flatten(),
+                |root, view| {
+                    let at = self
+                        .anchors
+                        .borrow()
+                        .get("usage")
+                        .map(|b| b.top_right() - point(px(0.), px(6.)));
+                    let motion = self.usage_motion;
+                    let surface =
+                        if motion.is_some_and(MotionAction::active) && !crate::motion::reduced() {
+                            crate::motion::Surface::popover(Corner::BottomRight)
+                        } else {
+                            crate::motion::Surface::Instant
+                        };
+                    root.child(
+                        deferred(
+                            anchored()
+                                .anchor(Corner::BottomRight)
+                                .position(at.unwrap_or_default())
+                                .snap_to_window_with_margin(px(8.))
+                                .child(
+                                    crate::motion::entrance(
+                                        SharedString::from(format!(
+                                            "usage-entrance-{}",
+                                            motion.map_or(0, MotionAction::id)
+                                        )),
+                                        true,
+                                        surface,
+                                        view,
+                                    )
+                                    .started_at(
+                                        motion.map_or_else(Instant::now, MotionAction::started_at),
+                                    ),
+                                ),
+                        )
+                        .with_priority(2),
                     )
-                    .with_priority(3),
-                )
-            })
+                },
+            )
+            .when_some(
+                self.renaming.is_some().then(|| self.rename_view(cx)),
+                |root, view| {
+                    root.child(
+                        deferred(
+                            anchored()
+                                .anchor(Corner::TopLeft)
+                                .position(self.rename_position)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(view),
+                        )
+                        .with_priority(3),
+                    )
+                },
+            )
             .when_some(self.lsp_overlay(cx), |root, overlay| root.child(overlay))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.popup.clone(), |root, menu| {
+                let motion_id = self.popup_motion;
+                let surface =
+                    if motion_id.is_some_and(MotionAction::active) && !crate::motion::reduced() {
+                        crate::motion::Surface::popover(self.popup_corner)
+                    } else {
+                        crate::motion::Surface::Instant
+                    };
                 root.child(
                     deferred(
                         anchored()
                             .anchor(self.popup_corner)
                             .position(self.popup_position)
                             .snap_to_window_with_margin(px(8.))
-                            .child(menu),
+                            .child(
+                                crate::motion::entrance(
+                                    SharedString::from(format!(
+                                        "menu-entrance-{}",
+                                        motion_id.map_or(0, MotionAction::id)
+                                    )),
+                                    true,
+                                    surface,
+                                    menu,
+                                )
+                                .started_at(
+                                    motion_id.map_or_else(Instant::now, MotionAction::started_at),
+                                ),
+                            ),
                     )
                     .with_priority(2),
                 )

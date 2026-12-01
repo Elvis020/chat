@@ -4,14 +4,21 @@
 //! rust-analyzer is installed.
 // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
 use super::panes::{LineKind, LineSource, diff_lines};
-use super::{TabKind, Workspace, lsp};
-use gpui::{AppContext as _, Context, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px};
+use super::{TabKind, TerminalKey, Workspace, lsp};
+use gpui::{
+    AppContext as _, Context, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, Pixels,
+    Point, TestAppContext, VisualTestContext, point, px,
+};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
+
+mod composer_drafts;
+mod composer_keyboard;
+mod remote_companion;
 
 const COMMITTED_MAIN: &str = "mod util;\n\nfn main() {\n\tlet total = util::twice(21);\n\tlet unused = util::twice(1);\n\tlet café = total + 1;\n\tprintln!(\"{total} {café}\");\n}\n";
 /// The working copy: `unused` removed, `again` added.
@@ -145,6 +152,11 @@ impl Driver<'_> {
         self.settle();
     }
 
+    fn input(&mut self, text: &str) {
+        self.cx.simulate_input(text);
+        self.settle();
+    }
+
     fn picked(&mut self) -> Option<(String, usize)> {
         self.read(|s| s.symbol.as_ref().map(|m| (m.word.to_string(), m.row)))
     }
@@ -179,6 +191,856 @@ impl Driver<'_> {
 
 fn cmd() -> Modifiers {
     Modifiers::command()
+}
+
+/// The titlebar Files action remains available while the single Chat tab keeps
+/// the canvas strip-free. Opening and closing a file restores and removes the
+/// strip without moving either primary action.
+#[gpui::test]
+fn keeps_single_chat_chrome_actions_while_tabs_come_and_go(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    assert!(
+        d.cx.debug_bounds("tabs-strip-1").is_none(),
+        "one Chat tab hides the strip"
+    );
+    let files =
+        d.cx.debug_bounds("title-open-files")
+            .expect("the Files action stays in the titlebar");
+    d.cx.simulate_click(files.center(), Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.side_open && s.side == super::Side::Files));
+
+    // Make the initial blank thread non-blank, so the sidebar action must make
+    // a fresh thread rather than simply focusing this one again.
+    d.act(|s, _| {
+        s.current_thread_mut()
+            .unwrap()
+            .blocks
+            .push(Block::User(Message {
+                text: "existing thread".into(),
+                at: None,
+            }));
+    });
+    let threads_before = d.read(|s| s.current_project().threads.len());
+    let new_thread =
+        d.cx.debug_bounds("sidebar-new-thread")
+            .expect("the sidebar action is drawn");
+    d.cx.simulate_click(new_thread.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s.current_project().threads.len()),
+        threads_before + 1,
+        "the sidebar starts a new thread"
+    );
+    assert!(
+        d.cx.debug_bounds("title-open-files").is_some(),
+        "title actions do not depend on the tab strip"
+    );
+
+    let src =
+        d.cx.debug_bounds("file-row:src")
+            .expect("the source folder is listed");
+    d.cx.simulate_click(src.center(), Modifiers::none());
+    d.settle();
+    let main =
+        d.cx.debug_bounds("file-row:main.rs")
+            .expect("the source file appears after expanding its folder");
+    d.cx.simulate_click(main.center(), Modifiers::none());
+    d.settle();
+    assert!(matches!(d.active(), TabKind::File(path) if path == project.join("src/main.rs")));
+    assert!(
+        d.cx.debug_bounds("tabs-strip-2").is_some(),
+        "an opened file restores the strip"
+    );
+    let close =
+        d.cx.debug_bounds("tab-close-1")
+            .expect("the file tab has a compact close control");
+    assert_eq!(close.size.width, px(22.));
+    assert_eq!(close.size.height, px(22.));
+
+    d.keys("cmd-w");
+    assert_eq!(d.active(), TabKind::Chat);
+    assert!(
+        d.cx.debug_bounds("tabs-strip-1").is_none(),
+        "closing the file returns to the single-tab layout",
+    );
+    assert!(d.cx.debug_bounds("title-open-files").is_some());
+    assert!(d.cx.debug_bounds("sidebar-new-thread").is_some());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Skills policy is a project default, not a retroactive edit to existing
+/// conversations. The measured input comparison also has to be a real pair of
+/// read-only Codex-adapter launches, rather than a catalog estimate.
+#[gpui::test]
+fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestAppContext) {
+    use super::skill_usage::{InputImpact, MeasurementState};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let base = project.parent().unwrap();
+    let skill = project.join(".agents/skills/e2e-skill/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: e2e-skill\ndescription: UI fixture skill\n---\n\nUse the test fixture skill.\n",
+    )
+    .unwrap();
+    let skill = std::fs::canonicalize(&skill).unwrap();
+
+    // The command name deliberately identifies as Codex, but the executable
+    // is only a local wrapper around the checked-in ACP fixture.
+    let adapter = base.join("codex-acp");
+    let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+    std::fs::write(&adapter, "#!/bin/sh\nexec python3 \"$@\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&adapter).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&adapter, permissions).unwrap();
+    }
+    std::fs::write(
+        config.join("settings.json"),
+        serde_json::json!({
+            "projects": [project.clone()],
+            "agents": [{ "name": "Codex fixture", "command": adapter, "args": [mock] }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(1440.), px(1100.)));
+    d.settle();
+    d.keys("cmd-5");
+    d.wait("the fixture skill catalog", 10, |d| {
+        d.read(|s| s.skills.contains_key(&Some(project.clone())))
+    });
+    d.act(|s, cx| {
+        let catalog = s
+            .skills
+            .get_mut(&Some(project.clone()))
+            .expect("opening Skills discovers the project catalog");
+        catalog.retain(|entry| entry.path == skill);
+        cx.notify();
+    });
+
+    // A completed regular turn makes the project's skill appear in the real
+    // history section, so this clicks the loaded-policy action, not a helper.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.composer
+                .update(cx, |c, cx| c.set_value("Use $e2e-skill", window, cx));
+            s.submit(&super::Submit, window, cx);
+        })
+    });
+    d.wait("the fixture skill turn", 10, |d| {
+        d.read(|s| {
+            s.current_thread()
+                .is_some_and(|thread| !thread.state.busy() && !thread.blocks.is_empty())
+        })
+    });
+    let original_id = d.read(|s| s.current_thread().unwrap().id);
+
+    if !d.read(|s| s.side_open && s.side == super::Side::Skills) {
+        d.keys("cmd-5");
+    }
+    d.wait("the loaded skill policy", 10, |d| {
+        d.cx.debug_bounds("loaded-skill-policy").is_some()
+    });
+    let disable = d.cx.debug_bounds("loaded-skill-policy").unwrap();
+    d.cx.simulate_click(disable.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s.settings.disabled_skills_for(&project)),
+        vec![skill.clone()],
+        "the clicked project policy is saved as a canonical skill path"
+    );
+    assert!(
+        d.read(|s| s.current_thread().unwrap().disabled_skills.is_empty()),
+        "the original/resumed conversation keeps its pre-policy snapshot"
+    );
+
+    let new_thread = d.cx.debug_bounds("sidebar-new-thread").unwrap();
+    d.cx.simulate_click(new_thread.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s.current_thread().unwrap().disabled_skills.clone()),
+        vec![skill.clone()],
+        "New Thread takes the disabled-skill policy snapshot"
+    );
+
+    if !d.read(|s| s.side_open && s.side == super::Side::Skills) {
+        d.keys("cmd-5");
+    }
+    d.wait("the enabled input-impact button", 10, |d| {
+        d.read(|s| s.side_open && s.side == super::Side::Skills)
+            && d.cx.debug_bounds("measure-skill-input-impact").is_some()
+            && d.read(|s| s.measurement_key().is_some())
+    });
+    let measure = d.cx.debug_bounds("measure-skill-input-impact").unwrap();
+    d.cx.simulate_click(measure.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        d.read(|s| matches!(
+            s.skill_measurement,
+            MeasurementState::Running { .. }
+                | MeasurementState::Result(_)
+                | MeasurementState::Failed(_)
+        )),
+        "the enabled measurement button starts a disposable probe"
+    );
+    d.wait("the paired Codex measurement", 30, |d| {
+        d.read(|s| {
+            matches!(
+                s.skill_measurement,
+                MeasurementState::Result(_) | MeasurementState::Failed(_)
+            )
+        })
+    });
+    d.read(|s| match &s.skill_measurement {
+        MeasurementState::Result(comparison) => {
+            assert_eq!(comparison.baseline.input, 330);
+            assert_eq!(comparison.changed.input, 190);
+            assert_eq!(comparison.impact, InputImpact::Lower(140));
+        }
+        MeasurementState::Failed(error) => panic!("the read-only paired probe failed: {error:?}"),
+        MeasurementState::Idle | MeasurementState::Running { .. } => {
+            unreachable!("the wait requires a terminal measurement state")
+        }
+    });
+
+    assert!(d.read(|s| s.side_open && s.side == super::Side::Skills));
+    let enable =
+        d.cx.debug_bounds("catalog-skill-policy")
+            .expect("the disabled catalog skill has an enable action");
+    d.cx.simulate_click(enable.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        d.read(|s| s.settings.disabled_skills_for(&project).is_empty()),
+        "re-enabling through the catalog clears the project default"
+    );
+    assert_eq!(
+        d.read(|s| s.current_thread().unwrap().disabled_skills.clone()),
+        vec![skill.clone()],
+        "a policy change does not rewrite the already-created new chat"
+    );
+
+    // Make this snapshot-owning thread non-blank before clicking New Thread
+    // again; the next one must pick up the enabled default.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.composer
+                .update(cx, |c, cx| c.set_value("Use $e2e-skill again", window, cx));
+            s.submit(&super::Submit, window, cx);
+        })
+    });
+    d.wait("the snapshot thread turn", 30, |d| {
+        d.read(|s| {
+            s.current_thread()
+                .is_some_and(|thread| !thread.state.busy())
+        })
+    });
+    let new_thread = d.cx.debug_bounds("sidebar-new-thread").unwrap();
+    d.cx.simulate_click(new_thread.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        d.read(|s| s.current_thread().unwrap().disabled_skills.is_empty()),
+        "future chats use the re-enabled default"
+    );
+
+    d.act(|s, cx| {
+        let original = s
+            .current_project()
+            .threads
+            .iter()
+            .position(|thread| thread.id == original_id)
+            .unwrap();
+        s.select_thread(original, cx);
+        s.save_now();
+    });
+    assert!(
+        d.read(|s| s.current_thread().unwrap().disabled_skills.is_empty()),
+        "resuming the original chat still retains its original enabled snapshot"
+    );
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
+    assert!(
+        settings
+            .get("project_disabled_skills")
+            .is_none_or(|value| value.as_object().is_none_or(|entries| entries.is_empty())),
+        "the enabled policy persists to settings"
+    );
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Projects, their add action, and Settings now live together with threads in
+/// one sidebar. Hiding it must return its full width to the chat canvas, while
+/// the keyboard route to Settings stays available.
+#[gpui::test]
+fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let second_project = project.parent().unwrap().join("second-project");
+    std::fs::create_dir_all(&second_project).unwrap();
+    let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+    let settings = serde_json::json!({
+        "projects": [project.clone(), second_project],
+        "agents": [{ "name": "Mock", "command": "python3", "args": [mock] }],
+    });
+    std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+    let mut d = boot(cx, &config);
+    d.act(|s, _| {
+        s.current_thread_mut()
+            .unwrap()
+            .blocks
+            .push(Block::User(Message {
+                text: "A visible prompt gives the transcript a measurable canvas.".into(),
+                at: None,
+            }));
+    });
+    d.cx.simulate_resize(gpui::size(px(1100.), px(800.)));
+    d.settle();
+
+    assert_eq!(
+        d.read(|s| s.project),
+        1,
+        "the fixture opens its real project, with Chats at index zero"
+    );
+    assert_eq!(d.read(|s| s.projects[0].name.to_string()), "Chats");
+
+    let sidebar =
+        d.cx.debug_bounds("unified-sidebar")
+            .expect("threads, projects, and settings share a sidebar");
+    let chats =
+        d.cx.debug_bounds("sidebar-project-0")
+            .expect("the default Chats project is in the unified sidebar");
+    let current =
+        d.cx.debug_bounds("sidebar-project-1")
+            .expect("the configured project is in the unified sidebar");
+    let settings =
+        d.cx.debug_bounds("open-prefs")
+            .expect("Settings is a footer action in the unified sidebar");
+    let add =
+        d.cx.debug_bounds("add-project")
+            .expect("the compact project add action is drawn");
+    let title_toggle =
+        d.cx.debug_bounds("toggle-side")
+            .expect("the titlebar side toggle is drawn");
+    let footer_toggle =
+        d.cx.debug_bounds("toggle-threads")
+            .expect("the status-bar sidebar toggle is drawn");
+
+    for (name, bounds) in [
+        ("Chats", chats),
+        ("current project", current),
+        ("Settings", settings),
+        ("add project", add),
+    ] {
+        assert!(
+            bounds.left() >= sidebar.left()
+                && bounds.right() <= sidebar.right()
+                && bounds.top() >= sidebar.top()
+                && bounds.bottom() <= sidebar.bottom(),
+            "{name} escaped the unified sidebar: {bounds:?} / {sidebar:?}"
+        );
+    }
+    assert_eq!(add.size.width, px(22.));
+    assert_eq!(add.size.height, px(22.));
+    for (name, bounds) in [
+        ("titlebar toggle", title_toggle),
+        ("status-bar toggle", footer_toggle),
+    ] {
+        assert_eq!(bounds.size.width, px(28.), "{name} has a uniform width");
+        assert_eq!(bounds.size.height, px(28.), "{name} has a uniform height");
+    }
+
+    let first_project =
+        d.cx.debug_bounds("sidebar-project-1")
+            .expect("the first folder project is drawn");
+    let second_project =
+        d.cx.debug_bounds("sidebar-project-2")
+            .expect("the second folder project is drawn");
+    let drag_to = point(second_project.center().x, second_project.bottom() - px(4.));
+    d.cx.simulate_mouse_move(first_project.center(), None, Modifiers::none());
+    d.cx.simulate_mouse_down(first_project.center(), MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_move(
+        first_project.center() + point(px(0.), px(10.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    d.settle();
+    d.cx.simulate_mouse_move(drag_to, MouseButton::Left, Modifiers::none());
+    d.settle();
+    d.cx.simulate_mouse_up(drag_to, MouseButton::Left, Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s
+            .projects
+            .iter()
+            .map(|p| p.name.to_string())
+            .collect::<Vec<_>>()),
+        ["Chats", "second-project", "demo"],
+        "dropping a folder project below its neighbor reorders it without moving Chats"
+    );
+
+    // A quick direct drag has only one movement after mouse-down. It must
+    // still set its slot before the drop event, as this is how a person can
+    // reorder adjacent projects without pausing over an intermediate point.
+    let demo =
+        d.cx.debug_bounds("sidebar-project-2")
+            .expect("the moved project is drawn at its new position");
+    let second_project =
+        d.cx.debug_bounds("sidebar-project-1")
+            .expect("the adjacent project remains a drop target");
+    let quick_drop = point(second_project.center().x, second_project.top() + px(4.));
+    d.cx.simulate_mouse_move(demo.center(), None, Modifiers::none());
+    d.cx.simulate_mouse_down(demo.center(), MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_move(quick_drop, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_up(quick_drop, MouseButton::Left, Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s
+            .projects
+            .iter()
+            .map(|p| p.name.to_string())
+            .collect::<Vec<_>>()),
+        ["Chats", "demo", "second-project"],
+        "a one-move drag reorders adjacent folder projects"
+    );
+    assert_eq!(
+        d.read(|s| {
+            s.settings
+                .projects
+                .iter()
+                .map(|entry| {
+                    entry
+                        .path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        }),
+        ["demo", "second-project"],
+        "the reordered folder projects are saved in their displayed order"
+    );
+
+    d.cx.simulate_click(chats.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s.project),
+        0,
+        "clicking Chats selects its project"
+    );
+
+    let current =
+        d.cx.debug_bounds("sidebar-project-1")
+            .expect("the real project remains selectable");
+    d.cx.simulate_click(current.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s.project),
+        1,
+        "clicking the project row switches back"
+    );
+
+    let settings =
+        d.cx.debug_bounds("open-prefs")
+            .expect("the Settings footer remains after switching projects");
+    d.cx.simulate_click(settings.center(), Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.prefs_open), "the footer opens Preferences");
+    d.keys("escape");
+
+    let canvas_with_sidebar = d.read(|s| s.transcript.bounds().size.width);
+    assert!(
+        canvas_with_sidebar > px(0.),
+        "a visible prompt should create a measurable transcript canvas"
+    );
+    d.keys("cmd-b");
+    assert!(
+        !d.read(|s| s.threads_open),
+        "⌘B hides the whole unified sidebar"
+    );
+    let canvas_without_sidebar = d.read(|s| s.transcript.bounds().size.width);
+    assert!(
+        canvas_without_sidebar >= canvas_with_sidebar + px(200.),
+        "closing the sidebar should return its width to the canvas: {canvas_with_sidebar:?} -> {canvas_without_sidebar:?}"
+    );
+
+    d.keys("cmd-,");
+    assert!(
+        d.read(|s| s.prefs_open),
+        "⌘, still opens Preferences while the sidebar is hidden"
+    );
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Removing a folder project is a reversible sidebar/configuration change: it
+/// falls back to Chats, keeps the live project object available to re-add, and
+/// does not erase unrelated unavailable configuration entries.
+#[gpui::test]
+fn remove_project_from_sidebar_is_reversible_and_persists(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let missing = project.parent().unwrap().join("offline-project");
+    let extra = project.parent().unwrap().join("extra-root");
+    std::fs::create_dir_all(&extra).unwrap();
+    let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+    std::fs::write(
+        config.join("settings.json"),
+        serde_json::json!({
+            "projects": [
+                { "path": project.clone(), "name": "Pinned demo", "folders": [extra.clone()] },
+                missing.clone()
+            ],
+            "agents": [{ "name": "Mock", "command": "python3", "args": [mock] }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+
+    d.act(|s, _| {
+        let thread = s
+            .current_thread_mut()
+            .expect("the opened project has a thread");
+        thread.title = "Recovered sidebar thread".into();
+        thread
+            .blocks
+            .push(Block::User(Message::now("This survives sidebar removal.")));
+        s.save_now();
+    });
+    assert!(
+        d.read(|s| {
+            let Some(store) = &s.store else { return false };
+            crate::store::search(
+                store.path(),
+                &crate::store::search_key(&s.projects[1]),
+                "survives",
+            )
+            .is_ok_and(|matches| !matches.is_empty())
+        }),
+        "the fixture's thread content is saved before sidebar removal"
+    );
+
+    let original_threads = d.read(|s| {
+        s.projects[1]
+            .threads
+            .iter()
+            .map(|thread| thread.id)
+            .collect::<Vec<_>>()
+    });
+    let selected =
+        d.cx.debug_bounds("sidebar-project-1")
+            .expect("the folder project is shown");
+    d.cx.simulate_mouse_move(selected.center(), None, Modifiers::none());
+    d.cx.simulate_mouse_down(selected.center(), MouseButton::Right, Modifiers::none());
+    d.cx.simulate_mouse_up(selected.center(), MouseButton::Right, Modifiers::none());
+    d.settle();
+    let ws = d.ws.clone();
+    let menu_labels = d.cx.update(|_, cx| {
+        ws.read(cx)
+            .popup
+            .clone()
+            .map(|menu| menu.read(cx).labels(cx).0)
+    });
+    assert_eq!(
+        menu_labels,
+        Some(vec![
+            "Rename…".into(),
+            "Add folder…".into(),
+            "Remove from sidebar".into()
+        ]),
+        "the project menu exposes the reversible removal action"
+    );
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        let menu = ws
+            .read(cx)
+            .popup
+            .clone()
+            .expect("the project menu remains open");
+        menu.read(cx).focus_handle(cx).focus(window);
+    });
+    d.keys("down down down enter");
+
+    assert_eq!(
+        d.read(|s| s.project),
+        0,
+        "removing the selected project falls back to Chats"
+    );
+    assert!(
+        d.read(|s| !s.project_visible(1)),
+        "the removed folder is no longer in the sidebar"
+    );
+    assert_eq!(
+        d.read(|s| s
+            .settings
+            .projects
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>()),
+        vec![missing.clone()],
+        "the removed project is omitted, while an unavailable configured project is preserved"
+    );
+
+    // Notification and dashboard routes use select_project too. Selecting a
+    // still-live hidden project is an intentional reveal, not an invisible
+    // workspace switch.
+    d.act(|s, cx| s.select_project(1, cx));
+    assert!(
+        d.read(|s| s.project_visible(1)),
+        "a global project selection reveals it again"
+    );
+    assert_eq!(
+        d.read(|s| s
+            .settings
+            .projects
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>()),
+        vec![project.clone(), missing.clone()],
+        "an intentional reveal is persisted"
+    );
+    d.act(|s, cx| s.remove_project(1, cx));
+
+    d.act(|s, cx| {
+        s.add_project_path(project.clone(), cx);
+        s.save_projects().unwrap();
+    });
+    assert_eq!(
+        d.read(|s| s.project),
+        1,
+        "re-adding a hidden folder selects it"
+    );
+    assert_eq!(
+        d.read(|s| s.projects[1]
+            .threads
+            .iter()
+            .map(|thread| thread.id)
+            .collect::<Vec<_>>()),
+        original_threads,
+        "same-run re-add uses the existing project and leaves its sessions alone"
+    );
+
+    d.act(|s, cx| s.remove_project(1, cx));
+    drop(d);
+
+    let mut d = boot(cx, &config);
+    assert_eq!(
+        d.read(|s| s.projects.len()),
+        1,
+        "a new workspace honors the saved sidebar removal"
+    );
+    assert_eq!(
+        d.read(|s| s
+            .settings
+            .projects
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>()),
+        vec![missing],
+        "reopening keeps unavailable entries rather than silently dropping them"
+    );
+    d.act(|s, cx| s.add_project_path(project.clone(), cx));
+    assert!(
+        d.read(|s| {
+            s.current_thread().is_some_and(|thread| {
+                thread.title == "Recovered sidebar thread"
+                    && thread.blocks.iter().any(|block| matches!(block, Block::User(message) if message.text == "This survives sidebar removal."))
+            })
+        }),
+        "adding the folder after restart reloads its saved title and transcript rather than a new project"
+    );
+    assert_eq!(d.read(|s| s.current_project().name.clone()), "Pinned demo");
+    assert_eq!(d.read(|s| s.current_project().folders.clone()), vec![extra]);
+    assert!(
+        d.read(|s| s.settings.removed_projects.is_empty()),
+        "re-adding a project clears its archived sidebar metadata"
+    );
+    drop(d);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn new_thread_does_not_reuse_a_blank_with_an_old_skill_policy(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let skill = project.join("SKILL.md");
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    let old = d.read(|s| s.current_thread().expect("boot creates a blank thread").id);
+    d.act(|s, cx| {
+        s.settings.set_skill_disabled(&project, &skill, true);
+        s.start_thread(cx);
+    });
+
+    let expected = d.read(|s| s.settings.disabled_skills_for(&project));
+    assert_eq!(
+        d.read(|s| s.current_thread().unwrap().disabled_skills.clone()),
+        expected
+    );
+    assert_ne!(
+        d.read(|s| s.current_thread().unwrap().id),
+        old,
+        "the old blank remains untouched"
+    );
+    assert!(
+        d.read(|s| s
+            .current_project()
+            .threads
+            .iter()
+            .any(|thread| thread.id == old
+                && thread.is_blank()
+                && thread.disabled_skills.is_empty())),
+        "the blank created before the policy change is retained with its original snapshot"
+    );
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Preferences keeps one reversible pointer transition, but keyboard routes
+/// remain immediate and always return focus to the composer on dismissal.
+#[gpui::test]
+fn preferences_pointer_lifecycle_preserves_focus_and_reopens_cleanly(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+
+    let settings = d.cx.debug_bounds("open-prefs").expect("Settings is drawn");
+    let sidebar =
+        d.cx.debug_bounds("unified-sidebar")
+            .expect("the sidebar is drawn");
+    let footer =
+        d.cx.debug_bounds("toggle-threads")
+            .expect("the footer is drawn");
+    d.cx.simulate_click(settings.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        d.read(|s| s.prefs_open && !s.prefs_exiting && s.prefs_motion == !crate::motion::reduced())
+    );
+    assert_eq!(
+        d.cx.debug_bounds("unified-sidebar"),
+        Some(sidebar),
+        "the absolute modal host does not relayout the sidebar"
+    );
+    assert_eq!(
+        d.cx.debug_bounds("toggle-threads"),
+        Some(footer),
+        "the absolute modal host does not relayout the footer"
+    );
+
+    d.keys("escape");
+    assert!(
+        d.read(|s| !s.prefs_open && !s.prefs_exiting),
+        "Escape closes immediately even after a pointer-opened dialog"
+    );
+    let ws = d.ws.clone();
+    let composer_focused = d.cx.update(|window, cx| {
+        ws.read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    });
+    assert!(
+        composer_focused,
+        "dismissal restores the composer focus immediately"
+    );
+
+    // A pointer open is animated, while the keyboard route stays immediate.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.open_prefs_from_click(true, window, cx)));
+    d.settle();
+    assert!(
+        d.read(|s| s.prefs_open && !s.prefs_exiting && s.prefs_motion == !crate::motion::reduced())
+    );
+
+    let scrim =
+        d.cx.debug_bounds("prefs-scrim")
+            .expect("the modal scrim is drawn");
+    d.cx.simulate_click(
+        point(scrim.left() + px(4.), scrim.top() + px(4.)),
+        Modifiers::none(),
+    );
+    d.settle();
+    assert!(
+        d.read(|s| !s.prefs_open && s.prefs_exiting == !crate::motion::reduced()),
+        "pointer dismissal retains only the inert fade-out"
+    );
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.open_prefs_from_click(true, window, cx)));
+    d.settle();
+    assert!(
+        d.read(|s| s.prefs_open && !s.prefs_exiting),
+        "a new open cancels the prior exit generation"
+    );
+
+    d.keys("escape");
+    d.keys("cmd-,");
+    assert!(
+        d.read(|s| s.prefs_open && !s.prefs_exiting && !s.prefs_motion),
+        "keyboard reopening is immediate and supersedes every prior exit"
+    );
+    let scrim =
+        d.cx.debug_bounds("prefs-scrim")
+            .expect("the immediate scrim is drawn");
+    assert!(
+        scrim.left() <= sidebar.left()
+            && scrim.right() >= footer.right()
+            && scrim.top() <= sidebar.top()
+            && scrim.bottom() >= footer.bottom(),
+        "the scrim covers the whole workspace"
+    );
+    let dialog =
+        d.cx.debug_bounds("preferences-dialog")
+            .expect("the immediate dialog is drawn");
+    assert_eq!(
+        dialog.size,
+        gpui::size(px(930.), px(640.)),
+        "the modal keeps its viewport-relative sizing outside the motion wrapper"
+    );
+
+    d.act(|s, cx| s.set_side_open_from_click(false, false, cx));
+    d.act(|s, cx| s.set_side_open_from_click(true, false, cx));
+    assert!(
+        d.read(|s| s.side_open && s.side_motion.is_none()),
+        "keyboard-origin panel activation opens immediately without an entrance"
+    );
+
+    d.act(|s, cx| s.set_side_open_from_click(false, false, cx));
+    d.act(|s, cx| s.set_side_open_from_click(true, true, cx));
+    let pointer_motion = d.read(|s| s.side_motion.expect("pointer open records its action").id());
+    d.act(|s, cx| s.set_side_open_from_click(true, true, cx));
+    assert_eq!(
+        d.read(|s| s
+            .side_motion
+            .expect("repeated open retains its action")
+            .id()),
+        pointer_motion,
+        "reparenting or another open cannot replay a panel entrance"
+    );
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
 #[gpui::test]
@@ -736,7 +1598,9 @@ fn keeps_a_terminal_per_folder(cx: &mut TestAppContext) {
     d.act(|s, cx| s.close(s.active, cx));
     assert_eq!(d.read(terminals), 1);
     let kept = other.clone();
-    assert!(d.read(move |s| s.terminals.contains_key(&kept) && s.terminals.len() == 1));
+    assert!(d.read(
+        move |s| s.terminals.contains_key(&TerminalKey::Folder(kept)) && s.terminals.len() == 1
+    ));
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -845,6 +1709,88 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     d.keys("cmd-v");
     let value = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert_eq!(value, "hi there");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// The prompt rail survives a normally sized chat pane, leaves the messages it
+/// navigates unobscured, and its dots stop receiving clicks below its minimum
+/// width before returning when the pane grows again.
+#[gpui::test]
+fn prompt_rail_tracks_chat_width_without_covering_prompts(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.act(|s, _| {
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message {
+            text: "First prompt stays clear of its navigation dot".into(),
+            at: None,
+        }));
+        for n in 0..80 {
+            thread.blocks.push(Block::Text(format!("Reply line {n}")));
+        }
+        thread.blocks.push(Block::User(Message {
+            text: "Newest prompt".into(),
+            at: None,
+        }));
+    });
+
+    // This is a typical laptop-sized application window, not a window-width
+    // assumption: confirm the measured chat pane itself has room for the rail.
+    d.cx.simulate_resize(gpui::size(px(1100.), px(800.)));
+    d.settle();
+    let roomy_width = d.read(|s| s.transcript.bounds().size.width);
+    assert!(
+        (px(520.)..px(816.)).contains(&roomy_width),
+        "the laptop-sized window should measure a compact-but-usable chat pane, got {roomy_width:?}"
+    );
+    let rail =
+        d.cx.debug_bounds("prompt-rail")
+            .expect("the rail is drawn in a roomy chat pane");
+    let dot =
+        d.cx.debug_bounds("prompt-dot-0")
+            .expect("the first prompt has a navigation dot");
+    let text =
+        d.cx.debug_bounds("prompt-text-80")
+            .expect("the mounted assistant reply is drawn");
+    assert!(rail.size.width > px(0.));
+    assert!(
+        dot.right() <= text.left(),
+        "the prompt dot overlaps the transcript gutter: {dot:?} / {text:?}"
+    );
+
+    // `debug_bounds` keeps removed elements for a frame, so prove that a
+    // narrow pane does not still have a live dot by clicking its former spot.
+    // The dot handler alone lets go of transcript following.
+    d.cx.simulate_resize(gpui::size(px(700.), px(800.)));
+    d.settle();
+    let narrow_width = d.read(|s| s.transcript.bounds().size.width);
+    assert!(
+        narrow_width < px(520.),
+        "the narrow window should put the chat pane below the rail threshold, got {narrow_width:?}"
+    );
+    let was_following = d.read(|s| s.follow);
+    d.cx.simulate_click(dot.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        was_following && d.read(|s| s.follow),
+        "a hidden prompt dot still handled a click"
+    );
+
+    d.cx.simulate_resize(gpui::size(px(1100.), px(800.)));
+    d.settle();
+    d.settle();
+    let returned =
+        d.cx.debug_bounds("prompt-dot-0")
+            .expect("the prompt dot returns after widening");
+    d.cx.simulate_click(returned.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        !d.read(|s| s.follow),
+        "the returned prompt dot handles its click"
+    );
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1208,6 +2154,149 @@ fn searches_and_closes_settings(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// The Agents form rejects incomplete values, adds an ACP command once on
+/// Enter, saves it, and resets all three fields for the next agent.
+#[gpui::test]
+fn adds_custom_agents_from_preferences_form(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.keys("cmd-,");
+
+    let agents =
+        d.cx.debug_bounds("prefs-section-Agents")
+            .expect("Agents is available in Preferences");
+    d.cx.simulate_click(agents.center(), Modifiers::none());
+    d.settle();
+
+    let (name, command, args, initial_agents) = d.read(|s| {
+        (
+            s.pref_agent_name.clone(),
+            s.pref_agent_command.clone(),
+            s.pref_agent_args.clone(),
+            s.settings.agents.len(),
+        )
+    });
+
+    // Enter ignores an incomplete form, then a name containing only whitespace
+    // is no more valid than an empty name.
+    d.cx.update(|window, cx| name.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("Name only");
+    d.keys("enter");
+    assert_eq!(
+        d.read(|s| s.settings.agents.len()),
+        initial_agents,
+        "Enter does not add an agent without a command"
+    );
+    assert_eq!(
+        d.cx.update(|_, cx| name.read(cx).value().to_string()),
+        "Name only",
+        "a rejected Enter keeps the unfinished name intact"
+    );
+    d.cx.update(|window, cx| {
+        name.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("", window, cx);
+        })
+    });
+    d.input(" ");
+    d.cx.update(|window, cx| command.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("python3");
+    d.keys("enter");
+    assert_eq!(
+        d.read(|s| s.settings.agents.len()),
+        initial_agents,
+        "Enter does not add a whitespace-only name"
+    );
+    assert_eq!(
+        d.cx.update(|_, cx| {
+            (
+                name.read(cx).value().to_string(),
+                command.read(cx).value().to_string(),
+            )
+        }),
+        (" ".to_string(), "python3".to_string()),
+        "a rejected Enter preserves the whitespace-only attempt without adding a newline"
+    );
+
+    // Clear that rejected attempt, then type into each actual form field and
+    // submit with Enter from the optional arguments field.
+    d.cx.update(|window, cx| {
+        name.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("", window, cx);
+        })
+    });
+    d.cx.update(|window, cx| {
+        command.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("", window, cx);
+        })
+    });
+    d.cx.update(|window, cx| name.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("Local Agent");
+    d.cx.update(|window, cx| command.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("python3");
+    d.cx.update(|window, cx| args.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("-m acp");
+    d.keys("enter");
+
+    let added = d.read(|s| {
+        s.settings
+            .agents
+            .iter()
+            .filter(|agent| agent.name == "Local Agent")
+            .count()
+    });
+    assert_eq!(added, 1, "one Enter adds exactly one custom agent");
+    assert_eq!(
+        d.cx.update(|_, cx| {
+            (
+                name.read(cx).value().to_string(),
+                command.read(cx).value().to_string(),
+                args.read(cx).value().to_string(),
+            )
+        }),
+        (String::new(), String::new(), String::new()),
+        "a successful submission clears the form"
+    );
+    assert!(
+        crate::settings::Settings::load()
+            .agents
+            .iter()
+            .any(|agent| agent.name == "Local Agent"
+                && agent.command == "python3"
+                && agent.args == vec!["-m", "acp"]),
+        "the entered agent persists to the isolated fixture settings"
+    );
+
+    // Real typing enables the visible button; clicking it adds a second,
+    // argument-free agent rather than merely inspecting a derived state.
+    d.cx.update(|window, cx| name.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("Click Agent");
+    d.cx.update(|window, cx| command.update(cx, |input, cx| input.focus(window, cx)));
+    d.input("node");
+    let add =
+        d.cx.debug_bounds("add-custom-agent")
+            .expect("the enabled Add agent button is drawn");
+    d.cx.simulate_click(add.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| {
+            s.settings
+                .agents
+                .iter()
+                .filter(|agent| agent.name == "Click Agent" && agent.command == "node")
+                .count()
+        }),
+        1,
+        "the enabled button submits the typed command once"
+    );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// The limit in the status bar opens the usage widget, with the week's bar and
 /// the five-hour clock; a second click, Escape or a click away closes it.
 #[gpui::test]
@@ -1287,6 +2376,109 @@ fn counts_turns_on_the_dashboard(cx: &mut TestAppContext) {
     assert_eq!(d.read(|s| s.dashboard.as_ref().map(|d| d.range)), Some(crate::stats::Range::Year));
     d.keys("escape");
     assert!(d.read(|s| !s.dashboard_open()), "Escape closes it");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// While an edit permission holds the first turn open, Return preserves the
+/// follow-up backlog and ⌘Return injects an explicit steer ahead of it. The
+/// compact send menu reaches the same direct-steer path.
+#[gpui::test]
+fn macos_split_send_queues_by_default_and_steers_explicitly(cx: &mut TestAppContext) {
+    use crate::model::Block;
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    d.input("first turn waits for edit permission");
+    d.keys("enter");
+    d.wait("the first edit permission", 30, |d| {
+        d.read(|s| {
+            s.current_thread()
+                .is_some_and(|t| t.awaiting_user() && t.can_steer_now())
+        })
+    });
+
+    d.input("queued first");
+    d.keys("enter");
+    d.input("queued second");
+    d.keys("enter");
+    assert_eq!(
+        d.read(|s| s.current_thread().unwrap().queued.len()),
+        2,
+        "Return queues every active follow-up"
+    );
+
+    d.input("urgent keyboard steer");
+    d.keys("cmd-enter");
+    d.wait("the keyboard steer", 10, |d| {
+        d.read(|s| {
+            let t = s.current_thread().unwrap();
+            t.blocks.iter().any(|b| matches!(b, Block::Text(text) if text.contains("Steered: urgent keyboard steer")))
+                && t.can_steer_now()
+        })
+    });
+    assert_eq!(
+        d.read(|s| s
+            .current_thread()
+            .unwrap()
+            .queued
+            .iter()
+            .map(|m| m.shown.to_string())
+            .collect::<Vec<_>>()),
+        ["queued first", "queued second"],
+        "steering does not reorder the queued backlog"
+    );
+
+    d.input("urgent menu steer");
+    let trigger =
+        d.cx.debug_bounds("send-actions")
+            .expect("the active composer exposes split send actions");
+    d.cx.simulate_click(trigger.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        d.cx.debug_bounds("menu").is_some(),
+        "the split menu opens from its debug selector"
+    );
+    d.keys("down down enter");
+    d.wait("the menu steer", 10, |d| {
+        d.read(|s| {
+            let t = s.current_thread().unwrap();
+            t.blocks.iter().any(
+                |b| matches!(b, Block::Text(text) if text.contains("Steered: urgent menu steer")),
+            )
+        })
+    });
+    assert_eq!(d.read(|s| s.current_thread().unwrap().queued.len()), 2);
+
+    let permission = d.read(|s| {
+        s.current_thread()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Permission(p) if p.chosen.is_none() => Some(p.id),
+                _ => None,
+            })
+    });
+    d.act(|s, cx| {
+        s.answer(
+            permission.unwrap(),
+            Some(("yes".into(), "Allow".into())),
+            cx,
+        )
+    });
+    d.wait("the queued first turn", 30, |d| {
+        d.read(|s| {
+            s.current_thread().is_some_and(|t| {
+                t.blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::User(m) if m.text.as_ref() == "queued first"))
+            })
+        })
+    });
+
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1371,5 +2563,285 @@ fn plays_a_pin_mission_from_the_status_bar(cx: &mut TestAppContext) {
     d.act(|s, cx| s.set_missions(false, cx));
     let ws = d.ws.clone();
     assert!(d.cx.update(|_, cx| ws.update(cx, |s, cx| s.mission_button(cx).is_none())));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Reduced motion keeps an incorrect PIN visibly marked, but never makes the
+/// next attempt wait for an animation that is not being shown.
+#[gpui::test]
+fn reduced_motion_retries_a_pin_immediately(cx: &mut TestAppContext) {
+    use crate::missions::{Mission, Phase};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var_os("CHAT_REDUCE_MOTION");
+    unsafe { std::env::set_var("CHAT_REDUCE_MOTION", "1") };
+
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        let mut mission = Mission::new(99, 7, crate::model::now_ms());
+        mission.pin = "1234".into();
+        mission.phase = Phase::Recall { tries: 0 };
+        s.missions.active = Some(mission);
+        cx.notify();
+    });
+    let mail =
+        d.cx.debug_bounds("mission-button")
+            .expect("the offered mission is visible");
+    d.cx.simulate_click(mail.center(), Modifiers::none());
+    d.settle();
+
+    d.keys("0 0 0 0");
+    assert!(d.read(|s| {
+        matches!(
+            s.missions.active.as_ref().map(|m| m.phase),
+            Some(Phase::Recall { tries: 1 })
+        ) && s.mission_ui.entry.is_empty()
+    }));
+
+    d.keys("1 2 3 4");
+    assert!(d.read(|s| matches!(
+        s.missions.active.as_ref().map(|m| m.phase),
+        Some(Phase::Done { solved: true })
+    )));
+
+    match previous {
+        Some(value) => unsafe { std::env::set_var("CHAT_REDUCE_MOTION", value) },
+        None => unsafe { std::env::remove_var("CHAT_REDUCE_MOTION") },
+    }
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A short conversation keeps its content at the top of the readable pane;
+/// virtual-list sizing must not vertically center or collapse it.
+#[gpui::test]
+fn short_thread_starts_at_the_top_of_the_transcript(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.act(|s, _| {
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message {
+            text: "A short question.".into(),
+            at: Some(1_000),
+        }));
+        thread
+            .blocks
+            .push(Block::Text("A short **answer**.".into()));
+    });
+    let transcript = d.read(|s| s.transcript.bounds());
+    let reply =
+        d.cx.debug_bounds("prompt-text-1")
+            .expect("the visible short reply is mounted");
+    assert!(
+        reply.top() <= transcript.top() + px(160.),
+        "short conversation drifted from the top: {reply:?} / {transcript:?}"
+    );
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A reopened, variable-height transcript builds only rows near the viewport;
+/// ordinary wheel scrolling changes that small window without reconstructing
+/// every historical message.
+#[gpui::test]
+fn virtualizes_a_long_persisted_thread_while_wheeling(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let previous_motion = std::env::var_os("CHAT_REDUCE_MOTION");
+    unsafe { std::env::set_var("CHAT_REDUCE_MOTION", "1") };
+    let (project, config) = fixture();
+    {
+        let mut d = boot(cx, &config);
+        d.act(|s, _| {
+            let thread = s.current_thread_mut().unwrap();
+            for turn in 0..240 {
+                if turn % 12 == 0 {
+                    thread.blocks.push(Block::User(Message {
+                        text: format!("Question {turn}: explain the synthetic fixture.").into(),
+                        at: Some(1_000 + turn as i64),
+                    }));
+                } else {
+                    let text = match turn % 3 {
+                        0 => format!("## Reply {turn}\n\nA variable-height paragraph with **markdown** and a [link](https://example.test/{turn})."),
+                        1 => format!("```rust\nfn example_{turn}() -> usize {{\n    {turn}\n}}\n```"),
+                        _ => format!("Reply {turn}\n\n- first detail\n- second detail\n- third detail"),
+                    };
+                    thread.blocks.push(Block::Text(text));
+                }
+            }
+        });
+        d.act(|s, _| s.save_now());
+    }
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    let sample = |d: &mut Driver, label: &str| {
+        let (offset, max) = d.read(|s| (s.transcript.offset().y, s.transcript.max_offset().height));
+        let probe = d.read(|s| s.transcript_render_probe());
+        eprintln!(
+            "long-thread {label}: built_rows={:?} built_blocks={:?} total_rows={} logical_markdown_parses={} offset={offset:?} max={max:?}",
+            probe.built_rows,
+            probe.built_block_ids,
+            probe.total_rows,
+            probe.logical_markdown_parses,
+        );
+        probe
+    };
+
+    let bottom = sample(&mut d, "bottom");
+    assert!(
+        bottom.peak_rich_rows_built < bottom.total_rows / 4,
+        "cold reopen built too many rich rows: {bottom:?}"
+    );
+    let transcript = d.read(|s| s.transcript.bounds());
+    d.cx.simulate_event(gpui::ScrollWheelEvent {
+        position: transcript.center(),
+        delta: gpui::ScrollDelta::Lines(point(0., 10_000.)),
+        ..Default::default()
+    });
+    d.settle();
+    let top = sample(&mut d, "top");
+    let distant_dot =
+        d.cx.debug_bounds("prompt-dot-180")
+            .expect("the rail retains a control for a distant prompt");
+    d.cx.simulate_click(distant_dot.center(), Modifiers::none());
+    d.settle();
+    let distant = sample(&mut d, "distant prompt");
+    assert!(
+        distant.built_block_ids.contains(&180),
+        "the distant prompt did not mount its target: {distant:?}"
+    );
+    let distant_text =
+        d.cx.debug_bounds("prompt-text-181")
+            .expect("the text following the distant prompt is mounted");
+    assert!(
+        distant_text.top() >= transcript.top() && distant_text.bottom() <= transcript.bottom(),
+        "the distant prompt text is outside the viewport: {distant_text:?} / {transcript:?}"
+    );
+    d.cx.simulate_event(gpui::ScrollWheelEvent {
+        position: transcript.center(),
+        delta: gpui::ScrollDelta::Lines(point(0., 10_000.)),
+        ..Default::default()
+    });
+    d.settle();
+    let mut wheel_redraws = Vec::new();
+    for _ in 0..24 {
+        let started = Instant::now();
+        d.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: transcript.center(),
+            delta: gpui::ScrollDelta::Lines(point(0., -10.)),
+            ..Default::default()
+        });
+        d.settle();
+        wheel_redraws.push(started.elapsed());
+    }
+    let middle = sample(&mut d, "middle");
+    wheel_redraws.sort();
+    eprintln!(
+        "long-thread p50 wheel+redraw={:?}",
+        wheel_redraws[wheel_redraws.len() / 2]
+    );
+    for (label, probe) in [("bottom", &bottom), ("top", &top), ("middle", &middle)] {
+        assert_eq!(
+            probe.total_rows, 240,
+            "{label} retains the whole history logically"
+        );
+        assert!(
+            probe.built_rows.len() < probe.total_rows / 4,
+            "{label} rebuilt too much history: {probe:?}"
+        );
+        assert_eq!(
+            probe.logical_markdown_parses, 0,
+            "{label} reparsed logical Markdown on a steady frame: {probe:?}"
+        );
+    }
+    assert!(
+        top.built_block_ids.iter().all(|&block| block < 30),
+        "top painted a distant range: {top:?}"
+    );
+    assert!(
+        middle
+            .built_block_ids
+            .iter()
+            .all(|&block| (30..180).contains(&block)),
+        "middle did not paint its own range: {middle:?}"
+    );
+    assert!(
+        bottom.built_block_ids.iter().all(|&block| block >= 210),
+        "bottom painted an earlier range: {bottom:?}"
+    );
+
+    let reading_anchor = d.read(|s| s.transcript.state().logical_scroll_top());
+    d.cx.simulate_resize(gpui::size(px(900.), px(760.)));
+    d.settle();
+    // Include both the resize frame and the subsequent normal redraw.
+    d.act(|_, cx| cx.notify());
+    d.settle();
+    let resized = d.read(|s| s.transcript_render_probe());
+    assert!(
+        resized.peak_rich_rows_built < resized.total_rows / 4,
+        "resize rebuilt history: {resized:?}"
+    );
+    let resized_anchor = d.read(|s| s.transcript.state().logical_scroll_top());
+    let resized_offset = d.read(|s| s.transcript.offset().y);
+    assert!(
+        resized_anchor.item_ix == reading_anchor.item_ix
+            && (resized_anchor.offset_in_item - reading_anchor.offset_in_item).abs() <= px(2.),
+        "resize moved a detached reader from {reading_anchor:?} to {resized_anchor:?}"
+    );
+
+    d.act(|s, _| {
+        s.current_thread_mut()
+            .unwrap()
+            .blocks
+            .push(Block::Text("A new reply while reading.".into()))
+    });
+    let appended = d.read(|s| s.transcript_render_probe());
+    assert_eq!(
+        appended.logical_markdown_parses, 1,
+        "an appended block must parse only itself, not historic Markdown: {appended:?}"
+    );
+    let (after_reading, still_reading) = d.read(|s| (s.transcript.offset().y, !s.follow));
+    assert!(
+        (after_reading - resized_offset).abs() <= px(2.),
+        "new output moved a reader from {resized_offset:?} to {after_reading:?}"
+    );
+    assert!(
+        still_reading,
+        "new output takes over only when already at the end"
+    );
+
+    let resized_transcript = d.read(|s| s.transcript.bounds());
+    d.cx.simulate_event(gpui::ScrollWheelEvent {
+        position: resized_transcript.center(),
+        delta: gpui::ScrollDelta::Lines(point(0., -10_000.)),
+        ..Default::default()
+    });
+    d.settle();
+    d.act(|s, _| {
+        s.current_thread_mut()
+            .unwrap()
+            .blocks
+            .push(Block::Text("A new reply while following.".into()))
+    });
+    let (end_offset, end_max, following) = d.read(|s| {
+        (
+            s.transcript.offset().y,
+            s.transcript.max_offset().height,
+            s.follow,
+        )
+    });
+    assert!(
+        following && (end_offset + end_max).abs() <= px(2.),
+        "following output must stay at bottom: {end_offset:?} / {end_max:?}"
+    );
+    match previous_motion {
+        Some(value) => unsafe { std::env::set_var("CHAT_REDUCE_MOTION", value) },
+        None => unsafe { std::env::remove_var("CHAT_REDUCE_MOTION") },
+    }
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }

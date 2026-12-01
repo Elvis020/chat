@@ -7,14 +7,17 @@ mod lsp;
 mod menu;
 mod missions;
 mod model;
+mod motion;
 mod notify;
 mod pasteboard;
+mod remote;
 mod settings;
 mod stats;
 mod store;
 mod theme;
 mod workspace;
 mod worktree_tool;
+mod ztk;
 use gpui::*;
 use gpui_component::{Root, TitleBar};
 use workspace::*;
@@ -34,11 +37,26 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-1", ShowContext, None),
         KeyBinding::new("cmd-2", ShowChanges, None),
         KeyBinding::new("cmd-3", ShowFiles, None),
+        KeyBinding::new("cmd-4", ShowBudget, None),
+        KeyBinding::new("cmd-5", ShowSkills, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
+        KeyBinding::new("cmd-enter", SteerNow, Some("Composer > Input")),
+        KeyBinding::new("shift-enter", SmartNewline, Some("Composer > Input")),
+        // Option-Enter keeps the input component's ordinary literal-newline
+        // behavior. Menus deliberately ignore secondary Enter actions.
         KeyBinding::new(
-            "shift-enter",
-            gpui_component::input::Enter { secondary: false },
+            "alt-enter",
+            gpui_component::input::Enter { secondary: true },
+            Some("Composer > Input"),
+        ),
+        KeyBinding::new("cmd-shift-7", NumberLines, Some("Composer > Input")),
+        KeyBinding::new("alt-shift-up", MovePointUp, Some("Composer > Input")),
+        KeyBinding::new("alt-shift-down", MovePointDown, Some("Composer > Input")),
+        KeyBinding::new("shift-up", SelectComposerVisualUp, Some("Composer > Input")),
+        KeyBinding::new(
+            "shift-down",
+            SelectComposerVisualDown,
             Some("Composer > Input"),
         ),
         // A waiting question card: choose, move between questions, send or skip.
@@ -113,6 +131,8 @@ fn main() {
                     MenuItem::action("Context", ShowContext),
                     MenuItem::action("Changes", ShowChanges),
                     MenuItem::action("Files", ShowFiles),
+                    MenuItem::action("Token Budget", ShowBudget),
+                    MenuItem::action("Skills", ShowSkills),
                     MenuItem::separator(),
                     MenuItem::action("Toggle Threads", ToggleThreads),
                     MenuItem::action("Toggle Side Panel", ToggleSide),

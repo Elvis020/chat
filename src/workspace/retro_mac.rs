@@ -596,7 +596,9 @@ impl Art {
     /// Move time on; true while something is still moving.
     fn advance(&mut self) -> bool {
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
+        // Keep the 15 fps rain in real time, without letting a long inactive gap
+        // make it jump across the glass when the window comes back.
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
 
         let (yaw, pitch) = match self.pointer {
@@ -687,7 +689,17 @@ fn paint(state: &Entity<Art>, bounds: Bounds<Pixels>, colors: Palette, window: &
     if !window.is_window_hovered() {
         state.update(cx, |s, _| s.pointer = None);
     }
-    let turning = state.update(cx, |s, _| s.advance());
+    let reduced = crate::motion::reduced();
+    let turning = state.update(cx, |s, _| {
+        if reduced {
+            s.pointer = None;
+            s.presses.clear();
+            s.last = Instant::now();
+            false
+        } else {
+            s.advance()
+        }
+    });
 
     let (camera, frame) = {
         let art = state.read(cx);
@@ -711,27 +723,29 @@ fn paint(state: &Entity<Art>, bounds: Bounds<Pixels>, colors: Palette, window: &
         }
     }
 
-    let weak = state.downgrade();
-    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-        if !phase.bubble() {
-            return;
-        }
-        let pointer = hit.contains(&e.position).then(|| {
-            let x = f32::from(e.position.x - hit.left()) / f32::from(hit.size.width) * 2. - 1.;
-            let y = f32::from(e.position.y - hit.top()) / f32::from(hit.size.height) * 2. - 1.;
-            (x, y)
-        });
-        let _ = weak.update(cx, |s, cx| {
-            if pointer.is_some() || s.pointer.is_some() {
-                s.pointer = pointer;
-                cx.notify();
+    if !reduced {
+        let weak = state.downgrade();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if !phase.bubble() {
+                return;
             }
+            let pointer = hit.contains(&e.position).then(|| {
+                let x = f32::from(e.position.x - hit.left()) / f32::from(hit.size.width) * 2. - 1.;
+                let y = f32::from(e.position.y - hit.top()) / f32::from(hit.size.height) * 2. - 1.;
+                (x, y)
+            });
+            let _ = weak.update(cx, |s, cx| {
+                if pointer.is_some() || s.pointer.is_some() {
+                    s.pointer = pointer;
+                    cx.notify();
+                }
+            });
         });
-    });
+    }
 
     if turning {
         window.request_animation_frame();
-    } else {
+    } else if !reduced {
         schedule(state, window, cx);
     }
 }

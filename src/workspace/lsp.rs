@@ -937,7 +937,17 @@ impl Workspace {
                     entries
                 });
                 let search = (n > 8).then_some("Filter…");
-                self.open_popover(LOCATIONS, point, gpui::Corner::TopLeft, 460., search, build, window, cx);
+                self.open_popover(
+                    false,
+                    LOCATIONS,
+                    point,
+                    gpui::Corner::TopLeft,
+                    460.,
+                    search,
+                    build,
+                    window,
+                    cx,
+                );
             }
         }
     }

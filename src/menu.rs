@@ -131,6 +131,8 @@ pub struct Menu {
     rows: Rc<std::cell::RefCell<std::collections::HashMap<usize, Bounds<Pixels>>>>,
     /// This menu is another's submenu: its parent decides when it closes.
     nested: bool,
+    /// Hover-opened submenus get a small entrance; keyboard navigation stays instant.
+    pointer_opened: bool,
 }
 impl EventEmitter<DismissEvent> for Menu {}
 impl EventEmitter<Back> for Menu {}
@@ -188,6 +190,7 @@ impl Menu {
             sub_bounds: Rc::default(),
             rows: Rc::default(),
             nested: false,
+            pointer_opened: false,
         }
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -271,6 +274,7 @@ impl Menu {
         let sub = cx.new(|cx| {
             let mut m = Menu::new(build, None, px(220.), window, cx);
             m.nested = true;
+            m.pointer_opened = !focus;
             m
         });
         // Picking something in the submenu closes the whole menu; backing out
@@ -370,15 +374,22 @@ impl Render for Menu {
         let sub = self
             .sub
             .as_ref()
-            .and_then(|(i, m)| Some((m.clone(), *self.rows.borrow().get(i)?)));
+            .and_then(|(i, m)| Some((*i, m.clone(), *self.rows.borrow().get(i)?)));
         // The submenu opens to the right of its item, or to the left when it
         // wouldn't fit there: snapping it back inside the window would cover
         // the menu it came from.
-        let sub = sub.map(|(menu, at)| {
+        let sub = sub.map(|(index, menu, at)| {
             let width = menu.read(cx).width;
-            let fits_right = at.right() + px(6.) + width + px(8.) <= window.viewport_size().width;
-            let (corner, x) = if fits_right { (Corner::TopLeft, at.right() + px(6.)) } else { (Corner::TopRight, at.left() - px(6.)) };
-            (menu, corner, point(x, at.top() - px(5.)))
+            // Leave room for the 4px entrance toward the parent menu, so the
+            // moving submenu never visually overlaps its trigger row.
+            let gap = px(10.);
+            let fits_right = at.right() + gap + width + px(8.) <= window.viewport_size().width;
+            let (corner, x) = if fits_right {
+                (Corner::TopLeft, at.right() + gap)
+            } else {
+                (Corner::TopRight, at.left() - gap)
+            };
+            (index, menu, corner, point(x, at.top() - px(5.)))
         });
         for (i, entry) in entries.into_iter().enumerate() {
             list = list.child(match entry {
@@ -570,7 +581,7 @@ impl Render for Menu {
             // The submenu, beside its item and level with it. Drawn last and
             // outside the list, so nothing covers or clips it; menus are
             // already drawn deferred, so it can't be deferred again.
-            .when_some(sub, |s, (sub, corner, at)| {
+            .when_some(sub, |s, (index, sub, corner, at)| {
                 let sub_bounds = self.sub_bounds.clone();
                 s.child(
                     anchored()
@@ -578,11 +589,29 @@ impl Render for Menu {
                         .position(at)
                         .snap_to_window_with_margin(px(8.))
                         .child(
-                            div().relative().child(sub).child(
-                                canvas(move |bounds, _, _| sub_bounds.set(Some(bounds)), |_, _, _, _| {})
+                            div()
+                                .relative()
+                                .child(crate::motion::entrance(
+                                    ("submenu-entrance", index),
+                                    true,
+                                    if sub.read(cx).pointer_opened && !crate::motion::reduced() {
+                                        crate::motion::Surface::submenu(matches!(
+                                            corner,
+                                            Corner::TopLeft
+                                        ))
+                                    } else {
+                                        crate::motion::Surface::Instant
+                                    },
+                                    sub,
+                                ))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| sub_bounds.set(Some(bounds)),
+                                        |_, _, _, _| {},
+                                    )
                                     .absolute()
                                     .inset_0(),
-                            ),
+                                ),
                         ),
                 )
             })

@@ -45,11 +45,25 @@ pub(super) struct MissionUi {
     shakes: u64,
     /// A wrong answer is being shaken off; typing waits for it.
     shaking: bool,
+    /// A reduced-motion retry stays visibly marked until the next digit.
+    error_feedback: bool,
+    /// Pointer-opened cards enter from their status-bar anchor; keyboard
+    /// activation stays immediate.
+    card_motion: bool,
 }
 
 impl MissionUi {
     pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
-        Self { open: false, entry: String::new(), focus: cx.focus_handle(), tick: None, shakes: 0, shaking: false }
+        Self {
+            open: false,
+            entry: String::new(),
+            focus: cx.focus_handle(),
+            tick: None,
+            shakes: 0,
+            shaking: false,
+            error_feedback: false,
+            card_motion: false,
+        }
     }
 }
 
@@ -67,7 +81,7 @@ impl Workspace {
         }
     }
 
-    fn toggle_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_mission(&mut self, pointer: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The click that closed the card by landing outside it, on this button.
         if self.dismissed.take().is_some_and(|(a, at)| a == ANCHOR && at.elapsed() < Duration::from_millis(400)) {
             return;
@@ -76,6 +90,7 @@ impl Workspace {
             self.close_mission_card(window, cx);
         } else if self.missions.active.is_some() {
             self.mission_ui.open = true;
+            self.mission_ui.card_motion = pointer;
             if !self.mission_ui.shaking {
                 self.mission_ui.entry.clear();
             }
@@ -153,6 +168,7 @@ impl Workspace {
                 cx.notify();
             }
             (key, Phase::Recall { .. }) if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => {
+                self.mission_ui.error_feedback = false;
                 if self.mission_ui.entry.len() < m.pin.len() {
                     self.mission_ui.entry.push_str(key);
                 }
@@ -175,6 +191,13 @@ impl Workspace {
         self.mission_ui.shakes += 1;
         // A last wrong try shows the PIN instead; any other clears for the next.
         if matches!(self.missions.active.as_ref().map(|m| m.phase), Some(Phase::Recall { .. })) {
+            if crate::motion::reduced() {
+                self.mission_ui.shaking = false;
+                self.mission_ui.error_feedback = true;
+                self.mission_ui.entry.clear();
+                cx.notify();
+                return;
+            }
             self.mission_ui.shaking = true;
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(SHAKE).await;
@@ -224,7 +247,7 @@ impl Workspace {
                 .border_1()
                 .border_color(rgb(colors.chrome))
                 .bg(rgb(if due { colors.red } else { colors.orange }));
-            if due {
+            if due && !crate::motion::reduced() {
                 dot.with_animation("mission-due", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)), |d, t| d.opacity(t))
                     .into_any_element()
             } else {
@@ -235,19 +258,30 @@ impl Workspace {
             .id("mission-button")
             .debug_selector(|| "mission-button".into())
             .relative()
-            .size(px(22.))
+            .size(px(CHROME_BUTTON))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(px(7.))
+            .when(mission.is_some(), |s| s.tab_index(0))
             .when(open, |s| s.bg(rgb(colors.hover)))
             .map(|s| match mission {
                 Some(_) => s
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)))
-                    .child(icon(Glyph::Mail).text_color(rgb(if open { colors.text } else { colors.muted })))
-                    .on_click(cx.listener(|s, _, window, cx| s.toggle_mission(window, cx))),
-                None => s.opacity(0.5).child(icon(Glyph::Mail).text_color(rgb(colors.quiet))),
+                    .child(
+                        icon(Glyph::Mail)
+                            .size(px(CHROME_ICON))
+                            .text_color(rgb(if open { colors.text } else { colors.muted })),
+                    )
+                    .on_click(cx.listener(|s, e: &ClickEvent, window, cx| {
+                        s.toggle_mission(!e.is_keyboard(), window, cx)
+                    })),
+                None => s.opacity(0.5).child(
+                    icon(Glyph::Mail)
+                        .size(px(CHROME_ICON))
+                        .text_color(rgb(colors.quiet)),
+                ),
             })
             .children(dot)
             .when(!open, |s| s.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)));
@@ -267,7 +301,16 @@ impl Workspace {
                     .anchor(Corner::BottomLeft)
                     .position(at.unwrap_or_default())
                     .snap_to_window_with_margin(px(8.))
-                    .child(self.mission_card(mission, cx)),
+                    .child(crate::motion::entrance(
+                        "mission-card-entrance",
+                        true,
+                        if self.mission_ui.card_motion {
+                            crate::motion::Surface::popover(Corner::BottomLeft)
+                        } else {
+                            crate::motion::Surface::Instant
+                        },
+                        self.mission_card(mission, cx),
+                    )),
             )
             .with_priority(2),
         )
@@ -326,6 +369,18 @@ impl Workspace {
                                 .text_color(rgb(colors.green))
                                 .child(digit(want.to_string().into()))
                                 .into_any_element()
+                        } else if crate::motion::reduced() {
+                            // Keep the miss visible without forcing the eye to
+                            // follow the corrective reel.
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(colors.red_tint))
+                                .text_color(rgb(colors.red))
+                                .child(digit(want.to_string().into()))
+                                .into_any_element()
                         } else {
                             roll_to_right(colors, m.id, i, given.unwrap_or('0'), want)
                         }
@@ -334,10 +389,24 @@ impl Workspace {
             }
         };
         // A wrong answer shakes the row, tinted red as it goes.
-        let shake = matches!(m.phase, Phase::Recall { .. } | Phase::Done { solved: false }) && self.mission_ui.shakes > 0;
-        let row_of_cells = strip(colors, cells).when(m.phase == (Phase::Done { solved: true }), |s| {
-            s.child(div().absolute().inset_0().bg(with_alpha(colors.green, 0.12)))
-        });
+        let shake = !crate::motion::reduced()
+            && matches!(
+                m.phase,
+                Phase::Recall { .. } | Phase::Done { solved: false }
+            )
+            && self.mission_ui.shakes > 0;
+        let row_of_cells = strip(colors, cells)
+            .when(self.mission_ui.error_feedback, |s| {
+                s.child(div().absolute().inset_0().bg(with_alpha(colors.red, 0.18)))
+            })
+            .when(m.phase == (Phase::Done { solved: true }), |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(with_alpha(colors.green, 0.12)),
+                )
+            });
         let row_of_cells = if shake {
             let red = colors.red;
             row_of_cells
@@ -345,8 +414,10 @@ impl Workspace {
                     ElementId::NamedInteger("mission-shake".into(), self.mission_ui.shakes),
                     Animation::new(SHAKE),
                     move |s, t| {
-                        let x = (t * PI * 5.).sin() * 7. * (1. - t);
-                        s.left(px(x)).child(div().absolute().inset_0().bg(with_alpha(red, 0.2 * (1. - t))))
+                        // Error feedback stays in place; changing a layout edge
+                        // on every frame makes the whole card relayout.
+                        let alpha = (t * PI * 5.).sin().abs() * 0.2 * (1. - t);
+                        s.child(div().absolute().inset_0().bg(with_alpha(red, alpha)))
                     },
                 )
                 .into_any_element()
@@ -381,23 +452,7 @@ impl Workspace {
             Phase::Done { .. } => div().into_any_element(),
         };
         let timer = match m.phase {
-            Phase::Showing { since, until } => {
-                let start = since + roll_ms(n - 1);
-                let blue = colors.blue;
-                Some(
-                    div().h(px(3.)).bg(rgb(colors.border)).child(
-                        div().h_full().bg(rgb(blue)).with_animation(
-                            ElementId::NamedInteger("mission-timer".into(), m.id as u64),
-                            // Repeats only to keep frames coming; the clock says where it is.
-                            Animation::new(Duration::from_secs(1)).repeat(),
-                            move |bar, _| {
-                                let left = (until - now_ms().max(start)) as f32 / (until - start).max(1) as f32;
-                                bar.w(relative(left.clamp(0., 1.)))
-                            },
-                        ),
-                    ),
-                )
-            }
+            Phase::Showing { since, until } => Some(mission_timer(colors, m.id, since, until, n)),
             _ => None,
         };
 
@@ -515,18 +570,76 @@ fn roll_in(colors: Palette, m: &Mission, i: usize, since: i64) -> AnyElement {
     glyphs.push((m.pin[i..i + 1].to_string(), Hsla::from(rgb(colors.text))));
     let steps = glyphs.len() - 1;
     let dur = roll_ms(i);
-    div()
-        .size_full()
-        .relative()
-        .child(reel(glyphs).with_animation(
-            ElementId::NamedInteger("mission-roll".into(), m.id as u64 * SLOTS as u64 + i as u64),
-            Animation::new(Duration::from_secs(1)).repeat(),
-            move |r, _| {
-                let t = ease_out((now_ms() - since) as f32 / dur as f32);
-                r.top(px(-t * steps as f32 * CELL_H))
-            },
-        ))
-        .into_any_element()
+    let elapsed = (now_ms() - since).max(0);
+    let progress = (elapsed as f32 / dur as f32).clamp(0., 1.);
+    let settled = crate::motion::reduced() || progress >= 1.;
+    let reel = if settled {
+        crate::motion::visual_offset(point(px(0.), px(-(steps as f32) * CELL_H)), reel(glyphs))
+            .into_any_element()
+    } else {
+        div()
+            .size_full()
+            .relative()
+            .with_animation(
+                ElementId::NamedInteger(
+                    "mission-roll".into(),
+                    m.id as u64 * SLOTS as u64 + i as u64,
+                ),
+                // Its duration is fixed from the mission data. The visual position
+                // still comes from the wall clock, so a redraw cannot restart it.
+                Animation::new(Duration::from_millis(dur as u64)),
+                move |r, _| {
+                    let t = (now_ms() - since) as f32 / dur as f32;
+                    r.child(crate::motion::visual_offset(
+                        point(px(0.), px(-ease_out(t) * steps as f32 * CELL_H)),
+                        reel(glyphs.clone()),
+                    ))
+                },
+            )
+            .into_any_element()
+    };
+    div().size_full().relative().child(reel).into_any_element()
+}
+
+/// A painted countdown avoids recalculating layout on every visual frame. Mission
+/// expiry remains driven by the separate wall-clock task, not this presentation.
+fn mission_timer(colors: Palette, id: i64, since: i64, until: i64, digits: usize) -> Div {
+    let start = since + roll_ms(digits - 1);
+    let blue = colors.blue;
+    let left = move || {
+        ((until - now_ms().max(start)) as f32 / (until - start).max(1) as f32).clamp(0., 1.)
+    };
+    let bar = if crate::motion::reduced() {
+        div()
+            .size_full()
+            .child(timer_fill(blue, left()))
+            .into_any_element()
+    } else {
+        div()
+            .size_full()
+            .with_animation(
+                ElementId::NamedInteger("mission-timer".into(), id as u64),
+                // GPUI retains the start for stable ids, so recalculating a
+                // remaining duration here would make the timer finish early.
+                Animation::new(Duration::from_millis((until - start).max(1) as u64)),
+                move |bar, _| bar.child(timer_fill(blue, left())),
+            )
+            .into_any_element()
+    };
+    div().h(px(3.)).bg(rgb(colors.border)).child(bar)
+}
+
+fn timer_fill(color: u32, left: f32) -> AnyElement {
+    canvas(
+        move |bounds, _, _| bounds,
+        move |bounds, _, window, _| {
+            let width = bounds.size.width * left;
+            let painted = Bounds::new(bounds.origin, size(width, bounds.size.height));
+            window.paint_quad(fill(painted, rgb(color)));
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
 
 /// A wrong digit of a missed PIN: red, then counting up to the right one
@@ -554,7 +667,11 @@ fn roll_to_right(colors: Palette, id: i64, i: usize, given: char, want: char) ->
                 let p = ease_out((ms - delay) / dur);
                 // Red through the shake and the first of the roll, then fading out.
                 let fade = (1. - ((ms - delay - dur * 0.4) / (dur * 0.6)).clamp(0., 1.)) * 0.18;
-                cell.bg(with_alpha(tint, fade)).child(reel(glyphs.clone()).top(px(-p * steps as f32 * CELL_H)))
+                cell.bg(with_alpha(tint, fade))
+                    .child(crate::motion::visual_offset(
+                        point(px(0.), px(-p * steps as f32 * CELL_H)),
+                        reel(glyphs.clone()),
+                    ))
             },
         )
         .into_any_element()

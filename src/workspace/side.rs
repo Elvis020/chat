@@ -1,14 +1,31 @@
 //! The right panel: agent context, Git changes, and the project's files.
 use super::ui::*;
 use super::*;
-use crate::{agent::Step, icons::Glyph, model::Touch};
-use gpui_component::{Icon, IconName, Sizable, scroll::ScrollableElement, tooltip::Tooltip};
+use crate::{
+    agent::Step,
+    icons::Glyph,
+    model::{ContextAudit, DepletionKind, ThreadAnalytics, TimelinePoint},
+};
+use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
 fn side_glyph(side: Side) -> Icon {
     match side {
         Side::Context => IconName::Asterisk.into(),
         Side::Changes => Glyph::Branch.into(),
         Side::Files => Glyph::Files.into(),
+        Side::Budget => Glyph::Gauge.into(),
+        Side::Skills => Glyph::Sparkle.into(),
+    }
+}
+
+fn depletion_color(colors: Palette, kind: DepletionKind) -> u32 {
+    match kind {
+        DepletionKind::System => colors.quiet,
+        DepletionKind::Instruction => colors.amber,
+        DepletionKind::Skill => colors.green,
+        DepletionKind::ToolRead | DepletionKind::ToolEdit | DepletionKind::ToolSearch => colors.blue,
+        DepletionKind::ToolRun => colors.orange,
+        DepletionKind::Conversation => colors.lane(1),
     }
 }
 
@@ -34,9 +51,6 @@ fn weight(status: u8) -> u8 {
     }
 }
 
-/// Files listed before the rest are summed up as "N more".
-const FILES_SHOWN: usize = 12;
-
 /// "$0.42", or the amount and currency code for anything but dollars.
 fn money(amount: f64, currency: &str) -> String {
     match currency {
@@ -50,15 +64,499 @@ fn tokens(n: u64) -> String {
     if n >= 1000 { format!("{:.1}k", n as f64 / 1000.) } else { n.to_string() }
 }
 
+/// Compact uppercase token label for KPI cards, chart axes, and spike deltas:
+/// "199K", "73.0K", "8.28K", "420".
+fn compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.)
+    } else if n >= 100_000 {
+        format!("{:.0}K", n as f64 / 1_000.)
+    } else if n >= 10_000 {
+        format!("{:.1}K", n as f64 / 1_000.)
+    } else if n >= 1_000 {
+        format!("{:.2}K", n as f64 / 1_000.)
+    } else {
+        n.to_string()
+    }
+}
+
+pub(super) fn compact_tokens_label(n: u64) -> String {
+    compact_tokens(n)
+}
+
+fn compact_duration(ms: u64) -> String {
+    if ms >= 60_000 {
+        format!("{:.1}m", ms as f64 / 60_000.)
+    } else if ms >= 1_000 {
+        format!("{:.1}s", ms as f64 / 1_000.)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+impl Workspace {
+    fn toggle_skill_for_future(&mut self, path: &Path, disabled: bool, cx: &mut Context<Self>) {
+        self.reset_skill_measurement();
+        if let Err(error) = self.set_skill_disabled_for_future(path, disabled, cx)
+            && let Some(thread) = self.current_thread_mut()
+        {
+            thread.notice(error);
+        }
+        cx.notify();
+    }
+}
+
+fn paint_timeline(b: Bounds<Pixels>, points: &[TimelinePoint], max_val: u64, colors: Palette, window: &mut Window) {
+    let w = f32::from(b.size.width).max(1.);
+    let h = f32::from(b.size.height).max(1.);
+    let pad_top = 4.;
+    let pad_bottom = 4.;
+    let pad_right = 4.;
+    let plot_w = (w - pad_right).max(1.);
+    let plot_h = (h - pad_top - pad_bottom).max(1.);
+    let max_f = max_val.max(1) as f32;
+    let y_of = |v: u64| b.top() + px(pad_top + (1. - (v as f32 / max_f).clamp(0., 1.)) * plot_h);
+    let y_base = y_of(0);
+
+    let stroke_pts = |window: &mut Window, pts: &[Point<Pixels>], width: f32, color: Hsla| {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut path = PathBuilder::stroke(px(width));
+        path.move_to(pts[0]);
+        for &pt in &pts[1..] {
+            path.line_to(pt);
+        }
+        if let Ok(built) = path.build() {
+            window.paint_path(built, color);
+        }
+    };
+    let fill_under = |window: &mut Window, pts: &[Point<Pixels>], color: Hsla| {
+        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+            return;
+        };
+        if pts.len() < 2 {
+            return;
+        }
+        let mut area = PathBuilder::fill();
+        area.move_to(point(first.x, y_base));
+        for &pt in pts {
+            area.line_to(pt);
+        }
+        area.line_to(point(last.x, y_base));
+        area.close();
+        if let Ok(built) = area.build() {
+            window.paint_path(built, color);
+        }
+    };
+
+    // Three subtle horizontal reference gridlines (top, middle, baseline).
+    let grid_color = Hsla::from(rgb(colors.row_border)).opacity(0.7);
+    for frac in [0., 0.5, 1.] {
+        let gy = b.top() + px(pad_top + frac * plot_h);
+        stroke_pts(window, &[point(b.left(), gy), point(b.left() + px(plot_w), gy)], 1., grid_color);
+    }
+
+    if points.is_empty() {
+        return;
+    }
+
+    let (total_pts, cached_pts): (Vec<Point<Pixels>>, Vec<Point<Pixels>>) = if points.len() == 1 {
+        let pt = &points[0];
+        let yt = y_of(pt.total);
+        let yc = y_of(pt.cached);
+        (
+            vec![point(b.left(), yt), point(b.left() + px(plot_w), yt)],
+            vec![point(b.left(), yc), point(b.left() + px(plot_w), yc)],
+        )
+    } else {
+        let denom = (points.len() - 1) as f32;
+        let x_of = |i: usize| b.left() + px((i as f32 / denom) * plot_w);
+        (
+            points.iter().enumerate().map(|(i, p)| point(x_of(i), y_of(p.total))).collect(),
+            points.iter().enumerate().map(|(i, p)| point(x_of(i), y_of(p.cached))).collect(),
+        )
+    };
+
+    let has_cache = points.iter().any(|p| p.cached > 0);
+    if has_cache {
+        fill_under(window, &total_pts, Hsla::from(rgb(colors.green)).opacity(0.07));
+        fill_under(window, &cached_pts, Hsla::from(rgb(colors.blue)).opacity(0.22));
+        stroke_pts(window, &cached_pts, 1.4, Hsla::from(rgb(colors.blue)).opacity(0.88));
+        stroke_pts(window, &total_pts, 1.6, Hsla::from(rgb(colors.green)));
+    } else {
+        fill_under(window, &total_pts, Hsla::from(rgb(colors.blue)).opacity(0.20));
+        stroke_pts(window, &total_pts, 1.6, Hsla::from(rgb(colors.blue)));
+    }
+
+    // Highlight dot at the latest point.
+    if let Some(&last) = total_pts.last() {
+        let dot_color = if has_cache { colors.green } else { colors.blue };
+        window.paint_quad(
+            fill(
+                Bounds::new(point(last.x - px(4.5), last.y - px(4.5)), size(px(9.), px(9.))),
+                Hsla::from(rgb(dot_color)).opacity(0.28),
+            )
+            .corner_radii(px(4.5)),
+        );
+        window.paint_quad(
+            fill(
+                Bounds::new(point(last.x - px(2.5), last.y - px(2.5)), size(px(5.), px(5.))),
+                rgb(dot_color),
+            )
+            .corner_radii(px(2.5)),
+        );
+    }
+}
+
+fn context_analytics_card(colors: Palette, a: &ThreadAnalytics) -> Div {
+    let card_bg = blend(colors.background, colors.panel, 0.45);
+    let label_size = px(crate::theme::scaled_ui(10.5));
+    let sub_size = px(crate::theme::scaled_ui(10.5));
+    let value_size = px(crate::theme::scaled_ui(15.));
+
+    // 1. 3-column KPI strip: Cache Hit | Output | Activity
+    let cache_cell = col()
+        .flex_1()
+        .min_w_0()
+        .px(px(9.))
+        .py(px(8.))
+        .gap(px(2.))
+        .child(div().text_size(label_size).text_color(rgb(colors.muted)).truncate().child("Cache Hit"))
+        .child(match a.cache_hit_pct {
+            Some(pct) => row()
+                .items_baseline()
+                .child(div().text_size(value_size).line_height(relative(1.15)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child(format!("{pct:.1}")))
+                .child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.muted)).child("%")),
+            None => row().items_baseline().child(div().text_size(value_size).line_height(relative(1.15)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.quiet)).child("—")),
+        })
+        .child(div().text_size(sub_size).text_color(rgb(colors.quiet)).truncate().child(if a.cache_hit_pct.is_some() { "last turn" } else { "no cache" }));
+
+    let output_cell = col()
+        .flex_1()
+        .min_w_0()
+        .px(px(9.))
+        .py(px(8.))
+        .gap(px(2.))
+        .border_l_1()
+        .border_color(rgb(colors.row_border))
+        .child(div().text_size(label_size).text_color(rgb(colors.muted)).truncate().child("Output"))
+        .child(
+            div()
+                .text_size(value_size)
+                .line_height(relative(1.15))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if a.has_token_breakdown { colors.text } else { colors.quiet }))
+                .truncate()
+                .child(if a.has_token_breakdown { compact_tokens(a.output_tokens) } else { "—".into() }),
+        )
+        .child(div().text_size(sub_size).text_color(rgb(colors.quiet)).truncate().child("total tokens"));
+
+    let tools_word = if a.tool_count == 1 { "tool" } else { "tools" };
+    let activity_sub = match a.avg_turn_ms {
+        Some(avg) => format!("{} {} · {} avg", a.tool_count, tools_word, compact_duration(avg)),
+        None => format!("{} {}", a.tool_count, tools_word),
+    };
+    let activity_cell = col()
+        .flex_1()
+        .min_w_0()
+        .px(px(9.))
+        .py(px(8.))
+        .gap(px(2.))
+        .border_l_1()
+        .border_color(rgb(colors.row_border))
+        .child(div().text_size(label_size).text_color(rgb(colors.muted)).truncate().child("Activity"))
+        .child(
+            row()
+                .items_baseline()
+                .gap(px(3.))
+                .child(div().text_size(value_size).line_height(relative(1.15)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child(a.turn_count.to_string()))
+                .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).truncate().child(if a.turn_count == 1 { "turn" } else { "turns" })),
+        )
+        .child(div().text_size(sub_size).text_color(rgb(colors.quiet)).truncate().child(activity_sub));
+
+    let kpi_strip = div()
+        .flex()
+        .border_b_1()
+        .border_color(rgb(colors.row_border))
+        .child(cache_cell)
+        .child(output_cell)
+        .child(activity_cell);
+
+    // 2. Timeline section
+    let turns_label = format!("{} {}", a.turn_count, if a.turn_count == 1 { "turn" } else { "turns" });
+    let timeline_has_tokens = a.timeline.iter().any(|p| p.total > 0);
+    let timeline_body = if timeline_has_tokens {
+        let max_val = a.timeline.iter().map(|p| p.total.max(p.cached)).max().unwrap_or(1).max(1);
+        let points = a.timeline.clone();
+        let n = points.len().max(1);
+        let hits: Vec<AnyElement> = points
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| {
+                let tools_note = if pt.tools > 0 {
+                    format!(" · {} {}", pt.tools, if pt.tools == 1 { "tool" } else { "tools" })
+                } else {
+                    String::new()
+                };
+                let tip = if pt.cached > 0 {
+                    format!(
+                        "#{} · {}{} · {} billed ({} cached) · {} out",
+                        pt.turn,
+                        pt.summary,
+                        tools_note,
+                        compact_tokens(pt.total),
+                        compact_tokens(pt.cached),
+                        compact_tokens(pt.output),
+                    )
+                } else if pt.output > 0 {
+                    format!(
+                        "#{} · {}{} · {} billed · {} out",
+                        pt.turn,
+                        pt.summary,
+                        tools_note,
+                        compact_tokens(pt.total),
+                        compact_tokens(pt.output),
+                    )
+                } else {
+                    format!("#{} · {}{} · {} tokens", pt.turn, pt.summary, tools_note, compact_tokens(pt.total))
+                };
+                div()
+                    .id(("ctx-tl", i))
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(relative(i as f32 / n as f32))
+                    .w(relative(1. / n as f32))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .into_any_element()
+            })
+            .collect();
+        let first_turn = format!("#{}", a.timeline.first().map_or(1, |p| p.turn));
+        let last_turn = (a.timeline.len() > 1).then(|| format!("#{}", a.timeline.last().map_or(1, |p| p.turn)));
+        col()
+            .mt(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .h(px(74.))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                canvas(|_, _, _| {}, move |b, _, window, _| paint_timeline(b, &points, max_val, colors, window))
+                                    .size_full(),
+                            )
+                            .children(hits),
+                    )
+                    .child(
+                        col()
+                            .w(px(34.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .justify_between()
+                            .items_end()
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(9.5)))
+                            .text_color(rgb(colors.quiet))
+                            .child(compact_tokens(max_val))
+                            .child(compact_tokens(max_val / 2))
+                            .child("0"),
+                    ),
+            )
+            .child(
+                row()
+                    .mt(px(4.))
+                    .pr(px(40.))
+                    .justify_between()
+                    .font_family(crate::theme::mono())
+                    .text_size(px(crate::theme::scaled_ui(9.5)))
+                    .text_color(rgb(colors.quiet))
+                    .child(first_turn)
+                    .children(last_turn),
+            )
+    } else {
+        col().mt(px(6.)).child(
+            div()
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(colors.quiet))
+                .child("Token timeline updates as turns report usage."),
+        )
+    };
+
+    let timeline_section = col()
+        .px(px(10.))
+        .py(px(9.))
+        .border_b_1()
+        .border_color(rgb(colors.row_border))
+        .child(
+            row()
+                .justify_between()
+                .items_baseline()
+                .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Timeline"))
+                .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).child(turns_label)),
+        )
+        .child(timeline_body);
+
+    // 3. Top Spikes section
+    let max_spike = if a.spikes_by_tokens {
+        a.top_spikes.iter().map(|s| s.tokens).max().unwrap_or(1).max(1)
+    } else {
+        a.top_spikes.iter().map(|s| s.tools as u64).max().unwrap_or(1).max(1)
+    };
+    let mut spike_rows = col().mt(px(6.)).gap(px(7.));
+    for (i, spike) in a.top_spikes.iter().enumerate() {
+        let share = if a.spikes_by_tokens {
+            spike.tokens as f32 / max_spike as f32
+        } else {
+            spike.tools as f32 / max_spike as f32
+        };
+        let value_text = if a.spikes_by_tokens {
+            format!("+{}", compact_tokens(spike.tokens))
+        } else {
+            format!("{} {}", spike.tools, if spike.tools == 1 { "tool" } else { "tools" })
+        };
+        let tip = if a.spikes_by_tokens {
+            format!("Turn #{} · {} · +{} tokens", spike.turn, spike.summary, compact_tokens(spike.tokens))
+        } else {
+            format!("Turn #{} · {} · {} tools", spike.turn, spike.summary, spike.tools)
+        };
+        spike_rows = spike_rows.child(
+            col()
+                .id(("ctx-spike", i))
+                .gap(px(4.))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .flex_shrink_0()
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.quiet))
+                                .child(format!("#{}", spike.turn)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(crate::theme::scaled_ui(11.5)))
+                                .text_color(rgb(colors.text))
+                                .child(spike.summary.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text))
+                                .child(value_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(2.5))
+                        .w_full()
+                        .rounded(px(1.5))
+                        .overflow_hidden()
+                        .bg(rgb(colors.row_border))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(share.clamp(0.03, 1.)))
+                                .rounded(px(1.5))
+                                .bg(rgb(colors.blue)),
+                        ),
+                ),
+        );
+    }
+
+    let spikes_section = col()
+        .px(px(10.))
+        .py(px(9.))
+        .child(
+            row()
+                .justify_between()
+                .items_baseline()
+                .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Top Spikes"))
+                .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).child("top 5")),
+        )
+        .when(a.top_spikes.is_empty(), |s| {
+            s.child(
+                div()
+                    .mt(px(6.))
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .text_color(rgb(colors.quiet))
+                    .child("No turn spikes recorded yet."),
+            )
+        })
+        .when(!a.top_spikes.is_empty(), |s| s.child(spike_rows));
+
+    col()
+        .rounded(px(9.))
+        .bg(rgb(card_bg))
+        .border_1()
+        .border_color(rgb(colors.row_border))
+        .overflow_hidden()
+        .child(kpi_strip)
+        .child(timeline_section)
+        .child(spikes_section)
+}
+
+/// Stacked horizontal bar showing estimated context composition across categories.
+fn breakdown_bar(colors: Palette, a: &ContextAudit, height: f32, id_prefix: &'static str) -> Div {
+    let total = a.total_represented().max(1) as f32;
+    let segments = [
+        ("Instructions", a.instructions_tokens, colors.amber),
+        ("Skills", a.skills_total_tokens(), colors.green),
+        ("Tool outputs", a.tool_output_tokens(), colors.blue),
+        ("Conversation", a.conversation_tokens, colors.lane(1)),
+        ("System & schemas", a.system_residual_tokens, colors.quiet),
+    ];
+    let mut bar = row()
+        .h(px(height))
+        .w_full()
+        .gap(px(1.5))
+        .rounded(px(height / 2.))
+        .overflow_hidden()
+        .bg(rgb(colors.hover));
+    for (i, (name, value, hue)) in segments.into_iter().enumerate() {
+        if value == 0 {
+            continue;
+        }
+        let share = (value as f32 / total).clamp(0.015, 1.);
+        let tip = format!("{name} · ~{} ({:.0}%)", compact_tokens(value), value as f32 / total * 100.);
+        bar = bar.child(
+            div()
+                .id((id_prefix, i))
+                .h_full()
+                .w(relative(share))
+                .flex_shrink()
+                .bg(rgb(hue))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+        );
+    }
+    bar
+}
+
 /// A side panel row: leading mark, a name that truncates, a quiet trailing note.
 fn item(colors: Palette, lead: impl IntoElement, name: &str, note: impl IntoElement) -> Div {
     let (file, dir) = split_path(name);
     row()
-        .h(px(26.))
-        .mx_1()
+        .h(px(28.))
+        .mx_2()
         .px_2()
         .gap_2()
-        .rounded(px(5.))
+        .rounded(px(7.))
         .child(lead)
         .child(
             line_with_detail(file.to_string(), (!dir.is_empty()).then(|| (dir.to_string().into(), rgb(colors.quiet).into())), 18.)
@@ -92,9 +590,16 @@ impl Workspace {
                         .when(i > 0, |s| {
                             // Only added folders can go; the main one is the project.
                             s.child(
-                                div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(
-                                    icon_button(("remove-folder", i), IconName::Close, "Remove from project")
-                                        .xsmall()
+                                div()
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .child(
+                                        compact_icon_button(
+                                            colors,
+                                            ("remove-folder", i),
+                                            IconName::Close,
+                                            "Remove from project",
+                                        )
                                         .on_click(cx.listener(move |s, _, _, cx| s.remove_folder(index, &folder, cx))),
                                 ),
                             )
@@ -119,9 +624,17 @@ impl Workspace {
                         .child(count_badge(colors, roots.len()))
                         .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
                         .child(
-                            icon_button("add-folder", Glyph::FolderPlus, "Add a folder to this project")
-                                .xsmall()
-                                .on_click(cx.listener(move |s, _, window, cx| s.add_folders(index, window, cx))),
+                            compact_icon_button(
+                                colors,
+                                "add-folder",
+                                Glyph::FolderPlus,
+                                "Add a folder to this project",
+                            )
+                            .on_click(
+                                cx.listener(move |s, _, window, cx| {
+                                    s.add_folders(index, window, cx)
+                                }),
+                            ),
                         ),
                 )
                 .child(rows),
@@ -195,57 +708,121 @@ impl Workspace {
             );
         }
 
-        // What the agent has looked at and changed, newest first.
-        let changes = thread.changes();
-        let files = thread.files();
-        let mut file_rows = col();
-        for (i, (path, touch)) in files.iter().take(FILES_SHOWN).enumerate() {
-            let note = match touch {
-                Touch::Read => label(colors, "read"),
-                Touch::Created => label(colors, "new").text_color(rgb(colors.green)),
-                Touch::Edited => match changes.iter().find(|c| &c.path == path) {
-                    Some(c) => stat(colors, c.adds as u32, c.dels as u32),
-                    None => label(colors, "edited").text_color(rgb(colors.amber)),
-                },
+        let analytics = thread.analytics();
+        let has_analytics =
+            analytics.turn_count > 0 || analytics.has_token_breakdown || analytics.tool_count > 0;
+        let agent_name = self
+            .settings
+            .agents
+            .get(thread.agent)
+            .map_or("", |a| a.name.as_str());
+        let found = self
+            .instructions
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let skills = self
+            .skills
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let audit =
+            thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
+        let has_breakdown = audit.total_represented() > 0;
+
+        // Compact breakdown legend directly under the context meter.
+        let breakdown_strip = {
+            let legend_items: [(&str, u64, u32); 5] = [
+                ("Inst", audit.instructions_tokens, colors.amber),
+                ("Skills", audit.skills_total_tokens(), colors.green),
+                ("Tools", audit.tool_output_tokens(), colors.blue),
+                ("Chat", audit.conversation_tokens, colors.lane(1)),
+                ("Sys", audit.system_residual_tokens, colors.quiet),
+            ];
+            let mut chips = div().flex().flex_wrap().gap_x(px(8.)).gap_y(px(3.)).mt(px(6.));
+            for (name, val, hue) in legend_items {
+                if val == 0 {
+                    continue;
+                }
+                chips = chips.child(
+                    row()
+                        .gap(px(4.))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(rgb(colors.muted))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(hue)))
+                        .child(format!("{name} ~{}", compact_tokens(val))),
+                );
+            }
+            let skills_cta = if audit.loaded_skills.is_empty() {
+                format!("Skills ({}) →", audit.available_skills.len())
+            } else {
+                format!("{} loaded →", audit.loaded_skills.len())
             };
-            let target = match touch {
-                Touch::Read => TabKind::File(path.clone()),
-                _ => TabKind::Diff(path.clone()),
-            };
-            file_rows = file_rows.child(
-                item(
-                    colors,
-                    icon(Glyph::FileCode).text_color(rgb(if *touch == Touch::Read { colors.muted } else { colors.amber })),
-                    &project.relative(path).to_string_lossy(),
-                    note,
+            col()
+                .px_3()
+                .pb_2()
+                .child(breakdown_bar(colors, &audit, 5., "ctx-brk"))
+                .child(chips)
+                .child(
+                    row()
+                        .mt(px(5.))
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("open-budget-tab")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.blue))
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.side = Side::Budget;
+                                    cx.notify();
+                                }))
+                                .child("Token drains →"),
+                        )
+                        .child(
+                            div()
+                                .id("open-skills-tab")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.muted))
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.side = Side::Skills;
+                                    cx.notify();
+                                }))
+                                .child(skills_cta),
+                        ),
                 )
-                .id(("context-file", i))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(colors.hover)))
-                .when(*touch != Touch::Read, |s| {
-                    let path = path.clone();
-                    s.on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                        s.diff_menu(path.clone(), e.position, window, cx)
-                    }))
-                })
-                .on_click(cx.listener(move |s, _, _, cx| s.open(target.clone(), cx))),
-            );
-        }
-        if files.len() > FILES_SHOWN {
-            file_rows = file_rows.child(label(colors, format!("{} more", files.len() - FILES_SHOWN)).px_3().py_1());
-        }
+        };
 
         // Instruction files agents conventionally load, found on disk.
-        let found = self.instructions.get(&project.path).cloned().unwrap_or_default();
         let mut instructions = col();
-        for (i, (path, scope)) in found.iter().enumerate() {
-            let shown = match project.path.as_deref().and_then(|root| path.strip_prefix(root).ok()) {
+        for (i, doc) in found.iter().enumerate() {
+            let shown = match project.path.as_deref().and_then(|root| doc.path.strip_prefix(root).ok()) {
                 Some(rel) => rel.to_string_lossy().into_owned(),
-                None => tilde(path),
+                None => tilde(&doc.path),
             };
-            let path = path.clone();
+            let path = doc.path.clone();
+            let note = row()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(crate::theme::mono())
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(format!("~{}", compact_tokens(doc.est_tokens))),
+                )
+                .child(label(colors, doc.scope));
             instructions = instructions.child(
-                item(colors, icon(Glyph::FileText).text_color(rgb(colors.muted)), &shown, label(colors, *scope))
+                item(colors, icon(Glyph::FileText).text_color(rgb(colors.muted)), &shown, note)
                     .id(("instruction", i))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)))
@@ -259,13 +836,1065 @@ impl Workspace {
             .when(thread.usage.is_some_and(|(_, size)| size > 0), |s| {
                 s.child(col().px_3().pt_3().pb_2().child(meter))
             })
+            .when(has_breakdown, |s| s.child(breakdown_strip))
             .when(!thread.plan.is_empty(), |s| {
                 let total = thread.plan.len();
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
                 s.child(section(colors, format!("Plan · {done} of {total} done"), None)).child(plan)
             })
-            .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))
+            .when(has_analytics, |s| {
+                s.child(col().px_3().pt_2().pb_1().child(context_analytics_card(colors, &analytics)))
+            })
             .when(!found.is_empty(), |s| s.child(section(colors, "Instructions", Some(found.len()))).child(instructions))
+    }
+
+    fn copy_context_audit(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread() else { return };
+        let project = self.current_project();
+        let agent_name = self
+            .settings
+            .agents
+            .get(thread.agent)
+            .map_or("Agent", |a| a.name.as_str());
+        let found = self
+            .instructions
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let skills = self
+            .skills
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let analytics = thread.analytics();
+        let audit =
+            thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
+        let ztk_telemetry = crate::ztk::load_telemetry(thread.created_at.map(|ms| ms / 1000));
+        let report = audit.to_markdown(
+            thread.title.as_ref(),
+            agent_name,
+            &analytics,
+            found,
+            Some(&self.audit_history),
+            Some(&ztk_telemetry),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        let copied_at = Instant::now();
+        self.audit_copied_at = Some(copied_at);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1800)).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.audit_copied_at == Some(copied_at) {
+                    s.audit_copied_at = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn budget_page(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let Some(thread) = self.current_thread() else {
+            return col();
+        };
+        let project = self.current_project();
+        let agent_name = self
+            .settings
+            .agents
+            .get(thread.agent)
+            .map_or("", |a| a.name.as_str());
+        let found = self
+            .instructions
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let all_skills = self
+            .skills
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ztk_active = self.ztk_active_for(thread.agent);
+        let audit = thread.context_audit(agent_name, found, all_skills, ztk_active);
+        let ztk_telemetry = crate::ztk::load_telemetry(thread.created_at.map(|ms| ms / 1000));
+        let card_bg = blend(colors.background, colors.panel, 0.45);
+        let denom = audit.total_represented().max(1) as f64;
+
+        // 1. Token Depletion card (breakdown bar + category rows + biggest drains)
+        let tool_detail = {
+            let mut parts = Vec::new();
+            if audit.tool_read_tokens > 0 {
+                parts.push(format!("read {}", compact_tokens(audit.tool_read_tokens)));
+            }
+            if audit.tool_run_tokens > 0 {
+                parts.push(format!("run {}", compact_tokens(audit.tool_run_tokens)));
+            }
+            if audit.tool_edit_tokens > 0 {
+                parts.push(format!("edit {}", compact_tokens(audit.tool_edit_tokens)));
+            }
+            if audit.tool_search_tokens > 0 {
+                parts.push(format!("search {}", compact_tokens(audit.tool_search_tokens)));
+            }
+            parts.join(" · ")
+        };
+        let skill_detail = format!(
+            "loaded {} · catalog {}",
+            compact_tokens(audit.skills_loaded_tokens),
+            compact_tokens(audit.skills_frontmatter_tokens)
+        );
+        let buckets: [(&str, String, u64, u32); 5] = [
+            ("System & schemas", "prompt + MCP tools".into(), audit.system_residual_tokens, colors.quiet),
+            ("Tool outputs", tool_detail, audit.tool_output_tokens(), colors.blue),
+            ("Skills", skill_detail, audit.skills_total_tokens(), colors.green),
+            ("Instructions", format!("{} files", found.len()), audit.instructions_tokens, colors.amber),
+            ("Conversation", "prompts & replies".into(), audit.conversation_tokens, colors.lane(1)),
+        ];
+        let mut bucket_rows = col().mt(px(8.)).gap(px(5.));
+        for (name, detail, value, hue) in buckets {
+            if value == 0 {
+                continue;
+            }
+            let pct = value as f64 / denom * 100.0;
+            bucket_rows = bucket_rows.child(
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(hue)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.text)).truncate().child(name))
+                            .when(!detail.is_empty(), |c| {
+                                c.child(div().text_size(px(crate::theme::scaled_ui(10.))).text_color(rgb(colors.quiet)).truncate().child(detail))
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .child(div().text_color(rgb(colors.text)).child(format!("~{}", compact_tokens(value))))
+                            .child(div().w(px(28.)).text_right().text_color(rgb(colors.quiet)).child(format!("{pct:.0}%"))),
+                    ),
+            );
+        }
+
+        let breakdown_card = col()
+            .px(px(10.))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(rgb(colors.row_border))
+            .child(
+                row()
+                    .justify_between()
+                    .items_baseline()
+                    .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Token Depletion"))
+                    .child(
+                        div()
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.muted))
+                            .child(if audit.total_represented() > 0 {
+                                format!(
+                                    "~{}{}",
+                                    compact_tokens(audit.total_represented()),
+                                    if audit.scaled_to_window { " est." } else { "" }
+                                )
+                            } else {
+                                "empty".into()
+                            }),
+                    ),
+            )
+            .when(audit.total_represented() > 0, |s| {
+                s.child(div().mt(px(8.)).child(breakdown_bar(colors, &audit, 6., "sk-brk")))
+                    .child(bucket_rows)
+            })
+            .when(audit.total_represented() == 0, |s| {
+                s.child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .text_color(rgb(colors.quiet))
+                        .child("Start a turn to measure what consumes your context window."),
+                )
+            });
+
+        // 2. Biggest Drains (top individual contributors)
+        let max_drain = audit.top_contributors.iter().map(|c| c.est_tokens).max().unwrap_or(1).max(1);
+        let mut drain_rows = col().mt(px(6.)).gap(px(7.));
+        for (i, contrib) in audit.top_contributors.iter().enumerate() {
+            let hue = depletion_color(colors, contrib.kind);
+            let share = (contrib.est_tokens as f32 / max_drain as f32).clamp(0.03, 1.);
+            let tip = format!(
+                "{} ({}) · ~{} tokens{}",
+                contrib.label,
+                contrib.kind.label(),
+                compact_tokens(contrib.est_tokens),
+                if contrib.detail.is_empty() { String::new() } else { format!(" · {}", contrib.detail) }
+            );
+            let path = contrib.path.clone();
+            let row_el = col()
+                .id(("ctx-drain", i))
+                .gap(px(3.))
+                .rounded(px(5.))
+                .when(path.is_some(), |s| s.cursor_pointer().hover(|h| h.bg(rgb(colors.hover))))
+                .when_some(path, |s, p| s.on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(p.clone()), cx))))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(hue)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(crate::theme::scaled_ui(11.5)))
+                                .text_color(rgb(colors.text))
+                                .child(contrib.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text))
+                                .child(format!("~{}", compact_tokens(contrib.est_tokens))),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(2.5))
+                        .w_full()
+                        .rounded(px(1.5))
+                        .overflow_hidden()
+                        .bg(rgb(colors.row_border))
+                        .child(div().h_full().w(relative(share)).rounded(px(1.5)).bg(rgb(hue))),
+                );
+            drain_rows = drain_rows.child(row_el);
+        }
+
+        let drains_card = col()
+            .px(px(10.))
+            .py(px(9.))
+            .child(
+                row()
+                    .justify_between()
+                    .items_baseline()
+                    .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Biggest Drains"))
+                    .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).child(format!("top {}", audit.top_contributors.len().max(1)))),
+            )
+            .when(audit.top_contributors.is_empty(), |s| {
+                s.child(div().mt(px(6.)).text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("No contributors measured yet."))
+            })
+            .when(!audit.top_contributors.is_empty(), |s| s.child(drain_rows));
+
+        let depletion_panel = col()
+            .px_3()
+            .pt_3()
+            .pb_1()
+            .child(
+                col()
+                    .rounded(px(9.))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .overflow_hidden()
+                    .child(breakdown_card)
+                    .child(drains_card),
+            );
+
+        // 3. Workflow Signals (auto-detected actionable findings)
+        let insights_box = (!audit.insights.is_empty()).then(|| {
+            let mut list = col().gap(px(5.)).mt(px(5.));
+            for note in &audit.insights {
+                list = list.child(
+                    row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(div().mt(px(5.)).size(px(4.)).flex_shrink_0().rounded_full().bg(rgb(colors.amber)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                .line_height(relative(1.35))
+                                .text_color(rgb(colors.muted))
+                                .child(note.clone()),
+                        ),
+                );
+            }
+            col().px_3().pt_2().pb_1().child(
+                col()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(9.))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(div().text_size(px(crate::theme::scaled_ui(11.5))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Workflow Signals"))
+                    .child(list),
+            )
+        });
+
+        // 3b. ztk Shell Compression savings & quick toggle card
+        let ztk_installed = self.ztk_status.installed();
+        let (ztk_badge_label, ztk_badge_bg, ztk_badge_fg) = if !ztk_installed {
+            ("Install", colors.amber_tint, colors.amber)
+        } else if ztk_active {
+            ("Active", colors.green_tint, colors.green)
+        } else {
+            ("Off", colors.hover, colors.muted)
+        };
+        let has_ztk_stats = ztk_telemetry.all_time.runs > 0 || ztk_telemetry.thread.runs > 0;
+        let ztk_copy_id: ElementId = "budget-copy-ztk-install".into();
+        let ztk_copied = super::md::recently_copied(&ztk_copy_id);
+        let mut ztk_cmd_rows = col().mt(px(6.)).gap(px(4.));
+        for cmd in ztk_telemetry.all_time.top_commands.iter().take(4) {
+            ztk_cmd_rows = ztk_cmd_rows.child(
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(crate::theme::mono())
+                            .text_color(rgb(colors.text))
+                            .child(format!("{} ({}×)", cmd.command, cmd.runs)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(crate::theme::mono())
+                            .text_color(rgb(colors.muted))
+                            .child(format!("~{}", compact_tokens(cmd.saved_tokens()))),
+                    )
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .font_family(crate::theme::mono())
+                            .text_color(rgb(colors.green))
+                            .child(format!("-{:.0}%", cmd.reduction_pct())),
+                    ),
+            );
+        }
+        let ztk_card = col().px_3().pt_2().pb_1().child(
+            col()
+                .rounded(px(9.))
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .overflow_hidden()
+                .child(
+                    row()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .justify_between()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(rgb(colors.row_border))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(icon(Glyph::Zap).size(px(12.5)).text_color(rgb(if ztk_active { colors.green } else { colors.muted })))
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(colors.text))
+                                        .child("ztk Compression"),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .h(px(18.))
+                                .px(px(6.))
+                                .rounded_full()
+                                .bg(rgb(ztk_badge_bg))
+                                .text_size(px(crate::theme::scaled_ui(10.)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ztk_badge_fg))
+                                .child(ztk_badge_label),
+                        ),
+                )
+                .when(has_ztk_stats, |s| {
+                    let th = &ztk_telemetry.thread;
+                    let all = &ztk_telemetry.all_time;
+                    s.child(
+                        div()
+                            .flex()
+                            .border_b_1()
+                            .border_color(rgb(colors.row_border))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .gap(px(1.))
+                                    .child(div().text_size(px(crate::theme::scaled_ui(10.))).text_color(rgb(colors.muted)).child("This thread"))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono())
+                                            .text_size(px(crate::theme::scaled_ui(13.)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if th.runs > 0 { colors.green } else { colors.quiet }))
+                                            .child(if th.runs > 0 {
+                                                format!("~{}", compact_tokens(th.saved_tokens()))
+                                            } else {
+                                                "—".into()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(10.)))
+                                            .text_color(rgb(colors.quiet))
+                                            .truncate()
+                                            .child(if th.runs > 0 {
+                                                format!("{:.0}% · {} cmds", th.reduction_pct(), th.runs)
+                                            } else {
+                                                "0 cmds".into()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .gap(px(1.))
+                                    .border_l_1()
+                                    .border_color(rgb(colors.row_border))
+                                    .child(div().text_size(px(crate::theme::scaled_ui(10.))).text_color(rgb(colors.muted)).child("All time"))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono())
+                                            .text_size(px(crate::theme::scaled_ui(13.)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(colors.text))
+                                            .child(format!("~{}", compact_tokens(all.saved_tokens()))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(10.)))
+                                            .text_color(rgb(colors.quiet))
+                                            .truncate()
+                                            .child(format!("{:.0}% · {} cmds", all.reduction_pct(), all.runs)),
+                                    ),
+                            ),
+                    )
+                    .when(!ztk_telemetry.all_time.top_commands.is_empty(), |c| {
+                        c.child(col().px(px(10.)).pb(px(8.)).child(ztk_cmd_rows))
+                    })
+                })
+                .when(!has_ztk_stats && ztk_active, |s| {
+                    s.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.quiet))
+                            .child("Active — compressed command savings appear here as agents run shell tools."),
+                    )
+                })
+                .when(ztk_installed && !ztk_active, |s| {
+                    s.child(
+                        col()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Strip verbose git, test, and search output before it consumes context."),
+                            )
+                            .child(
+                                row()
+                                    .id("budget-enable-ztk")
+                                    .justify_center()
+                                    .gap(px(6.))
+                                    .h(px(25.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.green_tint))
+                                    .border_1()
+                                    .border_color(rgb(colors.green))
+                                    .text_size(px(crate::theme::scaled_ui(11.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.green))
+                                    .hover(|h| h.opacity(0.9))
+                                    .on_click(cx.listener(|s, _, _, cx| s.set_ztk_compression(true, cx)))
+                                    .child(icon(Glyph::Zap).size(px(11.5)))
+                                    .child("Enable ztk compression"),
+                            ),
+                    )
+                })
+                .when(!ztk_installed, |s| {
+                    s.child(
+                        col()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Install ztk to compress shell tool output by 75%+."),
+                            )
+                            .child(
+                                row()
+                                    .id(ztk_copy_id.clone())
+                                    .justify_center()
+                                    .gap(px(6.))
+                                    .h(px(25.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.hover))
+                                    .border_1()
+                                    .border_color(rgb(colors.border))
+                                    .text_size(px(crate::theme::scaled_ui(11.)))
+                                    .text_color(rgb(if ztk_copied { colors.green } else { colors.text }))
+                                    .hover(|h| h.bg(rgb(colors.selected)))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(crate::ztk::INSTALL_COMMAND.to_string()));
+                                        super::md::mark_copied(ztk_copy_id.clone(), cx);
+                                    }))
+                                    .child(icon(if ztk_copied { IconName::Check } else { IconName::Copy }).size(px(11.5)))
+                                    .child(if ztk_copied { "Copied install command" } else { "Copy brew install command" }),
+                            ),
+                    )
+                }),
+        );
+
+        // 4. Cross-thread audit history & Copy Report button
+        let copied = self.audit_copied_at.is_some();
+        let history_footer = col().px_3().pt_2().pb_2().child(
+            col()
+                .px(px(10.))
+                .py(px(9.))
+                .gap(px(6.))
+                .rounded(px(9.))
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .when(self.audit_history.audited_threads > 0, |s| {
+                    let h = &self.audit_history;
+                    let top_str = h
+                        .top_skills
+                        .iter()
+                        .take(3)
+                        .map(|(n, c)| format!("{n} ({c}×)"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    s.child(
+                        row()
+                            .justify_between()
+                            .child(div().text_size(px(crate::theme::scaled_ui(11.5))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Saved Audit History"))
+                            .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).child(format!("{} threads", h.audited_threads))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.quiet))
+                            .child(format!(
+                                "Avg ~{} used · ~{} tools · ~{} sys",
+                                compact_tokens(h.avg_used_tokens),
+                                compact_tokens(h.avg_tool_output_tokens),
+                                compact_tokens(h.avg_system_tokens),
+                            )),
+                    )
+                    .when(!top_str.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.muted))
+                                .truncate()
+                                .child(format!("Most loaded: {top_str}")),
+                        )
+                    })
+                })
+                .child(
+                    row()
+                        .id("copy-audit-report-btn")
+                        .justify_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .bg(rgb(if copied { colors.green_tint } else { colors.hover }))
+                        .border_1()
+                        .border_color(rgb(if copied { colors.green } else { colors.border }))
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(if copied { colors.green } else { colors.text }))
+                        .hover(|s| s.bg(rgb(colors.selected)))
+                        .on_click(cx.listener(|s, _, _, cx| s.copy_context_audit(cx)))
+                        .child(icon(if copied { IconName::Check } else { IconName::Copy }).size(px(12.)))
+                        .child(if copied { "Copied audit report" } else { "Copy Markdown audit report" }),
+                ),
+        );
+
+        col()
+            .pb_3()
+            .child(depletion_panel)
+            .children(insights_box)
+            .child(ztk_card)
+            .child(history_footer)
+    }
+
+    fn skills_page(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let Some(thread) = self.current_thread() else {
+            return col();
+        };
+        let project = self.current_project();
+        let agent_name = self
+            .settings
+            .agents
+            .get(thread.agent)
+            .map_or("", |a| a.name.as_str());
+        let found = self
+            .instructions
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let all_skills = self
+            .skills
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let can_manage_future_skills = project.path.is_some()
+            && self
+                .settings
+                .agents
+                .get(thread.agent)
+                .is_some_and(|agent| agent.uses_codex_adapter());
+        let disabled_paths = self.disabled_project_skills();
+        let audit = thread.context_audit(
+            agent_name,
+            found,
+            all_skills,
+            self.ztk_active_for(thread.agent),
+        );
+        let card_bg = blend(colors.background, colors.panel, 0.45);
+
+        // Compact 2-column summary card for skills overhead.
+        let summary_strip = col().px_3().pt_3().pb_1().child(
+            div()
+                .flex()
+                .rounded(px(9.))
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .overflow_hidden()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap(px(2.))
+                        .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).child("Loaded"))
+                        .child(
+                            row()
+                                .items_baseline()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(15.)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if audit.loaded_skills.is_empty() { colors.quiet } else { colors.green }))
+                                        .child(audit.loaded_skills.len().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::mono())
+                                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .child(if audit.skills_loaded_tokens > 0 {
+                                            format!("~{}", compact_tokens(audit.skills_loaded_tokens))
+                                        } else {
+                                            "in thread".into()
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap(px(2.))
+                        .border_l_1()
+                        .border_color(rgb(colors.row_border))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.muted))
+                                .child("Catalog metadata"),
+                        )
+                        .child(
+                            row()
+                                .items_baseline()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(15.)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(colors.text))
+                                        .child(format!("~{}", compact_tokens(audit.skills_frontmatter_tokens))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                                        .text_color(rgb(colors.quiet))
+                                        .truncate()
+                                        .child(format!("{} skills", audit.available_skills.len())),
+                                ),
+                        ),
+                ),
+        );
+
+        // Loaded skills are history. Disabling one here changes future Codex
+        // chats only; it never rewrites this thread's observed history.
+        let mut loaded_rows = col();
+        if audit.loaded_skills.is_empty() {
+            loaded_rows = loaded_rows.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .text_color(rgb(colors.quiet))
+                    .child("No skills loaded in this thread yet."),
+            );
+        } else {
+            for (i, skill) in audit.loaded_skills.iter().enumerate() {
+                let path = skill.path.clone();
+                // Historical rows may name a file that no longer belongs to the
+                // current catalog. Keep their open-file action, but only offer
+                // future policy controls for a currently discovered path.
+                let policy_path = path.as_ref().and_then(|path| {
+                    audit
+                        .available_skills
+                        .iter()
+                        .find(|available| available.path == *path)
+                        .map(|available| available.path.clone())
+                });
+                let disabled = policy_path
+                    .as_ref()
+                    .is_some_and(|path| disabled_paths.contains(path));
+                let detail = format!("{} · #{}", skill.via, skill.first_turn);
+                let note = row()
+                    .gap(px(6.))
+                    .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.green)).child(detail))
+                    .child(
+                        div()
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.text))
+                            .child(format!("~{}", compact_tokens(skill.est_tokens))),
+                    );
+                let skill_item = item(
+                    colors,
+                    icon(Glyph::Sparkle).text_color(rgb(colors.green)),
+                    &skill.name,
+                    note,
+                )
+                .id(("loaded-skill", i))
+                .when(path.is_some(), |s| {
+                    s.cursor_pointer().hover(|h| h.bg(rgb(colors.hover)))
+                })
+                .when_some(path, |s, p| {
+                    s.on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(p.clone()), cx)))
+                });
+                loaded_rows = loaded_rows.child(row().w_full().child(skill_item).when(
+                    can_manage_future_skills && policy_path.is_some(),
+                    |row| {
+                        let path = policy_path.clone().unwrap();
+                        row.child(
+                            div()
+                                .id(("loaded-skill-policy", i))
+                                .debug_selector(|| "loaded-skill-policy".into())
+                                .mr_2()
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(crate::theme::scaled_ui(10.)))
+                                .text_color(rgb(if disabled {
+                                    colors.orange
+                                } else {
+                                    colors.muted
+                                }))
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(if disabled {
+                                        "Enable for future Codex chats in this project"
+                                    } else {
+                                        "Disable for future Codex chats in this project"
+                                    })
+                                    .build(w, cx)
+                                })
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.toggle_skill_for_future(&path, !disabled, cx);
+                                }))
+                                .child(if disabled { "Enable" } else { "Disable" }),
+                        )
+                    },
+                ));
+            }
+        }
+
+        // Available Skills Catalog: raw disk metadata, not an observed request cost.
+        const SKILLS_PREVIEW: usize = 12;
+        let show_count = if self.skills_expanded { audit.available_skills.len() } else { SKILLS_PREVIEW.min(audit.available_skills.len()) };
+        let mut catalog_rows = col();
+        if audit.available_skills.is_empty() {
+            catalog_rows = catalog_rows.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .text_color(rgb(colors.quiet))
+                    .child("No local SKILL.md files found for this agent."),
+            );
+        } else {
+            catalog_rows = catalog_rows.child(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .text_color(rgb(colors.quiet))
+                    .child(format!(
+                        "~{} estimated tokens in installed skill descriptions (catalog) · sorted heaviest first",
+                        audit.skills_frontmatter_tokens
+                    )),
+            );
+            for (i, skill) in audit.available_skills.iter().take(show_count).enumerate() {
+                let is_loaded = audit.loaded_skills.iter().any(|l| l.name.eq_ignore_ascii_case(&skill.name));
+                let path = skill.path.clone();
+                let disabled = disabled_paths.contains(&path);
+                let tip = if skill.description.is_empty() {
+                    format!(
+                        "{} ({}) · ~{} frontmatter · ~{} full body",
+                        skill.name,
+                        skill.scope,
+                        compact_tokens(skill.frontmatter_tokens),
+                        compact_tokens(skill.body_tokens)
+                    )
+                } else {
+                    format!(
+                        "{} ({}) · ~{} frontmatter · ~{} body — {}",
+                        skill.name,
+                        skill.scope,
+                        compact_tokens(skill.frontmatter_tokens),
+                        compact_tokens(skill.body_tokens),
+                        skill.description
+                    )
+                };
+                let short_scope = skill
+                    .scope
+                    .strip_prefix("global · ")
+                    .unwrap_or(skill.scope);
+                let note = row()
+                    .gap(px(5.))
+                    .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.quiet)).child(short_scope))
+                    .child(
+                        div()
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.muted))
+                            .child(format!("~{}", compact_tokens(skill.frontmatter_tokens))),
+                    );
+                let open_path = path.clone();
+                let skill_item = item(
+                    colors,
+                    icon(Glyph::Sparkle).text_color(rgb(if disabled {
+                        colors.orange
+                    } else if is_loaded {
+                        colors.green
+                    } else {
+                        colors.quiet
+                    })),
+                    &skill.name,
+                    note,
+                )
+                .id(("avail-skill", i))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.hover)))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(
+                    cx.listener(move |s, _, _, cx| s.open(TabKind::File(open_path.clone()), cx)),
+                );
+                catalog_rows = catalog_rows.child(row().w_full().child(skill_item).when(
+                    can_manage_future_skills,
+                    |row| {
+                        let path = path.clone();
+                        row.child(
+                            div()
+                                .id(("catalog-skill-policy", i))
+                                .debug_selector(|| "catalog-skill-policy".into())
+                                .mr_2()
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(crate::theme::scaled_ui(10.)))
+                                .text_color(rgb(if disabled {
+                                    colors.orange
+                                } else {
+                                    colors.muted
+                                }))
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(if disabled {
+                                        "Enable for future Codex chats in this project"
+                                    } else {
+                                        "Disable for future Codex chats in this project"
+                                    })
+                                    .build(w, cx)
+                                })
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.toggle_skill_for_future(&path, !disabled, cx);
+                                }))
+                                .child(if disabled { "Enable" } else { "Disable" }),
+                        )
+                    },
+                ));
+            }
+            if audit.available_skills.len() > SKILLS_PREVIEW {
+                let remaining = audit.available_skills.len() - SKILLS_PREVIEW;
+                let expanded = self.skills_expanded;
+                catalog_rows = catalog_rows.child(
+                    row().px_3().pt_1().child(
+                        div()
+                            .id("toggle-skills-catalog")
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .text_color(rgb(colors.blue))
+                            .hover(|s| s.bg(rgb(colors.hover)))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.skills_expanded = !s.skills_expanded;
+                                cx.notify();
+                            }))
+                            .child(if expanded {
+                                "Show fewer".into()
+                            } else {
+                                format!("Show all {} skills (+{remaining})", audit.available_skills.len())
+                            }),
+                    ),
+                );
+            }
+        }
+
+        let measurement = if can_manage_future_skills && !disabled_paths.is_empty() {
+            let measurement_key = self.measurement_key();
+            let measurement_is_current =
+                self.skill_measurement_key.as_ref() == measurement_key.as_ref();
+            let state = if measurement_is_current {
+                &self.skill_measurement
+            } else {
+                &skill_usage::MeasurementState::Idle
+            };
+            let body = match state {
+                skill_usage::MeasurementState::Idle if measurement_key.is_none() => "Unavailable until Codex reports the selected model and effort.".into(),
+                skill_usage::MeasurementState::Idle => "Compares two short Codex prompts using their reported input.".into(),
+                skill_usage::MeasurementState::Running { .. } => "Comparing two short Codex prompts… tool actions, permissions, questions, missing usage, and timeout invalidate the result.".into(),
+                skill_usage::MeasurementState::Result(comparison) => {
+                    let observed = match comparison.impact {
+                        skill_usage::InputImpact::Lower(delta) => format!("Observed lower input by {delta}"),
+                        skill_usage::InputImpact::Higher(delta) => format!("Observed higher input by {delta}"),
+                        skill_usage::InputImpact::Equal => "Observed equal input".into(),
+                    };
+                    format!("{observed}: baseline {} · excluded {} (input + cache read + cache write)", comparison.baseline.input, comparison.changed.input)
+                }
+                skill_usage::MeasurementState::Failed(error) => error.message(),
+            };
+            let running = matches!(state, skill_usage::MeasurementState::Running { .. });
+            col()
+                .mx_3()
+                .mt_2()
+                .p_2()
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text))
+                        .child("Observed input impact"),
+                )
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(rgb(colors.muted))
+                        .child(body),
+                )
+                .child(
+                    div()
+                        .id("measure-skill-input-impact")
+                        .debug_selector(|| "measure-skill-input-impact".into())
+                        .px(px(7.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(rgb(if running || measurement_key.is_none() {
+                            colors.quiet
+                        } else {
+                            colors.blue
+                        }))
+                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                        .when(!running && measurement_key.is_some(), |button| {
+                            button.on_click(
+                                cx.listener(|s, _, _, cx| s.measure_skill_input_impact(cx)),
+                            )
+                        })
+                        .child(if running {
+                            "Measuring…"
+                        } else if measurement_key.is_none() {
+                            "Unavailable"
+                        } else if matches!(state, skill_usage::MeasurementState::Failed(_)) {
+                            "Retry input impact"
+                        } else {
+                            "Measure input impact"
+                        }),
+                )
+        } else {
+            col()
+        };
+
+        col()
+            .pb_3()
+            .child(summary_strip)
+            .child(measurement)
+            .child(section(
+                colors,
+                "Loaded in thread (history)",
+                Some(audit.loaded_skills.len()),
+            ))
+            .child(loaded_rows)
+            .child(section(colors, "Available skills", Some(audit.available_skills.len())))
+            .child(catalog_rows)
     }
 
     /// The rows under `dir`, walking into every open folder.
@@ -282,7 +1911,13 @@ impl Workspace {
         let colors = palette(cx);
         let roots = self.current_project().roots();
         if roots.is_empty() {
-            return empty(colors, Glyph::Files, "No folder", "Chats aren't tied to a project. Add one from the rail to browse its files.").h(px(220.));
+            return empty(
+                colors,
+                Glyph::Files,
+                "No folder",
+                "Chats aren't tied to a project. Add one from Projects to browse its files.",
+            )
+            .h(px(220.));
         }
         let open = match &self.tabs[self.active].kind {
             TabKind::File(path) => Some(path.clone()),
@@ -397,7 +2032,23 @@ impl Workspace {
     pub(super) fn side_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let has_changes = self.git_snapshot().is_some_and(|s| !s.entries.is_empty());
-        let mut strip = row().h(px(BAR)).flex_shrink_0().bg(rgb(colors.chrome));
+        let has_loaded_skills = self.current_thread().is_some_and(|thread| {
+            let project = self.current_project();
+            let agent_name = self.settings.agents.get(thread.agent).map_or("", |a| a.name.as_str());
+            let found = self.instructions.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
+            let skills = self.skills.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
+            !thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent)).loaded_skills.is_empty()
+        });
+        let copied_audit = self.audit_copied_at.is_some();
+        let mut strip = row()
+            .h(px(BAR))
+            .flex_shrink_0()
+            .mx_2()
+            .mt_1()
+            .px_1()
+            .gap(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(colors.panel));
         for (i, side) in Side::ALL.into_iter().enumerate() {
             let active = self.side == side;
             let tip = format!("{} · ⌘ {}", side.title(), i + 1);
@@ -405,23 +2056,27 @@ impl Workspace {
                 row()
                     .id(("side-tab", i))
                     .relative()
-                    .w(px(40.))
-                    .h_full()
+                    .w(px(30.))
+                    .h(px(26.))
                     .justify_center()
-                    .border_r_1()
-                    .border_color(rgb(colors.border))
+                    .rounded(px(6.))
                     .cursor_pointer()
                     .map(|s| {
                         if active {
-                            s.bg(rgb(colors.background)).text_color(rgb(colors.blue))
+                            s.bg(rgb(colors.selected)).text_color(rgb(colors.blue))
                         } else {
-                            s.border_b_1().text_color(rgb(colors.muted)).hover(|s| s.text_color(rgb(colors.text)))
+                            s.text_color(rgb(colors.muted))
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                         }
                     })
-                    .child(icon(side_glyph(side)))
+                    .child(icon(side_glyph(side)).size(px(14.5)))
                     .when(side == Side::Changes && has_changes, |s| {
                         // The repository has staged or unstaged changes.
-                        s.child(div().absolute().top(px(8.)).right(px(9.)).size(px(5.)).rounded_full().bg(rgb(colors.amber)))
+                        s.child(div().absolute().top(px(6.)).right(px(5.)).size(px(5.)).rounded_full().bg(rgb(colors.amber)))
+                    })
+                    .when(side == Side::Skills && has_loaded_skills, |s| {
+                        // At least one skill is actively loaded in this thread.
+                        s.child(div().absolute().top(px(6.)).right(px(5.)).size(px(5.)).rounded_full().bg(rgb(colors.green)))
                     })
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -433,55 +2088,81 @@ impl Workspace {
         strip = strip.child(
             row()
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .px_3()
-                .border_b_1()
-                .border_color(rgb(colors.border))
-                .child(label(colors, self.side.title()).flex_1())
-                .when(self.side == Side::Files && !self.current_project().roots().is_empty(), |s| {
-                    s.child(
-                        icon_button("find-in-files", IconName::Search, "Go to file · ⌘ ⇧ O")
+                .pl_2()
+                .pr_1()
+                .child(label(colors, self.side.title()).flex_1().truncate())
+                .when(
+                    (self.side == Side::Context || self.side == Side::Budget) && self.current_thread().is_some(),
+                    |s| {
+                        s.child(
+                            compact_icon_button(
+                                colors,
+                                "copy-context-audit",
+                                if copied_audit { IconName::Check } else { IconName::Copy },
+                                if copied_audit { "Copied audit report" } else { "Copy context & skills audit report" },
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| s.copy_context_audit(cx))),
+                        )
+                    },
+                )
+                .when(
+                    self.side == Side::Files && !self.current_project().roots().is_empty(),
+                    |s| {
+                        s.child(
+                            compact_icon_button(
+                                colors,
+                                "find-in-files",
+                                IconName::Search,
+                                "Go to file · ⌘ ⇧ O",
+                            )
                             .on_click(cx.listener(|s, _, window, cx| s.open_file_find(window, cx))),
-                    )
-                }),
+                        )
+                    },
+                ),
         );
-        if self.side == Side::Changes {
-            return col()
-                .size_full()
-                .bg(rgb(colors.chrome))
-                .border_l_1()
-                .border_color(rgb(colors.border))
-                .child(strip)
-                .child(self.changes_page(cx))
-                .into_any_element();
-        }
         let finding = self.side == Side::Files && self.file_find_open;
-        // With something typed in the search box, the files it matches take the
-        // tree's place, in a list of their own so the pick can scroll into view.
-        let body = if finding && !self.file_find.read(cx).value().trim().is_empty() {
+        // Changes owns its own scroll region. Context, Files, Budget, and Skills
+        // share this panel's page scroll and the file-finder replacement view.
+        let body = if self.side == Side::Changes {
+            self.changes_page(cx).into_any_element()
+        } else if finding && !self.file_find.read(cx).value().trim().is_empty() {
             self.file_results(cx)
         } else {
             let page = match self.side {
                 Side::Context => self.context_page(cx),
-                Side::Changes => self.changes_page(cx),
+                Side::Changes => unreachable!("Changes has its own scroll region"),
                 Side::Files => self.files_page(cx),
+                Side::Budget => self.budget_page(cx),
+                Side::Skills => self.skills_page(cx),
             };
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .child(div().id("side-page").size_full().overflow_y_scroll().track_scroll(&self.side_scroll).child(page))
-                .vertical_scrollbar(&self.side_scroll)
+                .slim_vertical_scrollbar(&self.side_scroll)
                 .into_any_element()
         };
-        col()
+        div()
             .size_full()
+            .p(px(6.))
+            .pt_0()
+            .pl_0()
             .bg(rgb(colors.chrome))
-            .border_l_1()
-            .border_color(rgb(colors.border))
-            .child(strip)
-            .when(finding, |s| s.child(self.file_find_box(colors, cx)))
-            .child(body)
+            .child(
+                col()
+                    .size_full()
+                    .bg(rgb(colors.background))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .overflow_hidden()
+                    .child(strip)
+                    .when(finding, |s| s.child(self.file_find_box(colors, cx)))
+                    .child(body),
+            )
             .into_any_element()
     }
 }

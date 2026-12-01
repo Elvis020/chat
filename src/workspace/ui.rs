@@ -1,15 +1,19 @@
 //! Small building blocks shared by every view, in Gitflow's visual roles.
 use super::*;
 use crate::menu::Entry;
-use gpui_component::{
-    Icon, Sizable,
-    button::{Button, ButtonVariants},
-    spinner::Spinner,
-};
+use gpui_component::{Icon, IconName, Sizable, spinner::Spinner};
 
 /// Shared layout rhythm: tab strip and panel headers line up.
 pub const BAR: f32 = 34.;
-pub const RAIL: f32 = 52.;
+pub const CHROME_ICON: f32 = 16.;
+pub const CHROME_BUTTON: f32 = 28.;
+pub const COMPACT_ICON: f32 = 13.;
+pub const COMPACT_BUTTON: f32 = 22.;
+
+enum IconButtonSize {
+    Chrome,
+    Compact,
+}
 
 pub fn row() -> Div {
     div().flex().items_center()
@@ -26,17 +30,91 @@ pub fn label(colors: Palette, text: impl Into<SharedString>) -> Div {
 pub fn icon(name: impl Into<Icon>) -> Icon {
     name.into().size(px(14.))
 }
-pub fn icon_button(id: impl Into<ElementId>, name: impl Into<Icon>, tip: &'static str) -> Button {
-    Button::new(id).icon(name).ghost().small().tooltip(tip)
+
+fn icon_control(
+    colors: Palette,
+    id: impl Into<ElementId>,
+    name: impl Into<Icon>,
+    tip: &'static str,
+    size: IconButtonSize,
+    selected: bool,
+) -> Stateful<Div> {
+    let (button_size, icon_size, radius) = match size {
+        IconButtonSize::Chrome => (CHROME_BUTTON, CHROME_ICON, 7.),
+        IconButtonSize::Compact => (COMPACT_BUTTON, COMPACT_ICON, 6.),
+    };
+
+    row()
+        .id(id)
+        .size(px(button_size))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded(px(radius))
+        // Reserve the focus ring's space so keyboard focus never shifts a toolbar.
+        .border_1()
+        .border_color(transparent_black())
+        .cursor_pointer()
+        .tab_index(0)
+        // Preserve the workspace focus when using a toolbar button with the mouse.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .text_color(rgb(if selected { colors.blue } else { colors.muted }))
+        .when(selected, |s| s.bg(rgb(colors.blue_tint)))
+        .hover(move |s| {
+            s.bg(rgb(if selected {
+                colors.blue_tint
+            } else {
+                colors.hover
+            }))
+            .text_color(rgb(if selected { colors.blue } else { colors.text }))
+        })
+        // Mouse-only feedback: shortcut and keyboard activation stay immediate.
+        .active(|s| s.opacity(0.72))
+        .focus(move |s| {
+            s.border_color(rgb(if selected { colors.blue } else { colors.text }))
+                .bg(rgb(if selected {
+                    colors.blue_tint
+                } else {
+                    colors.hover
+                }))
+                .text_color(rgb(if selected { colors.blue } else { colors.text }))
+        })
+        .active(|s| s.pt(px(1.)).opacity(0.85))
+        .child(name.into().size(px(icon_size)))
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
 }
+
+/// Primary toolbar/chrome icon button: a uniform 28px target with a 16px glyph.
+pub fn icon_button(
+    colors: Palette,
+    id: impl Into<ElementId>,
+    name: impl Into<Icon>,
+    tip: &'static str,
+) -> Stateful<Div> {
+    icon_control(colors, id, name, tip, IconButtonSize::Chrome, false)
+}
+
 /// An icon toggle that reads as "on" through color.
-pub fn toggle(colors: Palette, id: &'static str, name: impl Into<Icon>, tip: &'static str, on: bool) -> Button {
-    Button::new(id)
-        .icon(icon(name).text_color(rgb(if on { colors.blue } else { colors.muted })))
-        .ghost()
-        .xsmall()
-        .tooltip(tip)
+pub fn toggle(
+    colors: Palette,
+    id: &'static str,
+    name: impl Into<Icon>,
+    tip: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    icon_control(colors, id, name, tip, IconButtonSize::Chrome, on)
+        .debug_selector(move || id.into())
 }
+
+/// Dense inline icon button: a uniform 22px target with a 13px glyph.
+pub fn compact_icon_button(
+    colors: Palette,
+    id: impl Into<ElementId>,
+    name: impl Into<Icon>,
+    tip: &'static str,
+) -> Stateful<Div> {
+    icon_control(colors, id, name, tip, IconButtonSize::Compact, false)
+}
+
 pub fn divider(colors: Palette) -> Div {
     div()
         .w(px(1.))
@@ -161,8 +239,18 @@ mod single_line_tests {
     }
 }
 
-pub fn spinner(colors: Palette) -> Spinner {
-    Spinner::new().xsmall().color(rgb(colors.amber).into())
+pub fn spinner(colors: Palette) -> AnyElement {
+    if crate::motion::reduced() {
+        icon(IconName::Loader)
+            .xsmall()
+            .text_color(rgb(colors.amber))
+            .into_any_element()
+    } else {
+        Spinner::new()
+            .xsmall()
+            .color(rgb(colors.amber).into())
+            .into_any_element()
+    }
 }
 /// "+12 −3" in the change colors; zero sides are left out.
 pub fn stat(colors: Palette, adds: u32, dels: u32) -> Div {
@@ -230,7 +318,17 @@ impl Workspace {
                 if s.dismissed.take().is_some_and(|(a, at)| a == id && at.elapsed() < Duration::from_millis(400)) {
                     return;
                 }
-                s.open_popover(id, e.position(), corner, width, search, build.clone(), w, cx)
+                s.open_popover(
+                    !e.is_keyboard(),
+                    id,
+                    e.position(),
+                    corner,
+                    width,
+                    search,
+                    build.clone(),
+                    w,
+                    cx,
+                )
             })),
         )
     }

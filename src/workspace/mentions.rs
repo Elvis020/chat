@@ -9,11 +9,21 @@ use gpui_component::{
     IconName, IconNamed,
     input::{Backspace, Delete, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveLeft, MoveRight, MoveUp},
 };
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Word joiner: zero-width, but survives editing and copying, so it can bind a
 /// visible name to the path behind it.
 pub(super) const MARKER: &str = "\u{2060}";
+/// Separates an invisible per-chip nonce from its displayed label.
+pub(super) const ID_MARKER: &str = "\u{2063}";
+const ID_DIGITS: [char; 16] = [
+    '\u{fe00}', '\u{fe01}', '\u{fe02}', '\u{fe03}', '\u{fe04}', '\u{fe05}', '\u{fe06}', '\u{fe07}',
+    '\u{fe08}', '\u{fe09}', '\u{fe0a}', '\u{fe0b}', '\u{fe0c}', '\u{fe0d}', '\u{fe0e}', '\u{fe0f}',
+];
+static NEXT_MENTION_ID: AtomicU64 = AtomicU64::new(1);
 /// Room for the icon: figure spaces don't break lines and are wide enough.
 pub(super) const LEAD: &str = "\u{2007}\u{2007}\u{2007}";
 pub(super) const TRAIL: &str = "\u{a0}\u{a0}";
@@ -36,7 +46,23 @@ pub(super) fn icon_path(path: &Path, dir: bool) -> SharedString {
 /// A mention of `label`, sending `sent` in its place.
 pub(super) fn mention(label: &str, sent: String, icon: SharedString) -> FileMention {
     let shown = label.replace(' ', "\u{a0}");
-    FileMention { token: format!("{MARKER}{LEAD}{shown}{TRAIL}{MARKER}"), label: label.to_string(), reference: sent.clone(), sent, icon }
+    let id = NEXT_MENTION_ID.fetch_add(1, Ordering::Relaxed);
+    let mut nonce = String::new();
+    let mut value = id;
+    loop {
+        nonce.push(ID_DIGITS[(value & 0xf) as usize]);
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    FileMention {
+        token: format!("{MARKER}{LEAD}{shown}{TRAIL}{ID_MARKER}{nonce}{MARKER}"),
+        label: label.to_string(),
+        reference: sent.clone(),
+        sent,
+        icon,
+    }
 }
 
 /// Widen a mention's token so the room the input gives it holds the name as
@@ -74,11 +100,6 @@ pub(super) fn path_mention(path: &Path, root: Option<&Path>) -> FileMention {
 /// `reference`, and sending `body` to the agent.
 pub(super) fn snippet(label: &str, reference: String, body: String, icon: SharedString) -> FileMention {
     FileMention { reference, sent: body, ..mention(label, String::new(), icon) }
-}
-
-/// The same snippet under another label, so two snippets never share a token.
-pub(super) fn relabel(m: &FileMention, label: &str) -> FileMention {
-    snippet(label, m.reference.clone(), m.sent.clone(), m.icon.clone())
 }
 
 /// `text` fenced as a code block, with a fence longer than any backtick run inside.
@@ -386,23 +407,29 @@ fn score(query: &[char], item: &Candidate) -> Option<i32> {
 
 impl Workspace {
     pub(super) fn observe_mention_draft(&mut self, cx: &mut Context<Self>) {
-        cx.subscribe(&self.composer, |s, _, event: &InputEvent, cx| {
+        let composer = self.composer.clone();
+        let observed = composer.clone();
+        let subscription = cx.subscribe(&composer, move |s, _, event: &InputEvent, cx| {
+            if s.composer != observed {
+                return;
+            }
             if matches!(event, InputEvent::Change | InputEvent::Blur) {
                 s.mention_selected = 0;
                 s.mention_scroll.set_offset(point(px(0.), px(0.)));
                 s.mention_dismissed = false;
-                // Forget files a deleted chip pointed at.
+                // Keep metadata for chips removed by an edit: undo/redo can
+                // restore their token, and replacement only uses tokens that
+                // are actually present in the submitted text.
                 let input = s.composer.read(cx);
                 let text = input.value().to_string();
                 let typing = query_at(&text, input.cursor()).is_some();
-                s.file_mentions.borrow_mut().retain(|m| text.contains(&m.token));
                 if typing {
                     s.ensure_mention_index(cx);
                 }
                 cx.notify();
             }
-        })
-        .detach();
+        });
+        self.composer_subscriptions.push(subscription);
     }
 
     /// The `@query` before the cursor, when one is being typed: its `@` (bytes) and the query.
@@ -466,6 +493,7 @@ impl Workspace {
     }
 
     fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.activate_pending_draft(window, cx);
         let Some((at, query)) = self.mention_query(window, cx) else { return false };
         let matches = self.mention_matches(&query);
         let Some(item) = matches.get(pick.unwrap_or(self.mention_selected).min(matches.len().saturating_sub(1))) else {
@@ -722,6 +750,18 @@ impl Workspace {
                     s.mention_scroll.scroll_to_item(s.mention_selected);
                     cx.stop_propagation();
                     cx.notify();
+                }
+            }))
+            // Plain Enter is bound to Submit in the composer, so this must
+            // capture Submit rather than relying only on input::Enter.
+            .capture_action(cx.listener(|s, _: &Submit, w, cx| {
+                if s.accept_mention(None, w, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|s, _: &SteerNow, w, cx| {
+                if s.accept_mention(None, w, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|s, action: &Enter, w, cx| {

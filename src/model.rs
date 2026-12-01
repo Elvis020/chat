@@ -4,7 +4,13 @@ use crate::agent::{Answer, Command, Question, QuestionKind, Reply, Event, Failur
 use serde::{Deserialize, Serialize};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{SharedString, Task};
-use std::{collections::VecDeque, path::{Path, PathBuf}};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadState {
@@ -78,6 +84,8 @@ pub struct TurnRecord {
     /// Rebuilt from a thread saved before turns were counted: no tokens, and
     /// a share of the thread's cost rather than the turn's own.
     pub rebuilt: bool,
+    /// Context window tokens reported when this turn closed, when available.
+    pub context_used: Option<u64>,
 }
 
 /// Count what a turn's blocks did into `record`: tool calls by kind, the
@@ -324,6 +332,9 @@ pub struct Thread {
     pub blocks: Vec<Block>,
     /// Index into the configured agents.
     pub agent: usize,
+    /// Canonical skill paths excluded when this thread was created. This is a
+    /// snapshot: later project-default changes must not alter old sessions.
+    pub disabled_skills: Vec<PathBuf>,
     pub session: Option<Session>,
     /// The session has opened; until then prompts wait in the channel.
     pub ready: bool,
@@ -374,6 +385,16 @@ pub struct Thread {
     turn_cost: f64,
     /// Finished turns not yet saved to the stats.
     pub finished: Vec<TurnRecord>,
+    /// All finished turns for this thread (loaded from disk + recorded live),
+    /// kept in memory for the Context analytics panel.
+    pub turn_history: Vec<TurnRecord>,
+    /// Latest context audit snapshot computed before saving, persisted to `context_audits`.
+    pub latest_audit: Option<ContextAuditSnapshot>,
+    /// The full audit is expensive: it walks the transcript and may inspect files.
+    /// Keep it with its source thread, not the UI render path.
+    audit_cache: RefCell<Option<(u64, Rc<ContextAudit>)>>,
+    /// Changes whenever transcript-derived UI needs a new row plan.
+    transcript_revision: Cell<u64>,
 }
 
 pub struct QueuedMessage {
@@ -393,6 +414,16 @@ pub struct Change {
 
 impl Thread {
     pub fn new(id: usize, agent: usize) -> Self {
+        Self::with_disabled_skills(id, agent, Vec::new())
+    }
+
+    pub fn with_disabled_skills(
+        id: usize,
+        agent: usize,
+        mut disabled_skills: Vec<PathBuf>,
+    ) -> Self {
+        disabled_skills.sort();
+        disabled_skills.dedup();
         Self {
             id,
             title: "New thread".into(),
@@ -400,6 +431,7 @@ impl Thread {
             unread: false,
             blocks: Vec::new(),
             agent,
+            disabled_skills,
             session: None,
             ready: false,
             supports_steering: false,
@@ -425,7 +457,26 @@ impl Thread {
             turn_spent: None,
             turn_cost: 0.,
             finished: Vec::new(),
+            turn_history: Vec::new(),
+            latest_audit: None,
+            audit_cache: RefCell::new(None),
+            transcript_revision: Cell::new(0),
         }
+    }
+    /// Drop the derived context audit after any transcript or usage mutation.
+    /// Persistence deliberately does not call this: saving consumes the cache.
+    pub fn invalidate_context_audit(&self) {
+        self.audit_cache.borrow_mut().take();
+        self.invalidate_transcript();
+    }
+    /// Invalidate transcript presentation without discarding unrelated analysis.
+    pub fn invalidate_transcript(&self) {
+        self.transcript_revision
+            .set(self.transcript_revision.get().wrapping_add(1));
+    }
+    /// Monotonic source version for cached transcript presentation data.
+    pub fn transcript_revision(&self) -> u64 {
+        self.transcript_revision.get()
     }
     pub fn send(&self, command: Command) {
         if let Some(session) = &self.session {
@@ -438,6 +489,7 @@ impl Thread {
         !self.unloaded && self.blocks.is_empty()
     }
     pub fn notice(&mut self, text: impl Into<String>) {
+        self.invalidate_context_audit();
         self.blocks.push(Block::Notice(text.into()));
     }
     fn prompt(&mut self, shown: impl Into<SharedString>, prompt: String) {
@@ -451,6 +503,13 @@ impl Thread {
 
     pub fn is_active(&self) -> bool {
         self.state.busy() || self.pending_steer.is_some()
+    }
+
+    /// The first block in the currently running turn. `None` means every
+    /// stored block belongs to completed or legacy history.
+    pub fn active_turn_start(&self) -> Option<usize> {
+        self.turn_began
+            .map(|_| self.turn_start.min(self.blocks.len()))
     }
 
     /// The last turn was cut off, by quitting or by a stop, and nothing has
@@ -467,8 +526,41 @@ impl Thread {
     }
 
     pub fn submit(&mut self, shown: impl Into<SharedString>, prompt: String, steer: bool) {
+        self.invalidate_context_audit();
         self.queued.push_back(QueuedMessage { shown: shown.into(), prompt, steer });
         self.advance_follow_ups();
+    }
+
+    /// A steer can be injected only into an already-running, ready session.
+    /// Keeping this separate from `submit` lets desktop offer an explicit
+    /// interrupt without changing the queued-follow-up contract used elsewhere.
+    pub fn can_steer_now(&self) -> bool {
+        self.state.busy() && self.ready && self.supports_steering && self.pending_steer.is_none()
+    }
+
+    /// Send this follow-up to the active turn ahead of ordinary queued work.
+    /// Returns false without changing the transcript or queue when the adapter
+    /// cannot accept a steer at this moment.
+    pub fn steer_now(&mut self, shown: impl Into<SharedString>, prompt: String) -> bool {
+        if !self.can_steer_now() {
+            return false;
+        }
+        self.invalidate_context_audit();
+        self.dispatch_steer(QueuedMessage {
+            shown: shown.into(),
+            prompt,
+            steer: true,
+        });
+        true
+    }
+
+    fn dispatch_steer(&mut self, message: QueuedMessage) {
+        let index = self.blocks.len();
+        self.blocks
+            .push(Block::User(Message::now(message.shown.clone())));
+        self.mark_active(now_ms());
+        self.send(Command::Steer(message.prompt.clone()));
+        self.pending_steer = Some((index, message));
     }
 
     fn advance_follow_ups(&mut self) {
@@ -483,11 +575,7 @@ impl Thread {
         }
         let Some(message) = self.queued.pop_front() else { return };
         if busy {
-            let index = self.blocks.len();
-            self.blocks.push(Block::User(Message::now(message.shown.clone())));
-            self.mark_active(now_ms());
-            self.send(Command::Steer(message.prompt.clone()));
-            self.pending_steer = Some((index, message));
+            self.dispatch_steer(message);
         } else {
             self.prompt(message.shown, message.prompt);
         }
@@ -534,9 +622,6 @@ impl Thread {
         }
     }
     /// Close the running turn with when it ended and how long it took.
-    fn stamp_turn(&mut self) {
-        self.stamp_turn_at(now_ms());
-    }
     fn stamp_turn_at(&mut self, at: i64) {
         if let Some(began) = self.turn_began.take() {
             self.blocks.push(Block::TurnEnded { at, worked_ms: (at - began).max(0) as u64 });
@@ -556,7 +641,7 @@ impl Thread {
         }
     }
     /// Note the running turn among the finished ones, with what it spent and
-    /// did. Called before `stamp_turn`, while it still knows when it began.
+    /// did. Called before `stamp_turn_at`, while it still knows when it began.
     fn record_turn(&mut self, stop: &'static str, at: i64) {
         let Some(started_at) = self.turn_began else { return };
         let spent = self.turn_spent.take().unwrap_or_default();
@@ -568,7 +653,7 @@ impl Thread {
             let model = self.settings.iter().find(|s| s.role == Role::Model).map(|s| s.current_name().to_string());
             models.push((model.unwrap_or_else(|| "Unknown".into()), spent.tokens));
         }
-        self.finished.push(TurnRecord {
+        let record = TurnRecord {
             started_at,
             ended_at: at,
             tokens: spent.tokens,
@@ -576,8 +661,11 @@ impl Thread {
             cost: std::mem::take(&mut self.turn_cost),
             currency: self.cost.as_ref().map(|c| c.1.clone()),
             stop,
+            context_used: self.usage.map(|(used, _)| used),
             ..record
-        });
+        };
+        self.turn_history.push(record.clone());
+        self.finished.push(record);
     }
     /// A turn that ends leaves no tool call running.
     fn settle_tools(&mut self) {
@@ -591,6 +679,22 @@ impl Thread {
     }
 
     pub fn apply(&mut self, event: Event) {
+        // Setup can dispatch queued follow-ups, and control events may patch a
+        // block in place, so those remain conservative invalidation boundaries.
+        // These metadata-only events do not affect the audit and can arrive while
+        // a reopened thread is being viewed or scrolled.
+        let audit_neutral = matches!(
+            &event,
+            Event::Plan(_)
+                | Event::Settings(_)
+                | Event::TurnUsage(_)
+                | Event::RateLimit(_)
+                | Event::Commands(_)
+                | Event::Title(_)
+        );
+        if !audit_neutral {
+            self.invalidate_context_audit();
+        }
         match event {
             Event::Ready { settings, session, history, supports_steering, .. } => {
                 self.ready = true;
@@ -731,8 +835,9 @@ impl Thread {
                         ThreadState::Failed
                     }
                 };
-                self.record_turn(stop, now_ms());
-                self.stamp_turn();
+                let at = now_ms();
+                self.record_turn(stop, at);
+                self.stamp_turn_at(at);
                 self.advance_follow_ups();
             }
             Event::SteerEnded(result) => {
@@ -760,8 +865,9 @@ impl Thread {
                 self.pending_steer = None;
                 self.dismiss_permissions();
                 self.settle_tools();
-                self.record_turn("interrupted", now_ms());
-                self.stamp_turn();
+                let at = now_ms();
+                self.record_turn("interrupted", at);
+                self.stamp_turn_at(at);
                 if reason.is_some() || interrupted {
                     match reason {
                         // How to sign in stays in the transcript; it outlasts the reconnect that clears a problem.
@@ -809,6 +915,7 @@ impl Thread {
     /// process that is gone. `saved_at` is when it was last written, about when
     /// the agent last did anything, so a cut-off turn's work ends there.
     pub fn settle(&mut self, saved_at: Option<i64>) {
+        self.invalidate_context_audit();
         if self.state.busy() {
             self.dismiss_permissions();
             self.settle_tools();
@@ -882,6 +989,1265 @@ impl Thread {
             }
         }
         seen
+    }
+}
+
+/// One point on the Context panel's per-turn token timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelinePoint {
+    /// 1-based turn index within the thread.
+    pub turn: usize,
+    /// Prompt/context tokens for this turn (`input + cache_read + cache_write`, or context window fallback).
+    pub total: u64,
+    /// Prompt tokens served from cache (`cache_read`).
+    pub cached: u64,
+    /// Output tokens generated in this turn.
+    pub output: u64,
+    /// Number of tool calls executed in this turn.
+    pub tools: usize,
+    /// Concise summary of the turn's tool activity.
+    pub summary: String,
+}
+
+/// One row in the Context panel's Top Spikes list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnSpike {
+    /// 1-based turn index within the thread.
+    pub turn: usize,
+    /// Concise tool/file attribution (e.g. `read_file plugin.json +6`).
+    pub summary: String,
+    /// Newly added/generated tokens attributed to this turn.
+    pub tokens: u64,
+    /// Number of tool calls in this turn.
+    pub tools: usize,
+}
+
+/// Per-thread token, cache, timeline, and spike analytics shown in the Context panel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadAnalytics {
+    /// Cache hit percentage (`cache_read / (input + cache_read + cache_write) * 100`) on the latest turn with input tokens.
+    pub cache_hit_pct: Option<f64>,
+    /// Total output tokens across all turns in this thread.
+    pub output_tokens: u64,
+    /// Whether any turn reported token counts.
+    pub has_token_breakdown: bool,
+    /// Total turns in this thread (completed + active).
+    pub turn_count: usize,
+    /// Total tool calls across all turns in this thread.
+    pub tool_count: usize,
+    /// Average turn duration in milliseconds across turns with timing data.
+    pub avg_turn_ms: Option<u64>,
+    /// Chronological per-turn timeline series.
+    pub timeline: Vec<TimelinePoint>,
+    /// Top 5 turns ranked by token spike (or by tool count when per-turn tokens aren't reported).
+    pub top_spikes: Vec<TurnSpike>,
+    /// True when `top_spikes` reflects real token deltas; false when falling back to tool counts.
+    pub spikes_by_tokens: bool,
+}
+
+fn tool_verb(tool: &ToolCall) -> &'static str {
+    if tool.diffs.iter().any(|d| d.old.is_none()) {
+        "write_file"
+    } else if tool.kind == Kind::Edit || !tool.diffs.is_empty() {
+        "edit_file"
+    } else {
+        match tool.kind {
+            Kind::Read => "read_file",
+            Kind::Edit => "edit_file",
+            Kind::Delete => "delete_file",
+            Kind::Move => "move_file",
+            Kind::Search => "search",
+            Kind::Execute => "run",
+            Kind::Think => "think",
+            Kind::Fetch => "fetch",
+            Kind::Other => "tool",
+        }
+    }
+}
+
+fn tool_file_name(tool: &ToolCall) -> Option<String> {
+    let path = tool.diffs.first().map(|d| d.path.as_path()).or_else(|| tool.locations.first().map(PathBuf::as_path))?;
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn trim_label(text: &str, max_chars: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut out = String::new();
+    for (i, ch) in line.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn tool_target(tool: &ToolCall, verb: &str) -> Option<String> {
+    if let Some(name) = tool_file_name(tool) {
+        return Some(name);
+    }
+    let trimmed = trim_label(&tool.title, 28);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower == verb || lower == kind_name(tool.kind).to_lowercase() {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn summarize_turn_blocks(blocks: &[Block]) -> (String, usize) {
+    let tools: Vec<&ToolCall> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Tool(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let count = tools.len();
+    if count == 0 {
+        let prompt = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::User(m) => {
+                    let s = trim_label(m.text.as_ref(), 32);
+                    (!s.is_empty()).then_some(s)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "reply".into());
+        return (prompt, 0);
+    }
+    let primary = tools
+        .iter()
+        .copied()
+        .find(|t| tool_file_name(t).is_some())
+        .unwrap_or(tools[0]);
+    let verb = tool_verb(primary);
+    let target = tool_target(primary, verb);
+    if count == 1 {
+        let summary = match target {
+            Some(t) => format!("{verb} {t}"),
+            None => verb.to_string(),
+        };
+        return (summary, 1);
+    }
+    let all_same_verb = tools.iter().all(|t| tool_verb(t) == verb);
+    let summary = if all_same_verb {
+        match target {
+            Some(t) => format!("{verb} {t} +{}", count - 1),
+            None => format!("{verb} +{}", count - 1),
+        }
+    } else {
+        match target {
+            Some(t) => format!("{count} tools · {verb} · {t}"),
+            None => format!("{count} tools · {verb}"),
+        }
+    };
+    (summary, count)
+}
+
+fn summarize_record_tools(tools: &[(String, u32, u32)]) -> (String, usize) {
+    let count: usize = tools.iter().map(|(_, c, _)| *c as usize).sum();
+    let Some((first_kind, _, _)) = tools.first() else {
+        return ("turn".into(), 0);
+    };
+    let verb = match first_kind.as_str() {
+        "Read" => "read_file",
+        "Edit" => "edit_file",
+        "Delete" => "delete_file",
+        "Move" => "move_file",
+        "Search" => "search",
+        "Run" => "run",
+        "Think" => "think",
+        "Fetch" => "fetch",
+        other => other,
+    };
+    let summary = if count <= 1 {
+        verb.to_string()
+    } else if tools.len() == 1 {
+        format!("{verb} +{}", count - 1)
+    } else {
+        format!("{count} tools · {verb}")
+    };
+    (summary, count)
+}
+
+impl Thread {
+    /// Compute per-turn KPIs, timeline series, and top token spikes for this thread.
+    pub fn analytics(&self) -> ThreadAnalytics {
+        struct BlockTurn<'a> {
+            blocks: &'a [Block],
+            ended_at: Option<i64>,
+            worked_ms: u64,
+        }
+        let mut block_turns: Vec<BlockTurn<'_>> = Vec::new();
+        let mut start = 0;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if let Block::TurnEnded { at, worked_ms } = block {
+                block_turns.push(BlockTurn {
+                    blocks: &self.blocks[start..i],
+                    ended_at: Some(*at),
+                    worked_ms: *worked_ms,
+                });
+                start = i + 1;
+            }
+        }
+        if start < self.blocks.len() {
+            let tail = &self.blocks[start..];
+            let meaningful = self.is_active()
+                || tail.iter().any(|b| matches!(b, Block::User(_) | Block::Tool(_) | Block::Text(_) | Block::Thought(_)));
+            if meaningful {
+                let worked_ms = self.turn_began.map(|b| (now_ms() - b).max(0) as u64).unwrap_or(0);
+                block_turns.push(BlockTurn { blocks: tail, ended_at: None, worked_ms });
+            }
+        }
+
+        struct TurnEntry {
+            tokens: Tokens,
+            context_used: Option<u64>,
+            duration_ms: u64,
+            tools: usize,
+            summary: String,
+        }
+        let mut entries: Vec<TurnEntry> = Vec::new();
+        if !self.turn_history.is_empty() {
+            let mut matched = vec![false; block_turns.len()];
+            for rec in &self.turn_history {
+                // Match by nearest TurnEnded timestamp (within 5s), else next unused completed slice.
+                let mut best: Option<(usize, i64)> = None;
+                for (bi, bt) in block_turns.iter().enumerate() {
+                    if matched[bi] {
+                        continue;
+                    }
+                    if let Some(at) = bt.ended_at {
+                        let diff = (at - rec.ended_at).abs();
+                        if diff <= 5_000 && best.is_none_or(|(_, d)| diff < d) {
+                            best = Some((bi, diff));
+                        }
+                    }
+                }
+                let idx = best
+                    .map(|(bi, _)| bi)
+                    .or_else(|| block_turns.iter().enumerate().position(|(bi, bt)| !matched[bi] && bt.ended_at.is_some()));
+                let (rec_summary, rec_tools) = summarize_record_tools(&rec.tools);
+                let (summary, tools, bt_ms) = if let Some(bi) = idx {
+                    matched[bi] = true;
+                    let (s, c) = summarize_turn_blocks(block_turns[bi].blocks);
+                    (s, c.max(rec_tools), block_turns[bi].worked_ms)
+                } else {
+                    (rec_summary, rec_tools, 0)
+                };
+                let rec_ms = (rec.ended_at - rec.started_at).max(0) as u64;
+                entries.push(TurnEntry {
+                    tokens: rec.tokens,
+                    context_used: rec.context_used,
+                    duration_ms: if rec_ms > 0 { rec_ms } else { bt_ms },
+                    tools,
+                    summary,
+                });
+            }
+            for (bi, bt) in block_turns.iter().enumerate() {
+                if matched[bi] {
+                    continue;
+                }
+                let (summary, tools) = summarize_turn_blocks(bt.blocks);
+                let active = bt.ended_at.is_none();
+                entries.push(TurnEntry {
+                    tokens: if active { self.turn_spent.as_ref().map(|s| s.tokens).unwrap_or_default() } else { Tokens::default() },
+                    context_used: if active { self.usage.map(|(u, _)| u) } else { None },
+                    duration_ms: bt.worked_ms,
+                    tools,
+                    summary,
+                });
+            }
+        } else {
+            let last_idx = block_turns.len().saturating_sub(1);
+            for (i, bt) in block_turns.iter().enumerate() {
+                let (summary, tools) = summarize_turn_blocks(bt.blocks);
+                let is_last = i == last_idx;
+                entries.push(TurnEntry {
+                    tokens: if is_last { self.turn_spent.as_ref().map(|s| s.tokens).unwrap_or_default() } else { Tokens::default() },
+                    context_used: if is_last && (bt.ended_at.is_none() || block_turns.len() == 1) {
+                        self.usage.map(|(u, _)| u)
+                    } else {
+                        None
+                    },
+                    duration_ms: bt.worked_ms,
+                    tools,
+                    summary,
+                });
+            }
+        }
+
+        let turn_count = entries.len();
+        let tool_count: usize = entries.iter().map(|e| e.tools).sum();
+        let output_tokens: u64 = entries.iter().map(|e| e.tokens.output).sum();
+        let has_token_breakdown = entries.iter().any(|e| e.tokens.total() > 0);
+        let cache_hit_pct = entries.iter().rev().find_map(|e| {
+            let input_all = e.tokens.input + e.tokens.cache_read + e.tokens.cache_write;
+            (input_all > 0).then(|| (e.tokens.cache_read as f64 / input_all as f64) * 100.0)
+        });
+        let timed: Vec<u64> = entries.iter().filter(|e| e.duration_ms > 0).map(|e| e.duration_ms).collect();
+        let avg_turn_ms = (!timed.is_empty()).then(|| timed.iter().sum::<u64>() / timed.len() as u64);
+
+        let mut timeline = Vec::with_capacity(entries.len());
+        let mut token_spikes = Vec::new();
+        let mut prev_prompt: u64 = 0;
+        let mut prev_context: u64 = 0;
+        for (i, e) in entries.iter().enumerate() {
+            let turn = i + 1;
+            let prompt = e.tokens.input + e.tokens.cache_read + e.tokens.cache_write;
+            let total = if prompt > 0 {
+                prompt
+            } else if !has_token_breakdown {
+                e.context_used.unwrap_or(0)
+            } else {
+                e.tokens.total()
+            };
+            // Skip unreported / zero-token turns (e.g., an active turn before
+            // TurnUsage arrives) so the curve never drops artificially to 0.
+            if total > 0 {
+                timeline.push(TimelinePoint {
+                    turn,
+                    total,
+                    cached: e.tokens.cache_read,
+                    output: e.tokens.output,
+                    tools: e.tools,
+                    summary: e.summary.clone(),
+                });
+            }
+            let spike_tokens = if e.tokens.cache_read > 0 || e.tokens.cache_write > 0 {
+                e.tokens.input + e.tokens.cache_write + e.tokens.output
+            } else if prompt > 0 {
+                if i == 0 {
+                    e.tokens.total()
+                } else {
+                    prompt.saturating_sub(prev_prompt) + e.tokens.output
+                }
+            } else if let Some(used) = e.context_used {
+                if i == 0 { used } else { used.saturating_sub(prev_context) }
+            } else {
+                e.tokens.output
+            };
+            if prompt > 0 {
+                prev_prompt = prompt;
+            }
+            if let Some(used) = e.context_used {
+                prev_context = used;
+            }
+            if spike_tokens > 0 {
+                token_spikes.push(TurnSpike {
+                    turn,
+                    summary: e.summary.clone(),
+                    tokens: spike_tokens,
+                    tools: e.tools,
+                });
+            }
+        }
+
+        let spikes_by_tokens = !token_spikes.is_empty();
+        let top_spikes = if spikes_by_tokens {
+            token_spikes.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| b.turn.cmp(&a.turn)));
+            token_spikes.truncate(5);
+            token_spikes
+        } else {
+            let mut by_tools: Vec<TurnSpike> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.tools > 0)
+                .map(|(i, e)| TurnSpike {
+                    turn: i + 1,
+                    summary: e.summary.clone(),
+                    tokens: 0,
+                    tools: e.tools,
+                })
+                .collect();
+            by_tools.sort_by(|a, b| b.tools.cmp(&a.tools).then_with(|| b.turn.cmp(&a.turn)));
+            by_tools.truncate(5);
+            by_tools
+        };
+
+        ThreadAnalytics {
+            cache_hit_pct,
+            output_tokens,
+            has_token_breakdown,
+            turn_count,
+            tool_count,
+            avg_turn_ms,
+            timeline,
+            top_spikes,
+            spikes_by_tokens,
+        }
+    }
+}
+
+/// An instruction file discovered on disk (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstructionDoc {
+    pub path: PathBuf,
+    pub scope: &'static str,
+    pub bytes: u64,
+    pub est_tokens: u64,
+}
+
+/// A skill discovered on disk (`SKILL.md` inside project or global skills folders).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillDoc {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+    pub dir: PathBuf,
+    pub scope: &'static str,
+    /// Estimated prompt overhead of this skill's catalog header (name + description).
+    pub frontmatter_tokens: u64,
+    /// Estimated tokens when the full `SKILL.md` body is loaded into context.
+    pub body_tokens: u64,
+}
+
+/// A skill that was actively read or invoked during a thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedSkill {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub scope: &'static str,
+    /// `"read"` when a tool opened `SKILL.md` (or a file inside the skill dir),
+    /// or `"invoked"` when referenced via `$skill` / `/skill` in a prompt.
+    pub via: &'static str,
+    pub first_turn: usize,
+    pub hits: usize,
+    pub est_tokens: u64,
+}
+
+/// Category of a context token contributor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DepletionKind {
+    System,
+    Instruction,
+    Skill,
+    ToolRead,
+    ToolRun,
+    ToolEdit,
+    ToolSearch,
+    Conversation,
+}
+
+impl DepletionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System & schemas",
+            Self::Instruction => "Instruction",
+            Self::Skill => "Skill",
+            Self::ToolRead => "File read",
+            Self::ToolRun => "Shell output",
+            Self::ToolEdit => "Edit / diff",
+            Self::ToolSearch => "Search / fetch",
+            Self::Conversation => "Conversation",
+        }
+    }
+}
+
+/// One individual contributor to a thread's context window depletion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepletionItem {
+    pub kind: DepletionKind,
+    pub label: String,
+    pub detail: String,
+    pub est_tokens: u64,
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
+}
+
+/// Persisted snapshot written to SQLite (`context_audits`) for longitudinal analysis.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextAuditSnapshot {
+    pub used_tokens: u64,
+    pub window_size: u64,
+    pub instructions_tokens: u64,
+    pub skills_tokens: u64,
+    pub tool_output_tokens: u64,
+    pub conversation_tokens: u64,
+    pub system_tokens: u64,
+    pub loaded_skills: Vec<String>,
+    pub available_skills: usize,
+    pub frontmatter_tokens: u64,
+    pub top_contributors: Vec<DepletionItem>,
+}
+
+/// Cross-thread audit summary read from SQLite for workflow trend analysis.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditHistorySummary {
+    pub audited_threads: usize,
+    pub avg_used_tokens: u64,
+    pub avg_system_tokens: u64,
+    pub avg_instructions_tokens: u64,
+    pub avg_tool_output_tokens: u64,
+    /// Most frequently loaded skills across threads: `(skill_name, thread_count)`.
+    pub top_skills: Vec<(String, usize)>,
+}
+
+/// Full breakdown of what is contributing to a thread's context depletion and
+/// which skills are loaded vs passively adding frontmatter overhead.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextAudit {
+    pub used_tokens: u64,
+    pub window_size: u64,
+    pub instructions_tokens: u64,
+    pub skills_loaded_tokens: u64,
+    pub skills_frontmatter_tokens: u64,
+    pub tool_read_tokens: u64,
+    pub tool_run_tokens: u64,
+    pub tool_edit_tokens: u64,
+    pub tool_search_tokens: u64,
+    pub conversation_tokens: u64,
+    pub system_residual_tokens: u64,
+    pub scaled_to_window: bool,
+    pub loaded_skills: Vec<LoadedSkill>,
+    pub available_skills: Vec<SkillDoc>,
+    pub top_contributors: Vec<DepletionItem>,
+    pub insights: Vec<String>,
+    pub raw_shell_commands: usize,
+    pub ztk_shell_commands: usize,
+}
+
+impl ContextAudit {
+    pub fn tool_output_tokens(&self) -> u64 {
+        self.tool_read_tokens + self.tool_run_tokens + self.tool_edit_tokens + self.tool_search_tokens
+    }
+
+    pub fn skills_total_tokens(&self) -> u64 {
+        self.skills_loaded_tokens + self.skills_frontmatter_tokens
+    }
+
+    pub fn total_represented(&self) -> u64 {
+        (self.instructions_tokens
+            + self.skills_total_tokens()
+            + self.tool_output_tokens()
+            + self.conversation_tokens
+            + self.system_residual_tokens)
+            .max(self.used_tokens)
+    }
+
+    pub fn snapshot(&self) -> ContextAuditSnapshot {
+        ContextAuditSnapshot {
+            used_tokens: self.used_tokens,
+            window_size: self.window_size,
+            instructions_tokens: self.instructions_tokens,
+            skills_tokens: self.skills_total_tokens(),
+            tool_output_tokens: self.tool_output_tokens(),
+            conversation_tokens: self.conversation_tokens,
+            system_tokens: self.system_residual_tokens,
+            loaded_skills: self.loaded_skills.iter().map(|s| s.name.clone()).collect(),
+            available_skills: self.available_skills.len(),
+            frontmatter_tokens: self.skills_frontmatter_tokens,
+            top_contributors: self.top_contributors.iter().take(6).cloned().collect(),
+        }
+    }
+
+    /// Render a structured Markdown report that can be copied and pasted into a
+    /// chat later to diagnose token depletion and optimize skills/instructions.
+    pub fn to_markdown(
+        &self,
+        thread_title: &str,
+        agent_name: &str,
+        analytics: &ThreadAnalytics,
+        instructions: &[InstructionDoc],
+        history: Option<&AuditHistorySummary>,
+        ztk: Option<&crate::ztk::ZtkTelemetry>,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("# Context & Token Audit — {thread_title}\n\n"));
+        out.push_str(&format!("- **Agent:** {agent_name}\n"));
+        if self.window_size > 0 {
+            let pct = (self.used_tokens as f64 / self.window_size as f64) * 100.0;
+            out.push_str(&format!(
+                "- **Context Window:** {} / {} tokens ({pct:.1}%)\n",
+                fmt_audit_tokens(self.used_tokens),
+                fmt_audit_tokens(self.window_size)
+            ));
+        }
+        if let Some(hit) = analytics.cache_hit_pct {
+            out.push_str(&format!("- **Last-Turn Cache Hit:** {hit:.1}%\n"));
+        }
+        if analytics.has_token_breakdown {
+            let billed: u64 = analytics.timeline.iter().map(|p| p.total).sum();
+            out.push_str(&format!(
+                "- **Output / Billed Prompt:** {} output · {} total billed prompt across {} turns ({} tools)\n",
+                fmt_audit_tokens(analytics.output_tokens),
+                fmt_audit_tokens(billed),
+                analytics.turn_count,
+                analytics.tool_count
+            ));
+        } else {
+            out.push_str(&format!("- **Activity:** {} turns · {} tools\n", analytics.turn_count, analytics.tool_count));
+        }
+
+        let denom = self.total_represented().max(1) as f64;
+        out.push_str("\n## Context Breakdown (estimated)\n\n| Bucket | ~Tokens | Share |\n|---|---:|---:|\n");
+        let rows = [
+            ("Instructions", self.instructions_tokens),
+            ("Skills (loaded + frontmatter)", self.skills_total_tokens()),
+            ("Tool outputs — file reads", self.tool_read_tokens),
+            ("Tool outputs — shell / run", self.tool_run_tokens),
+            ("Tool outputs — edits / diffs", self.tool_edit_tokens),
+            ("Tool outputs — search / fetch", self.tool_search_tokens),
+            ("Conversation (prompts + replies)", self.conversation_tokens),
+            ("System prompt & tool schemas (residual)", self.system_residual_tokens),
+        ];
+        for (name, val) in rows {
+            if val > 0 {
+                out.push_str(&format!("| {name} | ~{} | {:.1}% |\n", fmt_audit_tokens(val), val as f64 / denom * 100.0));
+            }
+        }
+
+        out.push_str("\n## Skills\n\n");
+        if self.loaded_skills.is_empty() {
+            out.push_str("- **Loaded in this thread:** none\n");
+        } else {
+            out.push_str(&format!(
+                "- **Loaded in this thread ({}, ~{}):**\n",
+                self.loaded_skills.len(),
+                fmt_audit_tokens(self.skills_loaded_tokens)
+            ));
+            for s in &self.loaded_skills {
+                out.push_str(&format!(
+                    "  - `{}` ({}, turn #{}, ~{} tokens, {})\n",
+                    s.name,
+                    s.via,
+                    s.first_turn,
+                    fmt_audit_tokens(s.est_tokens),
+                    s.scope
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "- **Available catalog:** {} skills (~{} frontmatter tokens per session)\n",
+            self.available_skills.len(),
+            fmt_audit_tokens(self.skills_frontmatter_tokens)
+        ));
+
+        let active_inst: Vec<&InstructionDoc> = instructions
+            .iter()
+            .filter(|doc| scope_matches_agent(doc.scope, agent_name))
+            .collect();
+        if !active_inst.is_empty() {
+            out.push_str("\n## Instruction Files\n\n");
+            for doc in active_inst {
+                out.push_str(&format!(
+                    "- `{}` ({}) — ~{} tokens\n",
+                    tilde(&doc.path),
+                    doc.scope,
+                    fmt_audit_tokens(doc.est_tokens)
+                ));
+            }
+        }
+
+        if !self.top_contributors.is_empty() {
+            out.push_str("\n## Top Token Depletion Contributors\n\n");
+            for (i, item) in self.top_contributors.iter().enumerate() {
+                out.push_str(&format!(
+                    "{}. **{}** (`{}`) — ~{} tokens{}\n",
+                    i + 1,
+                    item.label,
+                    item.kind.label(),
+                    fmt_audit_tokens(item.est_tokens),
+                    if item.detail.is_empty() { String::new() } else { format!(" · {}", item.detail) }
+                ));
+            }
+        }
+
+        if !analytics.top_spikes.is_empty() {
+            out.push_str("\n## Top Turn Spikes\n\n");
+            for sp in &analytics.top_spikes {
+                if analytics.spikes_by_tokens {
+                    out.push_str(&format!("- Turn #{}: `{}` (+{})\n", sp.turn, sp.summary, fmt_audit_tokens(sp.tokens)));
+                } else {
+                    out.push_str(&format!("- Turn #{}: `{}` ({} tools)\n", sp.turn, sp.summary, sp.tools));
+                }
+            }
+        }
+
+        if !self.insights.is_empty() {
+            out.push_str("\n## Workflow Observations\n\n");
+            for note in &self.insights {
+                out.push_str(&format!("- {note}\n"));
+            }
+        }
+
+        if let Some(ztk) = ztk.filter(|z| z.all_time.runs > 0 || z.thread.runs > 0) {
+            out.push_str("\n## ztk Shell Compression Savings\n\n");
+            if ztk.thread.runs > 0 {
+                out.push_str(&format!(
+                    "- **This thread:** ~{} tokens saved across {} commands ({:.1}% reduction)\n",
+                    fmt_audit_tokens(ztk.thread.saved_tokens()),
+                    ztk.thread.runs,
+                    ztk.thread.reduction_pct(),
+                ));
+            }
+            if ztk.all_time.runs > 0 {
+                out.push_str(&format!(
+                    "- **All time:** ~{} tokens saved across {} commands ({:.1}% reduction)\n",
+                    fmt_audit_tokens(ztk.all_time.saved_tokens()),
+                    ztk.all_time.runs,
+                    ztk.all_time.reduction_pct(),
+                ));
+                if !ztk.all_time.top_commands.is_empty() {
+                    let cmds = ztk
+                        .all_time
+                        .top_commands
+                        .iter()
+                        .take(5)
+                        .map(|c| {
+                            format!(
+                                "`{}` ({}×, ~{} saved, {:.0}%)",
+                                c.command,
+                                c.runs,
+                                fmt_audit_tokens(c.saved_tokens()),
+                                c.reduction_pct()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("- **Top compressed commands:** {cmds}\n"));
+                }
+            }
+        }
+
+        if let Some(h) = history.filter(|h| h.audited_threads > 0) {
+            out.push_str(&format!("\n## Historical Baseline ({} audited threads)\n\n", h.audited_threads));
+            out.push_str(&format!(
+                "- Avg context used: ~{} · Avg system/schemas: ~{} · Avg instructions: ~{} · Avg tool outputs: ~{}\n",
+                fmt_audit_tokens(h.avg_used_tokens),
+                fmt_audit_tokens(h.avg_system_tokens),
+                fmt_audit_tokens(h.avg_instructions_tokens),
+                fmt_audit_tokens(h.avg_tool_output_tokens),
+            ));
+            if !h.top_skills.is_empty() {
+                let list = h
+                    .top_skills
+                    .iter()
+                    .take(6)
+                    .map(|(n, c)| format!("`{n}` ({c}×)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("- Most frequently loaded skills: {list}\n"));
+            }
+        }
+
+        out
+    }
+}
+
+pub fn est_tokens_bytes(bytes: u64) -> u64 {
+    bytes.div_ceil(4)
+}
+
+fn est_tokens_str(text: &str) -> u64 {
+    est_tokens_bytes(text.len() as u64)
+}
+
+fn fmt_audit_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.)
+    } else if n >= 100_000 {
+        format!("{:.0}K", n as f64 / 1_000.)
+    } else if n >= 10_000 {
+        format!("{:.1}K", n as f64 / 1_000.)
+    } else if n >= 1_000 {
+        format!("{:.2}K", n as f64 / 1_000.)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Whether a discovered instruction or skill scope applies to the given agent.
+pub fn scope_matches_agent(scope: &str, agent_name: &str) -> bool {
+    if scope == "project" || scope == "global · Agents" {
+        return true;
+    }
+    let a = agent_name.to_lowercase();
+    if a.is_empty() {
+        return true;
+    }
+    if scope.contains("Claude") {
+        a.contains("claude")
+    } else if scope.contains("Codex") {
+        a.contains("codex") || a.contains("openai")
+    } else if scope.contains("Gemini") {
+        a.contains("gemini") || a.contains("antigravity") || a.contains("agy")
+    } else {
+        true
+    }
+}
+
+/// Extract `$skill` and `/skill` tokens mentioned in a user prompt.
+fn mentioned_skill_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        let trimmed = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '"' | '\'' | '`'));
+        let Some(rest) = trimmed.strip_prefix('$').or_else(|| trimmed.strip_prefix('/')) else {
+            continue;
+        };
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            out.push(rest.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Extract path-like tokens from a shell tool title (e.g. `cat /.../SKILL.md`).
+fn command_paths(title: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in title.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';'));
+        if trimmed.contains('/') && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            out.push(PathBuf::from(trimmed));
+        }
+    }
+    out
+}
+
+/// Hash only the external data that shapes an audit. The thread-owned cache is
+/// explicitly invalidated for transcript changes, avoiding an O(transcript)
+/// fingerprint during ordinary UI renders.
+fn audit_inputs_fingerprint(
+    agent_name: &str,
+    instructions: &[InstructionDoc],
+    skills: &[SkillDoc],
+    ztk_active: bool,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    agent_name.hash(&mut hasher);
+    ztk_active.hash(&mut hasher);
+    for doc in instructions {
+        doc.path.hash(&mut hasher);
+        doc.scope.hash(&mut hasher);
+        doc.bytes.hash(&mut hasher);
+        doc.est_tokens.hash(&mut hasher);
+    }
+    for skill in skills {
+        skill.name.hash(&mut hasher);
+        skill.description.hash(&mut hasher);
+        skill.path.hash(&mut hasher);
+        skill.dir.hash(&mut hasher);
+        skill.scope.hash(&mut hasher);
+        skill.frontmatter_tokens.hash(&mut hasher);
+        skill.body_tokens.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+impl Thread {
+    /// Compute what is contributing to this thread's context depletion and which
+    /// skills are actively loaded vs passively adding frontmatter overhead.
+    pub fn context_audit(
+        &self,
+        agent_name: &str,
+        instructions: &[InstructionDoc],
+        skills: &[SkillDoc],
+        ztk_active: bool,
+    ) -> Rc<ContextAudit> {
+        let inputs = audit_inputs_fingerprint(agent_name, instructions, skills, ztk_active);
+        if let Some((cached_inputs, audit)) = self.audit_cache.borrow().as_ref()
+            && *cached_inputs == inputs
+        {
+            return Rc::clone(audit);
+        }
+
+        let audit =
+            Rc::new(self.compute_context_audit(agent_name, instructions, skills, ztk_active));
+        *self.audit_cache.borrow_mut() = Some((inputs, Rc::clone(&audit)));
+        audit
+    }
+
+    fn compute_context_audit(
+        &self,
+        agent_name: &str,
+        instructions: &[InstructionDoc],
+        skills: &[SkillDoc],
+        ztk_active: bool,
+    ) -> ContextAudit {
+        let (used_tokens, window_size) = self.usage.unwrap_or((0, 0));
+        let active_instructions: Vec<&InstructionDoc> = instructions
+            .iter()
+            .filter(|doc| scope_matches_agent(doc.scope, agent_name))
+            .collect();
+        let available_skills: Vec<SkillDoc> = skills
+            .iter()
+            .filter(|s| scope_matches_agent(s.scope, agent_name))
+            .cloned()
+            .collect();
+        // Canonicalization touches the filesystem. Resolve catalog roots once
+        // per recomputation and each tool path at most once below.
+        let canonical_skill_dirs: Vec<(&SkillDoc, Option<PathBuf>)> = skills
+            .iter()
+            .map(|skill| (skill, std::fs::canonicalize(&skill.dir).ok()))
+            .collect();
+
+        let instructions_tokens: u64 = active_instructions.iter().map(|d| d.est_tokens).sum();
+        let skills_frontmatter_tokens: u64 = available_skills.iter().map(|s| s.frontmatter_tokens).sum();
+
+        let mut loaded_skills: Vec<LoadedSkill> = Vec::new();
+        let mut tool_read_tokens: u64 = 0;
+        let mut tool_run_tokens: u64 = 0;
+        let mut tool_edit_tokens: u64 = 0;
+        let mut tool_search_tokens: u64 = 0;
+        let mut conversation_tokens: u64 = 0;
+        let mut raw_shell_commands: usize = 0;
+        let mut ztk_shell_commands: usize = 0;
+
+        // Aggregate tool drains by (kind, label) so repeated reads/runs combine cleanly.
+        let mut tool_drains: std::collections::HashMap<(u8, String), DepletionItem> = Default::default();
+        let mut seen_disk_reads: std::collections::HashSet<PathBuf> = Default::default();
+        let mut canonical_paths: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+
+        let mut turn_num: usize = 1;
+        for block in &self.blocks {
+            match block {
+                Block::TurnEnded { .. } => {
+                    turn_num += 1;
+                }
+                Block::User(m) => {
+                    conversation_tokens += est_tokens_str(m.text.as_ref());
+                    for mention in mentioned_skill_tokens(m.text.as_ref()) {
+                        if let Some(skill) = available_skills.iter().find(|s| s.name.eq_ignore_ascii_case(&mention)) {
+                            if let Some(existing) = loaded_skills.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&skill.name)) {
+                                existing.hits += 1;
+                            } else {
+                                loaded_skills.push(LoadedSkill {
+                                    name: skill.name.clone(),
+                                    path: Some(skill.path.clone()),
+                                    scope: skill.scope,
+                                    via: "invoked",
+                                    first_turn: turn_num,
+                                    hits: 1,
+                                    est_tokens: skill.body_tokens,
+                                });
+                            }
+                        }
+                    }
+                }
+                Block::Text(text) | Block::Thought(text) => {
+                    conversation_tokens += est_tokens_str(text);
+                }
+                Block::Tool(t) => {
+                    // 1. Check whether this tool call read/loaded any skill file(s),
+                    // either via `locations`/`diffs` (Read tool) or shell command args (Execute `cat ... SKILL.md`).
+                    let cmd_paths = if t.kind == Kind::Execute {
+                        command_paths(&t.title)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut matched_skills: Vec<(String, Option<PathBuf>, &'static str, u64)> = Vec::new();
+                    for path in t
+                        .locations
+                        .iter()
+                        .chain(t.diffs.iter().map(|d| &d.path))
+                        .chain(cmd_paths.iter())
+                    {
+                        let canonical = canonical_paths
+                            .entry(path.clone())
+                            .or_insert_with(|| std::fs::canonicalize(path).ok());
+                        if let Some((skill, _)) = canonical_skill_dirs.iter().find(|(s, canonical_dir)| {
+                            let direct = path == &s.path || path.starts_with(&s.dir);
+                            let canon = canonical.as_ref().is_some_and(|c| {
+                                canonical_dir.as_ref().is_some_and(|d| c.starts_with(d))
+                            });
+                            let by_name = path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md")
+                                && path
+                                    .parent()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|dir_name| dir_name.eq_ignore_ascii_case(&s.name));
+                            direct || canon || by_name
+                        }) {
+                            if !matched_skills.iter().any(|(n, _, _, _)| n.eq_ignore_ascii_case(&skill.name)) {
+                                let file_tok = std::fs::metadata(path)
+                                    .ok()
+                                    .map(|m| est_tokens_bytes(m.len()))
+                                    .unwrap_or(skill.body_tokens);
+                                let tok = est_tokens_str(&t.output).max(file_tok).max(skill.body_tokens);
+                                matched_skills.push((skill.name.clone(), Some(skill.path.clone()), skill.scope, tok));
+                            }
+                            continue;
+                        }
+                        if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+                            let name = path
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("skill")
+                                .to_string();
+                            if !matched_skills.iter().any(|(n, _, _, _)| n.eq_ignore_ascii_case(&name)) {
+                                let file_tok = std::fs::metadata(path).ok().map(|m| est_tokens_bytes(m.len())).unwrap_or(400);
+                                let tok = est_tokens_str(&t.output).max(file_tok);
+                                matched_skills.push((name, Some(path.clone()), "external", tok));
+                            }
+                        }
+                    }
+                    if !matched_skills.is_empty() {
+                        for (name, path, scope, tok) in matched_skills {
+                            if let Some(existing) = loaded_skills.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&name)) {
+                                existing.via = "read";
+                                existing.hits += 1;
+                                existing.est_tokens = existing.est_tokens.max(tok);
+                            } else {
+                                loaded_skills.push(LoadedSkill {
+                                    name,
+                                    path,
+                                    scope,
+                                    via: "read",
+                                    first_turn: turn_num,
+                                    hits: 1,
+                                    est_tokens: tok,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 2. Otherwise attribute to tool output buckets.
+                    let out_tok = est_tokens_str(&t.output);
+                    let diff_tok: u64 = t
+                        .diffs
+                        .iter()
+                        .map(|d| est_tokens_str(&d.new) + d.old.as_deref().map_or(0, est_tokens_str))
+                        .sum();
+                    let title_tok = est_tokens_str(&t.title);
+                    let (kind, kind_key, tok) = if !t.diffs.is_empty() || t.kind == Kind::Edit {
+                        (DepletionKind::ToolEdit, 2u8, (out_tok + diff_tok).max(title_tok))
+                    } else if t.kind == Kind::Read {
+                        let disk_tok = if out_tok == 0 {
+                            t.locations
+                                .iter()
+                                .filter(|p| seen_disk_reads.insert((*p).clone()))
+                                .filter_map(|p| std::fs::metadata(p).ok().map(|m| est_tokens_bytes(m.len()).min(32_000)))
+                                .sum()
+                        } else {
+                            0
+                        };
+                        (DepletionKind::ToolRead, 0u8, out_tok.max(disk_tok).max(title_tok))
+                    } else if t.kind == Kind::Execute {
+                        if crate::ztk::is_ztk_command(&t.title) {
+                            ztk_shell_commands += 1;
+                        } else {
+                            raw_shell_commands += 1;
+                        }
+                        (DepletionKind::ToolRun, 1u8, out_tok + title_tok)
+                    } else {
+                        (DepletionKind::ToolSearch, 3u8, out_tok + title_tok)
+                    };
+
+                    match kind {
+                        DepletionKind::ToolRead => tool_read_tokens += tok,
+                        DepletionKind::ToolRun => tool_run_tokens += tok,
+                        DepletionKind::ToolEdit => tool_edit_tokens += tok,
+                        DepletionKind::ToolSearch => tool_search_tokens += tok,
+                        _ => {}
+                    }
+
+                    if tok > 0 {
+                        let verb = tool_verb(t);
+                        let target = tool_target(t, verb);
+                        let label = match target {
+                            Some(tgt) => format!("{verb} · {tgt}"),
+                            None => verb.to_string(),
+                        };
+                        let path = t
+                            .diffs
+                            .first()
+                            .map(|d| d.path.clone())
+                            .or_else(|| t.locations.first().cloned());
+                        let entry = tool_drains.entry((kind_key, label.clone())).or_insert_with(|| DepletionItem {
+                            kind,
+                            label,
+                            detail: format!("turn #{turn_num}"),
+                            est_tokens: 0,
+                            path,
+                        });
+                        entry.est_tokens += tok;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        loaded_skills.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens).then_with(|| a.first_turn.cmp(&b.first_turn)));
+        let skills_loaded_tokens: u64 = loaded_skills.iter().map(|s| s.est_tokens).sum();
+
+        // Reconcile measured estimates against the real reported context window.
+        let static_sum = instructions_tokens + skills_loaded_tokens + skills_frontmatter_tokens;
+        let dynamic_sum = tool_read_tokens + tool_run_tokens + tool_edit_tokens + tool_search_tokens + conversation_tokens;
+        let raw_total = static_sum + dynamic_sum;
+        let mut system_residual_tokens = 0;
+        let mut scaled_to_window = false;
+        let mut dynamic_scale = 1.0f64;
+
+        if used_tokens > 0 {
+            if used_tokens >= raw_total {
+                system_residual_tokens = used_tokens - raw_total;
+            } else if dynamic_sum > 0 {
+                let remaining = used_tokens.saturating_sub(static_sum.min(used_tokens));
+                dynamic_scale = remaining as f64 / dynamic_sum as f64;
+                tool_read_tokens = ((tool_read_tokens as f64) * dynamic_scale).round() as u64;
+                tool_run_tokens = ((tool_run_tokens as f64) * dynamic_scale).round() as u64;
+                tool_edit_tokens = ((tool_edit_tokens as f64) * dynamic_scale).round() as u64;
+                tool_search_tokens = ((tool_search_tokens as f64) * dynamic_scale).round() as u64;
+                conversation_tokens = ((conversation_tokens as f64) * dynamic_scale).round() as u64;
+                scaled_to_window = true;
+            }
+        }
+
+        // Build top contributors across all categories.
+        let mut contributors: Vec<DepletionItem> = Vec::new();
+        if system_residual_tokens >= 1_000 {
+            contributors.push(DepletionItem {
+                kind: DepletionKind::System,
+                label: "System prompt & tool schemas".into(),
+                detail: "base prompt + MCP tools".into(),
+                est_tokens: system_residual_tokens,
+                path: None,
+            });
+        }
+        if skills_frontmatter_tokens >= 250 {
+            contributors.push(DepletionItem {
+                kind: DepletionKind::Skill,
+                label: format!("Skill catalog ({} available)", available_skills.len()),
+                detail: "frontmatter every session".into(),
+                est_tokens: skills_frontmatter_tokens,
+                path: None,
+            });
+        }
+        for s in &loaded_skills {
+            if s.est_tokens > 0 {
+                contributors.push(DepletionItem {
+                    kind: DepletionKind::Skill,
+                    label: s.name.clone(),
+                    detail: format!("{} · turn #{}", s.via, s.first_turn),
+                    est_tokens: s.est_tokens,
+                    path: s.path.clone(),
+                });
+            }
+        }
+        for doc in &active_instructions {
+            if doc.est_tokens > 0 {
+                let name = doc
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("instructions")
+                    .to_string();
+                contributors.push(DepletionItem {
+                    kind: DepletionKind::Instruction,
+                    label: name,
+                    detail: doc.scope.into(),
+                    est_tokens: doc.est_tokens,
+                    path: Some(doc.path.clone()),
+                });
+            }
+        }
+        for mut item in tool_drains.into_values() {
+            if scaled_to_window {
+                item.est_tokens = ((item.est_tokens as f64) * dynamic_scale).round() as u64;
+            }
+            if item.est_tokens > 0 {
+                contributors.push(item);
+            }
+        }
+        if conversation_tokens >= 500 {
+            contributors.push(DepletionItem {
+                kind: DepletionKind::Conversation,
+                label: "Chat transcript".into(),
+                detail: "prompts, replies & thoughts".into(),
+                est_tokens: conversation_tokens,
+                path: None,
+            });
+        }
+        contributors.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens).then_with(|| a.label.cmp(&b.label)));
+        contributors.truncate(8);
+
+        // Build concise, data-driven workflow observations.
+        let mut insights = Vec::new();
+        let analytics = self.analytics();
+        if let Some(heavy) = analytics.timeline.iter().filter(|p| p.tools >= 10).max_by_key(|p| p.total) {
+            insights.push(format!(
+                "Turn #{} ran {} tool calls ({} billed prompt tokens) — splitting big tasks lowers repeat context billing.",
+                heavy.turn,
+                heavy.tools,
+                fmt_audit_tokens(heavy.total),
+            ));
+        }
+        if available_skills.len() >= 15 && skills_frontmatter_tokens >= 1_200 {
+            insights.push(format!(
+                "{} available skills add ~{} frontmatter tokens every session (only {} loaded here).",
+                available_skills.len(),
+                fmt_audit_tokens(skills_frontmatter_tokens),
+                loaded_skills.len(),
+            ));
+        }
+        let denom = (instructions_tokens + skills_loaded_tokens + skills_frontmatter_tokens + tool_read_tokens + tool_run_tokens + tool_edit_tokens + tool_search_tokens + conversation_tokens + system_residual_tokens).max(1);
+        if tool_run_tokens >= 2_500 && raw_shell_commands > 0 && !ztk_active {
+            insights.push(format!(
+                "Shell output is ~{} ({:.0}% of context) across {} raw {} — enable ztk in Budget or Settings → Agents to compress verbose output.",
+                fmt_audit_tokens(tool_run_tokens),
+                tool_run_tokens as f64 / denom as f64 * 100.0,
+                raw_shell_commands,
+                if raw_shell_commands == 1 { "command" } else { "commands" },
+            ));
+        } else if tool_run_tokens >= 4_000 && tool_run_tokens * 100 / denom >= 20 {
+            insights.push(format!(
+                "Shell output is ~{} ({:.0}% of context) — pipe verbose test/build logs through tail or quiet flags.",
+                fmt_audit_tokens(tool_run_tokens),
+                tool_run_tokens as f64 / denom as f64 * 100.0,
+            ));
+        } else if tool_read_tokens >= 6_000 && tool_read_tokens * 100 / denom >= 25 {
+            insights.push(format!(
+                "File reads are ~{} ({:.0}% of context) — narrow reads to specific line ranges on large files.",
+                fmt_audit_tokens(tool_read_tokens),
+                tool_read_tokens as f64 / denom as f64 * 100.0,
+            ));
+        }
+        if instructions_tokens >= 3_000 {
+            insights.push(format!(
+                "Instruction files add ~{} static tokens on every turn across {} files.",
+                fmt_audit_tokens(instructions_tokens),
+                active_instructions.len(),
+            ));
+        }
+        if used_tokens >= 20_000 && system_residual_tokens >= 20_000 && system_residual_tokens * 100 / used_tokens >= 30 {
+            insights.push(format!(
+                "System prompt & MCP tool schemas account for ~{} ({:.0}% of used context).",
+                fmt_audit_tokens(system_residual_tokens),
+                system_residual_tokens as f64 / used_tokens as f64 * 100.0,
+            ));
+        }
+        insights.truncate(4);
+
+        ContextAudit {
+            used_tokens,
+            window_size,
+            instructions_tokens,
+            skills_loaded_tokens,
+            skills_frontmatter_tokens,
+            tool_read_tokens,
+            tool_run_tokens,
+            tool_edit_tokens,
+            tool_search_tokens,
+            conversation_tokens,
+            system_residual_tokens,
+            scaled_to_window,
+            loaded_skills,
+            available_skills,
+            top_contributors: contributors,
+            insights,
+            raw_shell_commands,
+            ztk_shell_commands,
+        }
     }
 }
 
@@ -1166,6 +2532,45 @@ mod tests {
     }
 
     #[test]
+    fn steer_now_jumps_ahead_without_reordering_the_queued_backlog() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.supports_steering = true;
+        t.submit("initial", "initial".into(), false);
+        t.submit("queued first", "queued first".into(), false);
+        t.submit("queued second", "queued second".into(), false);
+
+        assert!(t.steer_now("urgent", "urgent".into()));
+        assert_eq!(said(&t), ["initial", "urgent"]);
+        assert_eq!(t.queued.len(), 2);
+        assert!(t.pending_steer.is_some());
+
+        t.apply(Event::SteerEnded(Ok(SteerOutcome::Injected)));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        assert_eq!(said(&t), ["initial", "urgent", "queued first"]);
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        assert_eq!(
+            said(&t),
+            ["initial", "urgent", "queued first", "queued second"]
+        );
+    }
+
+    #[test]
+    fn steer_now_rejects_idle_or_pending_threads_without_mutating_the_queue() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.supports_steering = true;
+        assert!(!t.steer_now("idle", "idle".into()));
+        assert!(t.blocks.is_empty() && t.queued.is_empty());
+
+        t.submit("initial", "initial".into(), false);
+        assert!(t.steer_now("first", "first".into()));
+        assert!(!t.steer_now("second", "second".into()));
+        assert_eq!(said(&t), ["initial", "first"]);
+        assert!(t.queued.is_empty());
+    }
+
+    #[test]
     fn a_follow_up_queues_when_the_agent_does_not_support_steering() {
         let mut t = Thread::new(1, 0);
         t.ready = true;
@@ -1190,6 +2595,324 @@ mod tests {
         let mut t = Thread::new(0, 0);
         t.apply(Event::Closed(Some(signed_out())));
         assert!(matches!(t.blocks.last(), Some(Block::SignIn { .. })) && t.problem.is_none());
+    }
+
+    #[test]
+    fn analytics_tracks_cache_hit_output_timeline_and_top_spikes() {
+        use crate::agent::ToolPatch;
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+
+        // Turn 1: two read_file calls on plugin.json + another file
+        t.submit("inspect plugin", "inspect plugin".into(), false);
+        t.apply(Event::Tool {
+            id: "r1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![PathBuf::from("src/plugin.json")]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "r2".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![PathBuf::from("src/other.json")]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnUsage(TurnUsage {
+            tokens: Tokens { input: 2_000, output: 1_500, cache_read: 8_000, cache_write: 10_000 },
+            models: Vec::new(),
+        }));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+
+        // Turn 2: mixed tools (read + edit), high cache hit (91.6%)
+        t.submit("update app", "update app".into(), false);
+        t.apply(Event::Tool {
+            id: "r3".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![PathBuf::from("app.js")]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "e1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff { path: PathBuf::from("app.js"), old: Some("a".into()), new: "b".into() }]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnUsage(TurnUsage {
+            tokens: Tokens { input: 840, output: 3_000, cache_read: 91_600, cache_write: 7_560 },
+            models: Vec::new(),
+        }));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+
+        let a = t.analytics();
+        assert_eq!(a.turn_count, 2);
+        assert_eq!(a.tool_count, 4);
+        assert_eq!(a.output_tokens, 4_500);
+        assert!(a.has_token_breakdown);
+        assert!((a.cache_hit_pct.unwrap() - 91.6).abs() < 0.05);
+        assert_eq!(a.timeline.len(), 2);
+        assert_eq!(a.timeline[0].total, 20_000);
+        assert_eq!(a.timeline[0].cached, 8_000);
+        assert_eq!(a.timeline[1].total, 100_000);
+        assert_eq!(a.timeline[1].cached, 91_600);
+        assert!(a.spikes_by_tokens);
+        assert_eq!(a.top_spikes.len(), 2);
+        // Turn 1 spike = 2_000 + 10_000 + 1_500 = 13_500
+        // Turn 2 spike = 840 + 7_560 + 3_000 = 11_400
+        assert_eq!(a.top_spikes[0].turn, 1);
+        assert_eq!(a.top_spikes[0].tokens, 13_500);
+        assert_eq!(a.top_spikes[0].summary, "read_file plugin.json +1");
+        assert_eq!(a.top_spikes[1].turn, 2);
+        assert_eq!(a.top_spikes[1].tokens, 11_400);
+        assert_eq!(a.top_spikes[1].summary, "2 tools · read_file · app.js");
+    }
+
+    #[test]
+    fn analytics_falls_back_to_tool_counts_when_turns_lack_tokens() {
+        use crate::agent::ToolPatch;
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.submit("fix", "fix".into(), false);
+        t.apply(Event::Tool {
+            id: "w1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff { path: PathBuf::from("plugin.json"), old: None, new: "{}".into() }]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+
+        let a = t.analytics();
+        assert_eq!(a.turn_count, 1);
+        assert_eq!(a.tool_count, 1);
+        assert!(!a.has_token_breakdown);
+        assert!(a.cache_hit_pct.is_none());
+        assert!(!a.spikes_by_tokens);
+        assert_eq!(a.top_spikes.len(), 1);
+        assert_eq!(a.top_spikes[0].summary, "write_file plugin.json");
+        assert_eq!(a.top_spikes[0].tools, 1);
+    }
+
+    #[test]
+    fn context_audit_cache_reuses_plain_renders_and_invalidates_all_inputs() {
+        use crate::agent::ToolPatch;
+
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.submit("inspect", "inspect".into(), false);
+        t.apply(Event::Tool {
+            id: "read-1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                output: Some("one".into()),
+                ..Default::default()
+            },
+        });
+
+        let instructions = vec![InstructionDoc {
+            path: PathBuf::from("AGENTS.md"),
+            scope: "project",
+            bytes: 16,
+            est_tokens: 4,
+        }];
+        let skills = vec![SkillDoc {
+            name: "review".into(),
+            description: "Review code".into(),
+            path: PathBuf::from("/tmp/review/SKILL.md"),
+            dir: PathBuf::from("/tmp/review"),
+            scope: "project",
+            frontmatter_tokens: 5,
+            body_tokens: 20,
+        }];
+
+        let first = t.context_audit("Claude", &instructions, &skills, false);
+        let scrolled = t.context_audit("Claude", &instructions, &skills, false);
+        assert!(
+            Rc::ptr_eq(&first, &scrolled),
+            "plain renders must reuse the warmed audit"
+        );
+
+        t.apply(Event::Title("A clearer title".into()));
+        let retitled = t.context_audit("Claude", &instructions, &skills, false);
+        assert!(
+            Rc::ptr_eq(&first, &retitled),
+            "metadata-only events must preserve a warm audit"
+        );
+
+        // An in-place patch has the same block count, but changes audit input.
+        t.apply(Event::Tool {
+            id: "read-1".into(),
+            patch: ToolPatch {
+                output: Some("two".into()),
+                ..Default::default()
+            },
+        });
+        let patched = t.context_audit("Claude", &instructions, &skills, false);
+        assert!(!Rc::ptr_eq(&first, &patched));
+
+        t.apply(Event::Usage {
+            used: 99,
+            size: 100,
+            cost: None,
+        });
+        let usage = t.context_audit("Claude", &instructions, &skills, false);
+        assert!(!Rc::ptr_eq(&patched, &usage));
+        assert_eq!(usage.used_tokens, 99);
+
+        let renamed_agent = t.context_audit("Codex", &instructions, &skills, false);
+        assert!(!Rc::ptr_eq(&usage, &renamed_agent));
+        let ztk_changed = t.context_audit("Codex", &instructions, &skills, true);
+        assert!(!Rc::ptr_eq(&renamed_agent, &ztk_changed));
+
+        let mut changed_catalog = skills.clone();
+        changed_catalog[0].frontmatter_tokens = 6;
+        let catalog_changed = t.context_audit("Codex", &instructions, &changed_catalog, true);
+        assert!(!Rc::ptr_eq(&ztk_changed, &catalog_changed));
+    }
+
+    #[test]
+    fn context_audit_tracks_loaded_skills_depletion_and_skips_zero_tail_turn() {
+        use crate::agent::ToolPatch;
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.usage = Some((60_000, 200_000));
+
+        // Turn 1: mentions $frontend-design and reads a skill + noisy shell output
+        t.submit("Use $frontend-design to check build", "Use $frontend-design to check build".into(), false);
+        t.apply(Event::Tool {
+            id: "s1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![PathBuf::from("/tmp/skills/ui-animations/SKILL.md")]),
+                output: Some("x".repeat(8_000)),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "cmd1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Execute),
+                title: Some("cargo test".into()),
+                status: Some(Status::Done),
+                output: Some("y".repeat(40_000)),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnUsage(TurnUsage {
+            tokens: Tokens { input: 2_000, output: 1_000, cache_read: 50_000, cache_write: 8_000 },
+            models: Vec::new(),
+        }));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+
+        // Turn 2: active/unreported turn with 0 tokens should NOT plunge timeline to 0
+        t.submit("next", "next".into(), false);
+
+        let analytics = t.analytics();
+        assert_eq!(analytics.turn_count, 2);
+        assert_eq!(analytics.timeline.len(), 1, "zero-token active turn must not drop timeline to 0");
+        assert_eq!(analytics.timeline[0].turn, 1);
+
+        let instructions = vec![
+            InstructionDoc { path: PathBuf::from("CLAUDE.md"), scope: "project", bytes: 4_000, est_tokens: 1_000 },
+            InstructionDoc { path: PathBuf::from("/home/.codex/AGENTS.md"), scope: "global · Codex", bytes: 8_000, est_tokens: 2_000 },
+        ];
+        let skills = vec![
+            SkillDoc {
+                name: "frontend-design".into(),
+                description: "Design polished web UIs".into(),
+                path: PathBuf::from("/tmp/skills/frontend-design/SKILL.md"),
+                dir: PathBuf::from("/tmp/skills/frontend-design"),
+                scope: "global · Claude",
+                frontmatter_tokens: 40,
+                body_tokens: 1_500,
+            },
+            SkillDoc {
+                name: "ui-animations".into(),
+                description: "Motion principles".into(),
+                path: PathBuf::from("/tmp/skills/ui-animations/SKILL.md"),
+                dir: PathBuf::from("/tmp/skills/ui-animations"),
+                scope: "global · Agents",
+                frontmatter_tokens: 30,
+                body_tokens: 1_200,
+            },
+        ];
+
+        let audit = t.context_audit("Claude Code", &instructions, &skills, false);
+        assert_eq!(audit.instructions_tokens, 1_000, "only project + Claude instructions count for Claude Code");
+        assert_eq!(audit.available_skills.len(), 2);
+        assert_eq!(audit.loaded_skills.len(), 2);
+        assert!(audit.loaded_skills.iter().any(|s| s.name == "ui-animations" && s.via == "read" && s.est_tokens == 2_000));
+        assert!(audit.loaded_skills.iter().any(|s| s.name == "frontend-design" && s.via == "invoked" && s.est_tokens == 1_500));
+        assert_eq!(audit.tool_run_tokens, 10_003);
+        assert_eq!(audit.raw_shell_commands, 1);
+        assert_eq!(audit.ztk_shell_commands, 0);
+        assert!(audit.insights.iter().any(|note| note.contains("enable ztk")));
+        assert!(audit.system_residual_tokens > 40_000, "residual captures system prompt & tool schemas");
+        assert!(audit.top_contributors.iter().any(|c| c.kind == DepletionKind::ToolRun && c.label.contains("cargo test")));
+
+        let md = audit.to_markdown("Test Thread", "Claude Code", &analytics, &instructions, None, None);
+        assert!(md.contains("Context & Token Audit — Test Thread"));
+        assert!(md.contains("ui-animations"));
+        assert!(md.contains("CLAUDE.md"));
+        assert!(!md.contains(".codex/AGENTS.md"));
+    }
+
+    #[test]
+    fn context_audit_detects_skills_loaded_via_execute_cat() {
+        use crate::agent::ToolPatch;
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.submit("debug", "debug".into(), false);
+        t.apply(Event::Tool {
+            id: "exec-1".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Execute),
+                title: Some("ztk run --raw cat /Users/TT/.codex/skills/evidence-first-debugging/SKILL.md /Users/TT/.agents/skills/security-review/SKILL.md".into()),
+                status: Some(Status::Done),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+
+        let skills = vec![
+            SkillDoc {
+                name: "evidence-first-debugging".into(),
+                description: "Debug from evidence".into(),
+                path: PathBuf::from("/Users/TT/.agents/skills/evidence-first-debugging/SKILL.md"),
+                dir: PathBuf::from("/Users/TT/.agents/skills/evidence-first-debugging"),
+                scope: "global · Agents",
+                frontmatter_tokens: 20,
+                body_tokens: 900,
+            },
+            SkillDoc {
+                name: "security-review".into(),
+                description: "Security checks".into(),
+                path: PathBuf::from("/Users/TT/.agents/skills/security-review/SKILL.md"),
+                dir: PathBuf::from("/Users/TT/.agents/skills/security-review"),
+                scope: "global · Agents",
+                frontmatter_tokens: 20,
+                body_tokens: 700,
+            },
+        ];
+
+        let audit = t.context_audit("Codex", &[], &skills, true);
+        assert_eq!(audit.loaded_skills.len(), 2);
+        assert!(audit.loaded_skills.iter().any(|s| s.name == "evidence-first-debugging" && s.via == "read"));
+        assert!(audit.loaded_skills.iter().any(|s| s.name == "security-review" && s.via == "read"));
     }
 }
 

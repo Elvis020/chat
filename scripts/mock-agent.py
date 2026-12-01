@@ -11,6 +11,7 @@ Add it to settings.json under "agents":
     {"name": "Mock", "command": "python3", "args": ["scripts/mock-agent.py"]}
 """
 import json
+import os
 import sys
 import threading
 import time
@@ -144,6 +145,25 @@ def turn(rid, session, prompt, cwd):
     n = f"turn-{turns[0]}"
     plan = ["Read the code", "Make the edit", "Check it builds"]
 
+    if prompt == "Reply with exactly one word. Do not use tools or ask questions.":
+        # The Skills input-impact probe is deliberately read-only and contains
+        # no external work. Its observed input changes only when the Codex
+        # adapter supplied a disabled skill rule in CODEX_CONFIG.
+        try:
+            config = json.loads(os.environ.get("CODEX_CONFIG", "{}"))
+        except ValueError:
+            config = {}
+        rules = config.get("skills", {}).get("config", [])
+        disabled = any(
+            isinstance(rule, dict)
+            and rule.get("enabled") is False
+            and str(rule.get("path", "")).endswith("/.agents/skills/e2e-skill/SKILL.md")
+            for rule in rules
+        )
+        assert config.get("approval_policy") == "never"
+        assert config.get("sandbox_mode") == "read-only"
+        return finish_measurement(rid, session, disabled)
+
     def show_plan(done):
         update(session, {"sessionUpdate": "plan", "entries": [
             {"content": p, "priority": "medium", "status": "completed" if i < done else "in_progress" if i == done else "pending"}
@@ -170,6 +190,12 @@ def turn(rid, session, prompt, cwd):
                 break
             update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": line + "\n"}})
             time.sleep(0.02)
+        return finish(rid, session)
+
+    if "$e2e-skill" in prompt.lower():
+        # The UI regression needs a completed, tool-free turn that records a
+        # project skill as invoked without opening a permission card.
+        say(session, "agent_message_chunk", "Loaded the requested test skill.")
         return finish(rid, session)
 
     show_plan(0)
@@ -228,6 +254,25 @@ def finish(rid, session):
                                               "cachedWriteTokens": 2400, "totalTokens": 42500},
                                     "_meta": {"quota": {"token_count": count,
                                                         "model_usage": [{"model": "mock-large", "token_count": count}]}}}})
+
+
+def finish_measurement(rid, session, disabled):
+    # These totals include prompt, cache read, and cache write. Keep them
+    # distinct so the Rust probe validates its exact accounting.
+    count = {
+        "inputTokens": 70 if disabled else 100,
+        "cachedInputTokens": 100 if disabled else 200,
+        "cachedWriteTokens": 20 if disabled else 30,
+        "outputTokens": 1,
+    }
+    with turn_lock:
+        del active_turns[rid]
+        send({"id": rid, "result": {"stopReason": "cancelled" if cancelled.is_set() else "end_turn",
+                                      "usage": {"inputTokens": count["inputTokens"], "outputTokens": count["outputTokens"],
+                                                "cachedReadTokens": count["cachedInputTokens"], "cachedWriteTokens": count["cachedWriteTokens"],
+                                                "totalTokens": sum(count.values())},
+                                      "_meta": {"quota": {"token_count": count,
+                                                          "model_usage": [{"model": "mock-large", "token_count": count}]}}}})
 
 
 def main():

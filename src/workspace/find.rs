@@ -3,7 +3,7 @@
 //! the Files page from the same index `@` mentions use.
 use super::ui::*;
 use super::*;
-use gpui_component::{Icon, IconName, Sizable, input::Input, scroll::ScrollableElement};
+use gpui_component::{Icon, IconName, Sizable, input::Input};
 
 /// Files listed for a query; past these, typing more narrows it.
 const SHOWN_FILES: usize = 100;
@@ -90,10 +90,40 @@ impl Workspace {
 
     /// Make `current` the lit match and scroll it into view.
     fn set_current_match(&mut self, current: Option<select::Point2>) {
-        let mut selection = self.selection.borrow_mut();
-        let Some(find) = selection.find.as_mut() else { return };
-        find.current = current;
-        let Some((at, line)) = current.and_then(|c| selection.position(c)) else { return };
+        let position = {
+            let mut selection = self.selection.borrow_mut();
+            let Some(find) = selection.find.as_mut() else {
+                return;
+            };
+            find.current = current;
+            current.and_then(|point| selection.position(point))
+        };
+
+        // A virtual row has no TextLayout until it is mounted. Locate it by
+        // stable block-to-row mapping before asking the list to refine it.
+        let Some((at, line)) = position else {
+            if let Some(row) = current.and_then(|(key, _)| self.transcript_row_for_block(key.0)) {
+                self.transcript.reveal_row(row);
+                self.follow = false;
+                if let Some((key, _)) = current {
+                    let needle = self
+                        .selection
+                        .borrow()
+                        .find
+                        .as_ref()
+                        .map(|find| find.needle.clone())
+                        .unwrap_or_default();
+                    self.selection.borrow_mut().reveal = Some(select::Reveal {
+                        block: key.0,
+                        nth: 0,
+                        key: Some(key),
+                        needle,
+                        frames: 4,
+                    });
+                }
+            }
+            return;
+        };
         let view = self.transcript.bounds();
         let margin = px(48.);
         if at.y >= view.top() + margin && at.y + line <= view.bottom() - margin {
@@ -113,10 +143,17 @@ impl Workspace {
         self.follow = false;
         let needle = self.thread_search.read(cx).value().trim().to_lowercase();
         let mut selection = self.selection.borrow_mut();
-        // What's recorded is the last thread's; wait for this one to draw.
-        selection.forget_layout();
+        // Logical transcript records survive same-thread reveals. A different
+        // thread is cleared by its incremental transcript sync before reveal.
+        selection.begin_virtual_frame();
         selection.flash = None;
-        selection.reveal = Some(select::Reveal { block, nth, needle, frames: 4 });
+        selection.reveal = Some(select::Reveal {
+            block,
+            nth,
+            key: None,
+            needle,
+            frames: 4,
+        });
         cx.notify();
     }
 
@@ -132,9 +169,27 @@ impl Workspace {
             }
             return;
         };
-        if let Some(bounds) = selection.bounds(key) {
-            scroll_to_third(&self.transcript, bounds.top());
+        let bounds = selection.bounds(key);
+        drop(selection);
+
+        if bounds.is_none() {
+            if let Some(row) = self.transcript_row_for_block(key.0) {
+                self.transcript.reveal_row(row);
+            }
         }
+
+        let mut selection = self.selection.borrow_mut();
+        let Some(bounds) = bounds else {
+            if reveal.frames > 0 {
+                selection.reveal = Some(select::Reveal {
+                    frames: reveal.frames - 1,
+                    ..reveal
+                });
+                window.request_animation_frame();
+            }
+            return;
+        };
+        scroll_to_third(&self.transcript, bounds.top());
         selection.flash = Some(select::Flash {
             key,
             needle: reveal.needle,
@@ -194,15 +249,20 @@ impl Workspace {
                     .child(count),
             )
             .child(
-                icon_button("find-previous", IconName::ChevronUp, "Previous match · ⇧ ↵")
-                    .on_click(cx.listener(|s, _, _, cx| s.thread_find_step(false, cx))),
+                compact_icon_button(
+                    colors,
+                    "find-previous",
+                    IconName::ChevronUp,
+                    "Previous match · ⇧ ↵",
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.thread_find_step(false, cx))),
             )
             .child(
-                icon_button("find-next", IconName::ChevronDown, "Next match · ↵")
+                compact_icon_button(colors, "find-next", IconName::ChevronDown, "Next match · ↵")
                     .on_click(cx.listener(|s, _, _, cx| s.thread_find_step(true, cx))),
             )
             .child(
-                icon_button("find-close", IconName::Close, "Close · esc")
+                compact_icon_button(colors, "find-close", IconName::Close, "Close · esc")
                     .on_click(cx.listener(|s, _, window, cx| s.close_thread_find(window, cx))),
             )
     }
@@ -211,7 +271,7 @@ impl Workspace {
 
 /// Scroll the transcript so what's drawn at `y` sits a third of the way down,
 /// where the eye looks first.
-fn scroll_to_third(transcript: &ScrollHandle, y: Pixels) {
+fn scroll_to_third(transcript: &super::transcript::TranscriptScroll, y: Pixels) {
     let view = transcript.bounds();
     let offset = transcript.offset();
     let max = transcript.max_offset().height;
@@ -223,7 +283,7 @@ impl Workspace {
     // ── Files by name ───────────────────────────────────────────────────────
 
     pub(super) fn open_file_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.side_open = true;
+        self.set_side_open_from_click(true, false, cx);
         self.side = Side::Files;
         self.file_find_open = true;
         self.file_find_selected = 0;
@@ -291,7 +351,7 @@ impl Workspace {
             )
             .when(self.mention_indexing, |s| s.child(spinner(colors)))
             .child(
-                icon_button("file-find-close", IconName::Close, "Close · esc")
+                compact_icon_button(colors, "file-find-close", IconName::Close, "Close · esc")
                     .on_click(cx.listener(|s, _, window, cx| s.close_file_find(window, cx))),
             )
     }
@@ -336,7 +396,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .child(div().id("found-files").size_full().overflow_y_scroll().track_scroll(&self.file_find_scroll).child(list))
-            .vertical_scrollbar(&self.file_find_scroll)
+            .slim_vertical_scrollbar(&self.file_find_scroll)
             .into_any_element()
     }
 }

@@ -19,7 +19,7 @@ const FIVE_HOURS: i64 = 5 * 3600;
 const TICK: Duration = Duration::from_secs(30);
 
 impl Workspace {
-    pub(super) fn toggle_usage(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_usage(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
         if self.dismissed.take().is_some_and(|(a, at)| a == "usage" && at.elapsed() < Duration::from_millis(400)) {
             return;
         }
@@ -27,6 +27,7 @@ impl Workspace {
             self.close_usage(cx);
             return;
         }
+        self.usage_motion = pointer_opened.then(|| self.next_motion_action());
         self.usage_tick = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -44,6 +45,7 @@ impl Workspace {
 
     pub(super) fn close_usage(&mut self, cx: &mut Context<Self>) {
         if self.usage_tick.take().is_some() {
+            self.usage_motion = None;
             cx.notify();
         }
     }

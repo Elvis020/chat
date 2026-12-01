@@ -17,6 +17,8 @@ const TRIO_H: f32 = 104.;
 
 pub(super) struct Dashboard {
     pub(super) range: Range,
+    /// The title-bar pointer action that opened this dashboard, if any.
+    motion_action: Option<MotionAction>,
     /// Everything kept, once read.
     history: Option<Rc<History>>,
     pub(super) stats: Option<Rc<Stats>>,
@@ -32,9 +34,9 @@ pub(super) struct Dashboard {
 }
 
 impl Workspace {
-    pub(super) fn toggle_dashboard(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_dashboard(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
         if self.dashboard.take().is_none() {
-            self.open_dashboard(cx);
+            self.open_dashboard(pointer_opened, cx);
         }
         cx.notify();
     }
@@ -49,7 +51,7 @@ impl Workspace {
         }
     }
 
-    fn open_dashboard(&mut self, cx: &mut Context<Self>) {
+    fn open_dashboard(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
         // Turns finished since the last save count too.
         self.save_now();
         let db = self.store.as_ref().map(|s| s.path().to_path_buf());
@@ -73,6 +75,7 @@ impl Workspace {
         });
         self.dashboard = Some(Dashboard {
             range: Range::Month,
+            motion_action: pointer_opened.then(|| self.next_motion_action()),
             history: None,
             stats: None,
             failed: self.store.is_none().then(|| "Usage isn't kept: the database couldn't be opened.".into()),
@@ -142,15 +145,32 @@ impl Workspace {
                 .child(trio(colors, s))
                 .child(self.bests_section(colors, s, cx)),
         };
-        div()
-            .id("dashboard")
-            .debug_selector(|| "dashboard".into())
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&d.scroll)
-            .bg(rgb(colors.background))
-            .child(row().w_full().justify_center().child(page))
-            .into_any_element()
+        crate::motion::entrance_fill(
+            SharedString::from(format!(
+                "dashboard-entrance-{}",
+                d.motion_action.map_or(0, MotionAction::id)
+            )),
+            true,
+        if d.motion_action.is_some() && !crate::motion::reduced() {
+                crate::motion::Surface::Dialog
+            } else {
+                crate::motion::Surface::Instant
+            },
+            div()
+                .id("dashboard")
+                .debug_selector(|| "dashboard".into())
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&d.scroll)
+                .bg(rgb(colors.background))
+                .child(row().w_full().justify_center().child(page))
+                .into_any_element(),
+        )
+        .started_at(
+            d.motion_action
+                .map_or_else(std::time::Instant::now, MotionAction::started_at),
+        )
+        .into_any_element()
     }
 
     fn dash_header(&self, s: &Stats, cx: &mut Context<Self>) -> Div {

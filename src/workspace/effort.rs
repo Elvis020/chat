@@ -36,6 +36,7 @@ impl Workspace {
     pub(super) fn close_effort(&mut self, cx: &mut Context<Self>) {
         if self.effort_open {
             self.effort_open = false;
+            self.effort_motion = None;
             self.effort_dragging = false;
             cx.notify();
         }
@@ -163,7 +164,7 @@ impl Workspace {
                 .child(name)
                 .child(icon(IconName::ChevronRight).size(px(11.)))
                 // The model is the other half of how hard the agent thinks.
-                .on_click(cx.listener(|s, _, window, cx| {
+                .on_click(cx.listener(|s, e: &ClickEvent, window, cx| {
                     s.close_effort(cx);
                     let weak = cx.weak_entity();
                     let build: crate::menu::Builder = Rc::new(move |cx: &App| {
@@ -171,7 +172,17 @@ impl Workspace {
                             .and_then(|w| w.read(cx).setting(Role::Model).map(|m| chat::choices(m, weak.clone(), false)))
                             .unwrap_or_default()
                     });
-                    s.open_popover("model", Point::default(), Corner::BottomRight, 300., None, build, window, cx);
+                    s.open_popover(
+                        !e.is_keyboard(),
+                        "model",
+                        Point::default(),
+                        Corner::BottomRight,
+                        300.,
+                        None,
+                        build,
+                        window,
+                        cx,
+                    );
                 }))
         });
         Some(

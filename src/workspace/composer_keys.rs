@@ -1,0 +1,334 @@
+//! Composer-only edits layered over the native text input.
+//!
+//! The input owns ordinary typing, IME, undo history, wrapping, and vertical
+//! cursor movement. This module only converts a selected UTF-16 range at the
+//! platform boundary, applies the point engine's one contiguous edit, and
+//! returns the cursor to the engine's UTF-8 caret.
+
+use super::*;
+use gpui_component::RopeExt as _;
+
+impl Workspace {
+    pub(super) fn apply_composer_command(
+        &mut self,
+        command: points::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |input, cx| {
+            if input.marked_text_range(window, cx).is_some() {
+                return;
+            }
+            let Some(selection) = input.selected_text_range(false, window, cx) else {
+                return;
+            };
+            let text = input.value().to_string();
+            let range = input.text().offset_utf16_to_offset(selection.range.start)
+                ..input.text().offset_utf16_to_offset(selection.range.end);
+            let Some(edit) = points::edit(&text, range, command) else {
+                return;
+            };
+
+            input.replace_text_in_range(
+                Some(
+                    input.text().offset_to_offset_utf16(edit.range.start)
+                        ..input.text().offset_to_offset_utf16(edit.range.end),
+                ),
+                &edit.replacement,
+                window,
+                cx,
+            );
+
+            // `set_cursor_position` takes a rope Position whose column counts
+            // Unicode scalars, unlike the UTF-16 range used by the platform
+            // edit API. Derive it from the updated rope so emoji stay exact.
+            input.set_cursor_position(input.text().offset_to_position(edit.caret), window, cx);
+        });
+    }
+
+    pub(super) fn select_composer_visual_row(
+        &mut self,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_x = self.composer_visual_x.clone();
+        let composer = self.composer.clone();
+        let plan = self.composer.update(cx, |input, cx| {
+            if input.marked_text_range(window, cx).is_some() {
+                return None;
+            }
+            let text = input.value().to_string();
+            let head = input.cursor();
+            let current = caret_bounds(input, head, window, cx)?;
+            let selection_empty = input
+                .selected_text_range(false, window, cx)
+                .is_some_and(|selection| selection.range.is_empty());
+            let preferred_x = previous_x
+                .filter(|(previous_composer, previous_head, _)| {
+                    previous_composer == &composer && *previous_head == head
+                })
+                .map(|(_, _, x)| x)
+                .unwrap_or_else(|| current.left());
+            let target =
+                adjacent_visual_row(input, &text, current.top(), preferred_x, down, window, cx)?;
+            (target != head).then(|| {
+                (
+                    input.focus_handle(cx),
+                    head,
+                    target,
+                    preferred_x,
+                    selection_empty,
+                )
+            })
+        });
+        let Some((focus, head, mut target, preferred_x, selection_empty)) = plan else {
+            return;
+        };
+
+        // The native input owns its first vertical move's preferred column.
+        // Sample it before a selection exists, then restore the caret and grow
+        // the selection through the exact one-row delta below.
+        if selection_empty && !picker_owns_arrows(&self.composer.read(cx).value(), head) {
+            let move_name = if down {
+                "input::MoveDown"
+            } else {
+                "input::MoveUp"
+            };
+            if let Ok(move_action) = cx.build_action(move_name, None) {
+                focus.dispatch_action(move_action.as_ref(), window, cx);
+                target = self.composer.read(cx).cursor();
+                self.composer.update(cx, |input, cx| {
+                    input.set_cursor_position(input.text().offset_to_position(head), window, cx);
+                });
+            }
+        }
+        if target == head {
+            return;
+        }
+
+        let action_name = if target < head {
+            "ui::SelectLeft"
+        } else {
+            "ui::SelectRight"
+        };
+        let Ok(action) = cx.build_action(action_name, None) else {
+            return;
+        };
+
+        // InputState keeps the anchor and reverses/shrinks a selection itself.
+        // Only the newly crossed visual row is traversed; we never rebuild a
+        // growing selection from its anchor.
+        let limit = text_steps_between(self.composer.read(cx).value().as_ref(), head, target);
+        if limit > MAX_VISUAL_STEPS {
+            return;
+        }
+        for _ in 0..limit {
+            focus.dispatch_action(action.as_ref(), window, cx);
+            if self.composer.read(cx).cursor() == target {
+                break;
+            }
+        }
+        self.composer_visual_x = Some((composer, target, preferred_x));
+    }
+
+    pub(super) fn observe_composer_visual_selection(&mut self, cx: &mut Context<Self>) {
+        let composer = self.composer.clone();
+        let observed = composer.clone();
+        let subscription = cx.subscribe(
+            &composer,
+            move |workspace, _, event: &gpui_component::input::InputEvent, _| {
+                if workspace.composer == observed
+                    && matches!(
+                        event,
+                        gpui_component::input::InputEvent::Change
+                            | gpui_component::input::InputEvent::Blur
+                    )
+                {
+                    workspace.composer_visual_x = None;
+                }
+            },
+        );
+        self.composer_subscriptions.push(subscription);
+    }
+}
+
+const MAX_VISUAL_STEPS: usize = 512;
+
+fn adjacent_visual_row(
+    input: &mut InputState,
+    text: &str,
+    current_top: Pixels,
+    preferred_x: Pixels,
+    down: bool,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> Option<usize> {
+    let head = input.cursor();
+    let (start, end) = if down {
+        let mut offset = head;
+        let mut found = false;
+        for _ in 0..MAX_VISUAL_STEPS {
+            let next = next_boundary(text, offset)?;
+            if caret_bounds(input, next, window, cx)?.top() != current_top {
+                offset = next;
+                found = true;
+                break;
+            }
+            offset = next;
+        }
+        if !found {
+            return None;
+        }
+        let target_top = caret_bounds(input, offset, window, cx)?.top();
+        (
+            offset,
+            row_end(input, text, offset, target_top, window, cx)?,
+        )
+    } else {
+        let mut offset = head;
+        let mut found = false;
+        for _ in 0..MAX_VISUAL_STEPS {
+            let previous = previous_boundary(text, offset)?;
+            if caret_bounds(input, previous, window, cx)?.top() != current_top {
+                offset = previous;
+                found = true;
+                break;
+            }
+            offset = previous;
+        }
+        if !found {
+            return None;
+        }
+        let target_top = caret_bounds(input, offset, window, cx)?.top();
+        (
+            row_start(input, text, offset, target_top, window, cx)?,
+            offset,
+        )
+    };
+
+    closest_x(input, text, start, end, preferred_x, window, cx)
+}
+
+fn row_start(
+    input: &mut InputState,
+    text: &str,
+    mut offset: usize,
+    top: Pixels,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> Option<usize> {
+    for _ in 0..MAX_VISUAL_STEPS {
+        let Some(previous) = previous_boundary(text, offset) else {
+            break;
+        };
+        if caret_bounds(input, previous, window, cx)?.top() != top {
+            break;
+        }
+        offset = previous;
+    }
+    Some(offset)
+}
+
+fn row_end(
+    input: &mut InputState,
+    text: &str,
+    mut offset: usize,
+    top: Pixels,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> Option<usize> {
+    for _ in 0..MAX_VISUAL_STEPS {
+        let Some(next) = next_boundary(text, offset) else {
+            break;
+        };
+        if caret_bounds(input, next, window, cx)?.top() != top {
+            break;
+        }
+        offset = next;
+    }
+    Some(offset)
+}
+
+fn closest_x(
+    input: &mut InputState,
+    text: &str,
+    start: usize,
+    end: usize,
+    preferred_x: Pixels,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> Option<usize> {
+    let mut best = start;
+    let mut best_distance = (caret_bounds(input, start, window, cx)?.left() - preferred_x).abs();
+    let mut offset = start;
+    for _ in 0..MAX_VISUAL_STEPS {
+        if offset == end {
+            return Some(best);
+        }
+        offset = next_boundary(text, offset)?;
+        let distance = (caret_bounds(input, offset, window, cx)?.left() - preferred_x).abs();
+        if distance <= best_distance {
+            best = offset;
+            best_distance = distance;
+        }
+    }
+    None
+}
+
+fn caret_bounds(
+    input: &mut InputState,
+    offset: usize,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> Option<Bounds<Pixels>> {
+    let origin = Bounds {
+        origin: point(px(0.), px(0.)),
+        size: Size::default(),
+    };
+    let offset = input.text().offset_to_offset_utf16(offset);
+    input.bounds_for_range(offset..offset, origin, window, cx)
+}
+
+fn next_boundary(text: &str, offset: usize) -> Option<usize> {
+    text.get(offset..)
+        .and_then(|rest| rest.chars().next())
+        .map(|character| offset + character.len_utf8())
+}
+
+fn previous_boundary(text: &str, offset: usize) -> Option<usize> {
+    text[..offset]
+        .char_indices()
+        .next_back()
+        .map(|(offset, _)| offset)
+}
+
+fn text_steps_between(text: &str, start: usize, end: usize) -> usize {
+    text[start.min(end)..start.max(end)]
+        .chars()
+        .take(MAX_VISUAL_STEPS + 1)
+        .count()
+}
+
+/// Keep native movement out of the composer while one of its pickers owns
+/// ordinary vertical arrows. Geometry still provides the visual-row target.
+fn picker_owns_arrows(text: &str, cursor: usize) -> bool {
+    let Some(before) = text.get(..cursor) else {
+        return false;
+    };
+    if before
+        .strip_prefix('/')
+        .is_some_and(|command| !command.chars().any(char::is_whitespace))
+    {
+        return true;
+    }
+    let Some(at) = before.rfind('@') else {
+        return false;
+    };
+    let query = &before[at + 1..];
+    !query.chars().any(char::is_whitespace)
+        && before[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|character| character.is_whitespace() || character == '(')
+}

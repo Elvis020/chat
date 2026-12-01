@@ -5,6 +5,8 @@ use super::ui::*;
 use super::*;
 use crate::{
     menu::{Entry as MenuEntry, Item},
+    motion::{self, Surface},
+    settings::{AgentSpec, ThemePreset},
     theme::{DEFAULT_MONO, SYSTEM_UI},
 };
 use gpui_component::{
@@ -17,6 +19,7 @@ use gpui_component::{
 
 /// Monospace families worth offering first, where installed.
 const SUGGESTED_MONO: &[&str] = &[
+    "Google Sans Mono",
     "SF Mono",
     "Menlo",
     "Monaco",
@@ -39,7 +42,7 @@ const CONTROL: f32 = 220.;
 const GAP: f32 = 24.;
 
 /// Interface families worth offering first, where installed.
-const SUGGESTED_UI: &[&str] = &["SF Pro", "Inter", "Helvetica Neue", "IBM Plex Sans", "Avenir Next", "Geist"];
+const SUGGESTED_UI: &[&str] = &["Google Sans", "SF Pro", "Inter", "Helvetica Neue", "IBM Plex Sans", "Avenir Next", "Geist"];
 
 const SAMPLE: &str = "fn open(&mut self, kind: TabKind) -> usize {\n\t// Focus the tab if it's already open.\n\tself.tabs.iter().position(|t| t.kind == kind).unwrap_or(0)\n}";
 
@@ -60,21 +63,24 @@ pub enum Section {
     Appearance,
     Editor,
     Chat,
+    Agents,
 }
 impl Section {
-    const ALL: [Section; 3] = [Section::Appearance, Section::Editor, Section::Chat];
+    const ALL: [Section; 4] = [Section::Appearance, Section::Editor, Section::Chat, Section::Agents];
     fn title(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
             Section::Editor => "Editor",
             Section::Chat => "Chat",
+            Section::Agents => "Agents",
         }
     }
     fn icon(self) -> IconName {
         match self {
             Section::Appearance => IconName::Palette,
             Section::Editor => IconName::File,
-            Section::Chat => IconName::Bot,
+            Section::Chat => IconName::Asterisk,
+            Section::Agents => IconName::Bot,
         }
     }
 }
@@ -138,6 +144,18 @@ fn group(colors: Palette, title: &str) -> Div {
         .child(title.to_string())
 }
 
+/// A section title used above self-contained cards, without the divider that
+/// ordinary setting groups use between individual rows.
+fn card_section_header(colors: Palette, title: &str) -> Div {
+    div()
+        .pt_5()
+        .pb_2()
+        .text_size(px(crate::theme::scaled_ui(12.)))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(colors.muted))
+        .child(title.to_string())
+}
+
 /// A font picker's face: the family's name, set in that family.
 fn picker(colors: Palette, id: &'static str, family: SharedString, label: SharedString) -> Stateful<Div> {
     row()
@@ -158,8 +176,31 @@ fn picker(colors: Palette, id: &'static str, family: SharedString, label: Shared
 
 impl Workspace {
     pub(super) fn open_prefs(&mut self, _: &OpenPreferences, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_prefs_with_motion(false, window, cx);
+    }
+
+    pub(super) fn open_prefs_from_click(
+        &mut self,
+        pointer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prefs_with_motion(pointer, window, cx);
+    }
+
+    fn open_prefs_with_motion(
+        &mut self,
+        pointer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.prefs_open = true;
+        self.prefs_exiting = false;
+        self.prefs_exit_generation = self.prefs_exit_generation.wrapping_add(1);
+        self.prefs_motion = pointer && !motion::reduced();
         self.popup = None;
+        self.refresh_agent_auth();
+        self.refresh_ztk_status();
         self.prefs_search.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -179,14 +220,53 @@ impl Workspace {
         if !path.exists() {
             let _ = self.settings.save();
         }
-        self.close_prefs(window, cx);
+        self.close_prefs_immediately(window, cx);
         self.open(TabKind::File(path), cx);
     }
     fn close_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs_open = false;
         self.popup = None;
         self.composer.update(cx, |c, cx| c.focus(window, cx));
+        if self.prefs_motion && !motion::reduced() {
+            self.prefs_exiting = true;
+            self.prefs_exit_generation = self.prefs_exit_generation.wrapping_add(1);
+            let generation = self.prefs_exit_generation;
+            let weak = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Surface::Dialog.duration(false) + std::time::Duration::from_millis(16))
+                    .await;
+                let _ = weak.update(cx, |s, cx| {
+                    if !s.prefs_open && s.prefs_exit_generation == generation {
+                        s.prefs_exiting = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    fn close_prefs_immediately(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs_open = false;
+        self.prefs_exiting = false;
+        self.prefs_exit_generation = self.prefs_exit_generation.wrapping_add(1);
+        self.popup = None;
+        self.composer.update(cx, |c, cx| c.focus(window, cx));
+        cx.notify();
+    }
+    fn close_prefs_from_click(
+        &mut self,
+        pointer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pointer {
+            self.close_prefs(window, cx);
+        } else {
+            self.close_prefs_immediately(window, cx);
+        }
     }
     /// Pick a font for `role`; `None` goes back to the default. Saved at once.
     fn set_font(&mut self, role: FontRole, family: Option<String>, cx: &mut Context<Self>) {
@@ -207,6 +287,47 @@ impl Workspace {
             self.settings.mono_font_size,
             cx,
         );
+    }
+
+    fn set_theme_preset(&mut self, preset: ThemePreset, window: &Window, cx: &mut Context<Self>) {
+        self.settings.theme_preset = preset;
+        let _ = self.settings.save();
+        crate::theme::set_preset(preset, window, cx);
+        cx.notify();
+    }
+
+    fn theme_preset_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let preset = self.settings.theme_preset;
+        self.popover_trigger(
+            "pref-theme-preset",
+            picker(
+                colors,
+                "pref-theme-preset-button",
+                crate::theme::ui_font(),
+                preset.label().into(),
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                ThemePreset::ALL
+                    .iter()
+                    .map(|&preset| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(
+                            Item::new(preset.label())
+                                .checked(s.settings.theme_preset == preset)
+                                .on_click(move |window, cx| {
+                                    let _ = weak
+                                        .update(cx, |s, cx| s.set_theme_preset(preset, window, cx));
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+            cx,
+        )
     }
 
     fn font_size(&self, role: FontRole) -> f32 {
@@ -277,6 +398,662 @@ impl Workspace {
         let _ = self.settings.save();
         self.apply_typography(cx);
         cx.notify();
+    }
+
+    fn set_default_agent(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.settings.agents.len() {
+            self.settings.agent = index;
+            let _ = self.settings.save();
+            cx.notify();
+        }
+    }
+
+    fn remove_agent(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.settings.agents.len() <= 1 || index >= self.settings.agents.len() {
+            return;
+        }
+        self.settings.agents.remove(index);
+        if self.settings.agent >= self.settings.agents.len() {
+            self.settings.agent = self.settings.agents.len() - 1;
+        } else if self.settings.agent > index {
+            self.settings.agent -= 1;
+        }
+        let _ = self.settings.save();
+        self.refresh_agent_auth();
+        cx.notify();
+    }
+
+    fn add_agent(&mut self, spec: AgentSpec, cx: &mut Context<Self>) {
+        if self.settings.agents.iter().any(|a| a.name == spec.name && a.command == spec.command && a.args == spec.args) {
+            return;
+        }
+        self.settings.agents.push(spec);
+        let _ = self.settings.save();
+        self.refresh_agent_auth();
+        cx.notify();
+    }
+
+    /// Built-ins are identified by executable and arguments, while custom
+    /// entries intentionally retain their existing name-sensitive policy.
+    fn add_preset_agent(&mut self, spec: AgentSpec, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .agents
+            .iter()
+            .any(|agent| agent.same_agent_command(&spec))
+        {
+            return;
+        }
+        self.add_agent(spec, cx);
+    }
+
+    pub(super) fn add_custom_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.pref_agent_name.read(cx).value().trim().to_string();
+        let command = self.pref_agent_command.read(cx).value().trim().to_string();
+        if name.is_empty() || command.is_empty() {
+            return;
+        }
+        let args = self.pref_agent_args.read(cx).value().split_whitespace().map(str::to_string).collect();
+        self.add_agent(AgentSpec { name, command, args }, cx);
+        self.pref_agent_name.update(cx, |s, cx| s.set_value("", window, cx));
+        self.pref_agent_command.update(cx, |s, cx| s.set_value("", window, cx));
+        self.pref_agent_args.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    fn agent_card_row(
+        &self,
+        colors: Palette,
+        i: usize,
+        spec: &AgentSpec,
+        is_last: bool,
+        can_remove: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_default = self.settings.agent == i;
+        let cmd_line = if spec.args.is_empty() {
+            spec.command.clone()
+        } else {
+            format!("{} {}", spec.command, spec.args.join(" "))
+        };
+        let sign_in = spec.sign_in();
+        let tip = match &sign_in {
+            Some(login) => format!("{cmd_line} · Login: {login}"),
+            None => cmd_line.clone(),
+        };
+
+        row()
+            .w_full()
+            .px_4()
+            .py(px(12.))
+            .gap_3()
+            .when(!is_last, |s| {
+                s.border_b_1().border_color(rgb(colors.row_border))
+            })
+            .child(
+                row()
+                    .size(px(34.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(rgb(colors.background))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        icon(super::chrome::agent_glyph(Some(spec)))
+                            .size(px(16.))
+                            .text_color(rgb(if is_default {
+                                colors.blue
+                            } else {
+                                colors.muted
+                            })),
+                    ),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(13.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text))
+                                    .child(spec.name.clone()),
+                            )
+                            .when(is_default, |s| {
+                                s.child(
+                                    row()
+                                        .h(px(19.))
+                                        .flex_shrink_0()
+                                        .px(px(7.))
+                                        .rounded_full()
+                                        .bg(rgb(colors.blue_tint))
+                                        .text_size(px(crate::theme::scaled_ui(11.)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.blue))
+                                        .child("Default"),
+                                )
+                            })
+                            .when_some(
+                                match self.agent_auth(i) {
+                                    crate::agent::AuthStatus::SignedIn => Some(("Signed in", colors.green, colors.green_tint)),
+                                    crate::agent::AuthStatus::SignedOut => Some(("Not signed in", colors.quiet, colors.hover)),
+                                    crate::agent::AuthStatus::Unknown => None,
+                                },
+                                |s, (status_label, fg, bg)| {
+                                    s.child(
+                                        row()
+                                            .h(px(19.))
+                                            .flex_shrink_0()
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(bg))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fg))
+                                            .child(status_label),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("agent-command", i))
+                            .min_w_0()
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(11.5)))
+                            .text_color(rgb(colors.muted))
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                            .child(one_line(cmd_line, 18.)),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .when(!is_default, |s| {
+                        s.child(
+                            row()
+                                .id(("default-agent", i))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .text_color(rgb(colors.muted))
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .focus(|s| {
+                                    s.bg(rgb(colors.hover))
+                                        .border_color(rgb(colors.text))
+                                        .text_color(rgb(colors.text))
+                                })
+                                .child("Set default")
+                                .on_click(
+                                    cx.listener(move |s, _, _, cx| s.set_default_agent(i, cx)),
+                                ),
+                        )
+                    })
+                    .when_some(sign_in, |s, login_cmd| {
+                        if self.agent_auth(i) == crate::agent::AuthStatus::SignedIn {
+                            // Signed-in rows stay calm: a quiet icon lets the user re-auth or switch accounts.
+                            return s.child(
+                                row()
+                                    .id(("sign-in-agent", i))
+                                    .size(px(26.))
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(rgb(colors.border))
+                                    .cursor_pointer()
+                                    .tab_index(0)
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default()
+                                    })
+                                    .text_color(rgb(colors.quiet))
+                                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                    .focus(|s| {
+                                        s.bg(rgb(colors.hover))
+                                            .border_color(rgb(colors.text))
+                                            .text_color(rgb(colors.text))
+                                    })
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new("Sign in again / switch account")
+                                            .build(window, cx)
+                                    })
+                                    .child(icon(crate::icons::Glyph::RotateCcw).size(px(13.)))
+                                    .on_click(cx.listener(move |s, _, window, cx| {
+                                        s.close_prefs(window, cx);
+                                        s.open_agent_login(i, cx);
+                                    })),
+                            );
+                        }
+                        let copy_id: ElementId = ("copy-agent-login", i).into();
+                        let copied = super::md::recently_copied(&copy_id);
+                        let copy_tip = if copied {
+                            "Copied login command".to_string()
+                        } else {
+                            format!("Copy login command: {login_cmd}")
+                        };
+                        s.child(
+                            row()
+                                .id(("sign-in-agent", i))
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .bg(rgb(colors.selected))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .text_color(rgb(colors.text))
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .focus(|s| s.bg(rgb(colors.hover)).border_color(rgb(colors.text)))
+                                .child("Sign in")
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.close_prefs(window, cx);
+                                    s.open_agent_login(i, cx);
+                                })),
+                        )
+                        .child(
+                            row()
+                                .id(copy_id.clone())
+                                .size(px(26.))
+                                .justify_center()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .focus(|s| s.bg(rgb(colors.hover)).border_color(rgb(colors.text)))
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(copy_tip.clone())
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    icon(if copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    })
+                                    .size(px(13.))
+                                    .text_color(rgb(
+                                        if copied { colors.green } else { colors.muted },
+                                    )),
+                                )
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        login_cmd.clone(),
+                                    ));
+                                    super::md::mark_copied(copy_id.clone(), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        row()
+                            .id(("remove-agent", i))
+                            .size(px(26.))
+                            .ml(px(2.))
+                            .justify_center()
+                            .rounded(px(7.))
+                            .when(can_remove, |s| {
+                                s.cursor_pointer()
+                                    .tab_index(0)
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default()
+                                    })
+                                    .text_color(rgb(colors.quiet))
+                                    .hover(|s| {
+                                        s.bg(rgb(colors.red_tint)).text_color(rgb(colors.red))
+                                    })
+                                    .focus(|s| {
+                                        s.bg(rgb(colors.red_tint)).text_color(rgb(colors.red))
+                                    })
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new("Remove agent")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| s.remove_agent(i, cx)))
+                            })
+                            .when(!can_remove, |s| {
+                                s.opacity(0.35).text_color(rgb(colors.quiet))
+                            })
+                            .child(icon(IconName::Close).size(px(13.))),
+                    ),
+            )
+    }
+
+    pub(super) fn refresh_ztk_status(&mut self) {
+        self.ztk_status = crate::ztk::detect(None);
+    }
+
+    pub(super) fn ztk_active_for(&self, agent_idx: usize) -> bool {
+        ztk_active_in(&self.settings, &self.ztk_status, agent_idx)
+    }
+
+    pub(super) fn set_ztk_compression(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ztk_error = None;
+        self.ztk_status = crate::ztk::detect(None);
+        if let Some(bin) = self.ztk_status.binary.clone() {
+            if let Err(err) = crate::ztk::sync_hooks(&bin, enabled) {
+                self.ztk_error = Some(err);
+            }
+            self.ztk_status = crate::ztk::detect(None);
+        }
+        self.settings.ztk_compression = enabled;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn ztk_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let installed = self.ztk_status.installed();
+        let enabled = self.settings.ztk_compression && installed;
+        let version_badge = match &self.ztk_status.version {
+            Some(v) => (format!("v{v}"), colors.green_tint, colors.green),
+            None if installed => ("Installed".into(), colors.green_tint, colors.green),
+            None => ("Not installed".into(), colors.amber_tint, colors.amber),
+        };
+        let pill = |label: &str, active: bool| {
+            let (bg, fg) = if active {
+                (colors.green_tint, colors.green)
+            } else {
+                (colors.hover, colors.muted)
+            };
+            row()
+                .h(px(20.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded_full()
+                .bg(rgb(bg))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(fg))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(fg)))
+                .child(label.to_string())
+        };
+        let telemetry = crate::ztk::load_telemetry(None);
+        let savings_note = (telemetry.all_time.runs > 0).then(|| {
+            format!(
+                "Saved ~{} tokens across {} commands ({:.1}% reduction)",
+                super::side::compact_tokens_label(telemetry.all_time.saved_tokens()),
+                telemetry.all_time.runs,
+                telemetry.all_time.reduction_pct(),
+            )
+        });
+        let copy_id: ElementId = "copy-ztk-install".into();
+        let copied = super::md::recently_copied(&copy_id);
+
+        col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .px_4()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(if enabled { colors.green_tint } else { colors.hover }))
+                            .child(
+                                icon(crate::icons::Glyph::Zap)
+                                    .size(px(15.))
+                                    .text_color(rgb(if enabled { colors.green } else { colors.muted })),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(14.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("ztk Shell Compression"),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(19.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(version_badge.1))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(version_badge.2))
+                                            .child(version_badge.0),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Compress verbose git, test, and search output before it enters the LLM context window."),
+                            ),
+                    )
+                    .child(if installed {
+                        Switch::new("pref-ztk-compression")
+                            .checked(self.settings.ztk_compression)
+                            .on_click(cx.listener(|s, checked: &bool, _, cx| {
+                                s.set_ztk_compression(*checked, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        row()
+                            .id(copy_id.clone())
+                            .h(px(26.))
+                            .px(px(10.))
+                            .gap(px(6.))
+                            .rounded(px(7.))
+                            .bg(rgb(colors.selected))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .text_color(rgb(if copied { colors.green } else { colors.text }))
+                            .hover(|s| s.bg(rgb(colors.hover)))
+                            .child(icon(if copied { IconName::Check } else { IconName::Copy }).size(px(12.)))
+                            .child(if copied { "Copied brew command" } else { "Copy install" })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(crate::ztk::INSTALL_COMMAND.to_string()));
+                                super::md::mark_copied(copy_id.clone(), cx);
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(pill("Claude · PreToolUse hook", self.ztk_status.claude_hook))
+                    .child(pill("Gemini · BeforeTool hook", self.ztk_status.gemini_hook))
+                    .child(pill("Codex · Chat session guidance", enabled)),
+            )
+            .when_some(savings_note, |s, note| {
+                s.child(
+                    div()
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(11.)))
+                        .text_color(rgb(colors.muted))
+                        .child(note),
+                )
+            })
+            .when_some(self.ztk_error.clone(), |s, err| {
+                s.child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.red))
+                        .child(err),
+                )
+            })
+    }
+
+    fn agents_page(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let can_remove = self.settings.agents.len() > 1;
+        let list = col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .children(self.settings.agents.iter().enumerate().map(|(i, spec)| {
+                self.agent_card_row(
+                    colors,
+                    i,
+                    spec,
+                    i + 1 == self.settings.agents.len(),
+                    can_remove,
+                    cx,
+                )
+            }));
+        let missing_presets: Vec<AgentSpec> = AgentSpec::defaults()
+            .into_iter()
+            .filter(|preset| {
+                !self
+                    .settings
+                    .agents
+                    .iter()
+                    .any(|agent| agent.same_agent_command(preset))
+            })
+            .collect();
+        let can_add = !self.pref_agent_name.read(cx).value().trim().is_empty()
+            && !self.pref_agent_command.read(cx).value().trim().is_empty();
+
+        col()
+            .w(px(PAGE))
+            .child(card_section_header(colors, "Configured ACP agents"))
+            .child(list)
+            .when(!missing_presets.is_empty(), |s| {
+                s.child(card_section_header(colors, "Add built-in agent")).child(
+                    row().gap_2().flex_wrap().children(missing_presets.into_iter().enumerate().map(|(i, preset)| {
+                        let command = if preset.args.is_empty() {
+                            preset.command.clone()
+                        } else {
+                            format!("{} {}", preset.command, preset.args.join(" "))
+                        };
+                        row()
+                            .id(("add-preset-agent", i))
+                            .h(px(34.))
+                            .px_3()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .bg(rgb(colors.panel))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                            .hover(|s| s.bg(rgb(colors.hover)).border_color(rgb(colors.quiet)))
+                            .focus(|s| s.bg(rgb(colors.hover)).border_color(rgb(colors.text)))
+                            .child(icon(IconName::Plus).size(px(13.)).text_color(rgb(colors.muted)))
+                            .child(icon(super::chrome::agent_glyph(Some(&preset))).size(px(14.)).text_color(rgb(colors.text)))
+                            .child(div().text_size(px(crate::theme::scaled_ui(12.5))).text_color(rgb(colors.text)).child(preset.name.clone()))
+                            .child(div().font_family(mono()).text_size(px(crate::theme::scaled_mono(11.))).text_color(rgb(colors.quiet)).child(command))
+                            .on_click(cx.listener(move |s, _, _, cx| s.add_preset_agent(preset.clone(), cx)))
+                    })),
+                )
+            })
+            .child(card_section_header(colors, "Add custom ACP agent"))
+            .child(
+                col()
+                    .w(px(PAGE))
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .bg(rgb(colors.panel))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_3()
+                            .child(
+                                col()
+                                    .debug_selector(|| "pref-agent-name".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(label(colors, "Name").text_size(px(crate::theme::scaled_ui(11.5))))
+                                    .child(gpui_component::input::Input::new(&self.pref_agent_name).small()),
+                            )
+                            .child(
+                                col()
+                                    .debug_selector(|| "pref-agent-command".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(label(colors, "Command").text_size(px(crate::theme::scaled_ui(11.5))))
+                                    .child(gpui_component::input::Input::new(&self.pref_agent_command).small()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_end()
+                            .gap_3()
+                            .child(
+                                col()
+                                    .debug_selector(|| "pref-agent-args".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(label(colors, "Arguments (optional)").text_size(px(crate::theme::scaled_ui(11.5))))
+                                    .child(gpui_component::input::Input::new(&self.pref_agent_args).small()),
+                            )
+                            .child(
+                                div().debug_selector(|| "add-custom-agent".into()).child(
+                                    Button::new("add-custom-agent")
+                                        .label("Add agent")
+                                        .primary()
+                                        .small()
+                                        .disabled(!can_add)
+                                        .on_click(cx.listener(|s, _, window, cx| {
+                                            s.add_custom_agent(window, cx)
+                                        })),
+                                ),
+                            ),
+                    )
+                    .child(
+                        label(colors, "Any CLI that speaks Agent Client Protocol (ACP) on stdio can be added here.")
+                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                            .text_color(rgb(colors.quiet)),
+                    ),
+            )
+            .child(card_section_header(colors, "Shell compression (ztk)"))
+            .child(self.ztk_section(colors, cx))
     }
 
     fn apply_indentation(&mut self) {
@@ -522,17 +1299,60 @@ impl Workspace {
         use Section::*;
         let row = |section, group, title, description, control: AnyElement| Row { section, group, title, description, control };
         vec![
-            row(Appearance, "Fonts", "Interface font", "Everything outside code: the transcript, menus, tabs and panels.", self.font_picker(FontRole::Ui, cx).into_any_element()),
-            row(Appearance, "Fonts", "Code font", "Code blocks in replies, open files, diffs and paths.", self.font_picker(FontRole::Mono, cx).into_any_element()),
-            row(Appearance, "Fonts", "Interface font size", "The base size for chat text, controls, menus, tabs and panels.", self.font_size_picker(FontRole::Ui, cx).into_any_element()),
-            row(Appearance, "Fonts", "Code font size", "The base size for code, paths and chip-style inlays.", self.font_size_picker(FontRole::Mono, cx).into_any_element()),
-            row(Editor, "Code", "Tab width", "How many columns a tab character spans in open files, diffs and code blocks.", self.tab_width_picker(cx).into_any_element()),
-            row(Editor, "Code", "Indent guides", "Faint vertical lines at each indent level in open files and diffs.", self.indent_guides_switch(cx).into_any_element()),
+            row(
+                Appearance,
+                "Theme",
+                "Dark palette",
+                "Used when Chat is in dark mode.",
+                self.theme_preset_picker(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Fonts",
+                "Interface font",
+                "Everything outside code: the transcript, menus, tabs and panels.",
+                self.font_picker(FontRole::Ui, cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Fonts",
+                "Code font",
+                "Code blocks in replies, open files, diffs and paths.",
+                self.font_picker(FontRole::Mono, cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Fonts",
+                "Interface font size",
+                "The base size for chat text, controls, menus, tabs and panels.",
+                self.font_size_picker(FontRole::Ui, cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Fonts",
+                "Code font size",
+                "The base size for code, paths and chip-style inlays.",
+                self.font_size_picker(FontRole::Mono, cx).into_any_element(),
+            ),
+            row(
+                Editor,
+                "Code",
+                "Tab width",
+                "How many columns a tab character spans in open files, diffs and code blocks.",
+                self.tab_width_picker(cx).into_any_element(),
+            ),
+            row(
+                Editor,
+                "Code",
+                "Indent guides",
+                "Faint vertical lines at each indent level in open files and diffs.",
+                self.indent_guides_switch(cx).into_any_element(),
+            ),
             row(
                 Chat,
                 "Messages",
                 "While the agent is working",
-                "Queue waits for the current turn to finish. Steer sends the message to the running turn when the agent supports it.",
+                "On iPhone, Queue waits for the current turn and Steer sends to a supported running turn. On Mac, Return queues and ⌘Return steers explicitly.",
                 self.follow_up_picker(cx).into_any_element(),
             ),
             row(
@@ -568,6 +1388,7 @@ impl Workspace {
             nav = nav.child(
                 row()
                     .id(SharedString::from(format!("prefs-section-{}", section.title())))
+                    .debug_selector(move || format!("prefs-section-{}", section.title()))
                     .h(px(30.))
                     .px_2()
                     .gap_2()
@@ -658,6 +1479,8 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.reset_typography(cx))),
                     )
                 }));
+            } else if section == Section::Agents {
+                page = page.child(self.agents_page(colors, cx));
             }
         }
         let main = col()
@@ -685,7 +1508,9 @@ impl Workspace {
                             .ghost()
                             .small()
                             .tooltip("Close · esc")
-                            .on_click(cx.listener(|s, _, w, cx| s.close_prefs(w, cx))),
+                            .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                                s.close_prefs_from_click(!e.is_keyboard(), w, cx)
+                            })),
                     ),
             )
             .child(
@@ -699,8 +1524,9 @@ impl Workspace {
                     .pb(px(40.))
                     .child(page),
             );
-        div()
+        let scrim = div()
             .id("prefs-scrim")
+            .debug_selector(|| "prefs-scrim".into())
             .absolute()
             .inset_0()
             .occlude()
@@ -712,27 +1538,62 @@ impl Workspace {
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    s.close_prefs(w, cx);
+                    s.close_prefs_immediately(w, cx);
                 }
             }))
             // A click outside the dialog closes it.
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.close_prefs(w, cx)))
             .child(
-                row()
+                div()
                     .w(px(SIDEBAR + PAGE + 80.))
                     .max_w(relative(0.94))
                     .h(px(640.))
                     .max_h(relative(0.92))
-                    .bg(rgb(colors.background))
-                    .border_1()
-                    .border_color(rgb(colors.border))
-                    .rounded(px(12.))
-                    .shadow_xl()
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.prefs_sidebar(searching, cx))
-                    .child(main),
+                    .child(motion::entrance_fill(
+                        "preferences-dialog",
+                        self.prefs_open,
+                        if self.prefs_motion {
+                            Surface::Dialog
+                        } else {
+                            Surface::Instant
+                        },
+                        row()
+                            .id("preferences-dialog")
+                            .debug_selector(|| "preferences-dialog".into())
+                            .size_full()
+                            .bg(rgb(colors.background))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .rounded(px(12.))
+                            .shadow_xl()
+                            .overflow_hidden()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.prefs_sidebar(searching, cx))
+                            .child(main),
+                    )),
             )
+            .when(self.prefs_exiting, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
+            });
+        div()
+            .absolute()
+            .inset_0()
+            .child(motion::entrance_fill(
+                "preferences-scrim",
+                self.prefs_open,
+                if self.prefs_motion {
+                    Surface::Fade
+                } else {
+                    Surface::Instant
+                },
+                scrim,
+            ))
             .into_any_element()
     }
 }

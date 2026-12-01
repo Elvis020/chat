@@ -11,7 +11,7 @@
 use crate::{
     agent::{LimitStatus, RateLimit, Step},
     missions::{self, Mission},
-    model::{Block, Project, Thread, ThreadState, TurnRecord},
+    model::{AuditHistorySummary, Block, ContextAuditSnapshot, Project, Thread, ThreadState, TurnRecord},
     settings::{self, AgentSpec},
 };
 use rusqlite::{Connection, params};
@@ -165,6 +165,7 @@ impl Store {
                 thread.turn_began = row.turn_began;
                 thread.created_at = row.created_at;
                 thread.active_at = row.active_at;
+                thread.disabled_skills = row.disabled_skills;
                 if thread.state.busy() {
                     self.load_blocks(&mut thread);
                     thread.settle(Some(row.saved_at));
@@ -177,7 +178,7 @@ impl Store {
     fn read_threads(&self, project: &str) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
-                    turn_began, created_at, active_at, saved_at
+                    turn_began, created_at, active_at, disabled_skills, saved_at
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
@@ -198,7 +199,8 @@ impl Store {
                 turn_began: r.get(11)?,
                 created_at: r.get(12)?,
                 active_at: r.get(13)?,
-                saved_at: r.get(14)?,
+                disabled_skills: parse(json(14)?).unwrap_or_default(),
+                saved_at: r.get(15)?,
             })
         })?;
         rows.collect()
@@ -227,7 +229,79 @@ impl Store {
             // written back as that, the rest of the thread still readable.
             .map(|b| serde_json::from_str(b).unwrap_or_else(|_| Block::Notice("Part of this thread couldn't be read.".into())))
             .collect();
+        thread.turn_history = self.read_thread_turns(id).unwrap_or_else(|e| {
+            eprintln!("chat: can't read turns for thread {id}: {e}");
+            Vec::new()
+        });
         thread.unloaded = false;
+        thread.invalidate_context_audit();
+    }
+
+    fn read_thread_turns(&self, thread_id: i64) -> rusqlite::Result<Vec<TurnRecord>> {
+        use crate::agent::Tokens;
+        let mut turns = Vec::new();
+        let mut ids: std::collections::HashMap<i64, usize> = Default::default();
+        {
+            let mut q = self.read.prepare_cached(
+                "SELECT id, started_at, ended_at, input, output, cache_read, cache_write,
+                        cost, currency, adds, dels, files, allowed, denied, stop, rebuilt
+                 FROM turns WHERE thread = ?1 ORDER BY started_at, id",
+            )?;
+            let mut rows = q.query([thread_id])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let stop_str: String = r.get(14)?;
+                let stop = match stop_str.as_str() {
+                    "cancelled" => "cancelled",
+                    "refused" => "refused",
+                    "limit" => "limit",
+                    "failed" => "failed",
+                    "interrupted" => "interrupted",
+                    _ => "finished",
+                };
+                ids.insert(id, turns.len());
+                turns.push(TurnRecord {
+                    started_at: r.get(1)?,
+                    ended_at: r.get(2)?,
+                    tokens: Tokens {
+                        input: r.get::<_, i64>(3)?.max(0) as u64,
+                        output: r.get::<_, i64>(4)?.max(0) as u64,
+                        cache_read: r.get::<_, i64>(5)?.max(0) as u64,
+                        cache_write: r.get::<_, i64>(6)?.max(0) as u64,
+                    },
+                    models: Vec::new(),
+                    cost: r.get(7)?,
+                    currency: r.get(8)?,
+                    tools: Vec::new(),
+                    adds: r.get::<_, i64>(9)?.max(0) as u64,
+                    dels: r.get::<_, i64>(10)?.max(0) as u64,
+                    files: r.get::<_, i64>(11)?.max(0) as u64,
+                    allowed: r.get(12)?,
+                    denied: r.get(13)?,
+                    stop,
+                    rebuilt: r.get(15)?,
+                    context_used: None,
+                });
+            }
+        }
+        if !ids.is_empty() {
+            let mut q = self.read.prepare_cached(
+                "SELECT tt.turn, tt.kind, tt.calls, tt.denied
+                 FROM turn_tools tt JOIN turns t ON t.id = tt.turn
+                 WHERE t.thread = ?1",
+            )?;
+            let mut rows = q.query([thread_id])?;
+            while let Some(r) = rows.next()? {
+                let turn_id: i64 = r.get(0)?;
+                if let Some(&idx) = ids.get(&turn_id) {
+                    turns[idx].tools.push((r.get(1)?, r.get(2)?, r.get(3)?));
+                }
+            }
+            for t in &mut turns {
+                t.tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
+        }
+        Ok(turns)
     }
 
     /// What a save has to write for these projects, worked out on the main
@@ -266,8 +340,10 @@ impl Store {
                             turn_began: t.turn_began,
                             created_at: t.created_at,
                             active_at: t.active_at,
+                            disabled_skills: json(&t.disabled_skills),
                             blocks,
                             turns: std::mem::take(&mut t.finished),
+                            audit: t.latest_audit.take(),
                         }
                     })
                     .collect();
@@ -320,6 +396,54 @@ impl Store {
             Vec::new()
         })
     }
+
+    /// Aggregate token-depletion and loaded-skill stats across audited threads.
+    pub fn audit_summary(&self) -> AuditHistorySummary {
+        read_audit_summary(&self.read).unwrap_or_else(|e| {
+            eprintln!("chat: couldn't read context audits: {e}");
+            AuditHistorySummary::default()
+        })
+    }
+}
+
+fn read_audit_summary(conn: &Connection) -> rusqlite::Result<AuditHistorySummary> {
+    let mut summary = AuditHistorySummary::default();
+    let (count, sum_used, sum_sys, sum_inst, sum_tools): (i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT count(*),
+                coalesce(sum(used_tokens), 0),
+                coalesce(sum(system_tokens), 0),
+                coalesce(sum(instructions_tokens), 0),
+                coalesce(sum(tool_output_tokens), 0)
+         FROM context_audits",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    if count <= 0 {
+        return Ok(summary);
+    }
+    let n = count as u64;
+    summary.audited_threads = count as usize;
+    summary.avg_used_tokens = (sum_used.max(0) as u64) / n;
+    summary.avg_system_tokens = (sum_sys.max(0) as u64) / n;
+    summary.avg_instructions_tokens = (sum_inst.max(0) as u64) / n;
+    summary.avg_tool_output_tokens = (sum_tools.max(0) as u64) / n;
+
+    let mut skill_counts: std::collections::HashMap<String, usize> = Default::default();
+    let mut q = conn.prepare_cached("SELECT loaded_skills FROM context_audits")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let raw: String = r.get(0)?;
+        if let Ok(names) = serde_json::from_str::<Vec<String>>(&raw) {
+            for name in names {
+                *skill_counts.entry(name).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut top: Vec<(String, usize)> = skill_counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top.truncate(8);
+    summary.top_skills = top;
+    Ok(summary)
 }
 
 /// Missions read back, at most; a streak longer than this is counted as this.
@@ -404,6 +528,7 @@ struct ThreadRow {
     turn_began: Option<i64>,
     created_at: Option<i64>,
     active_at: Option<i64>,
+    disabled_skills: Vec<PathBuf>,
     saved_at: i64,
 }
 
@@ -446,10 +571,13 @@ struct ThreadPlan {
     turn_began: Option<i64>,
     created_at: Option<i64>,
     active_at: Option<i64>,
+    disabled_skills: String,
     /// `None` for a thread whose blocks aren't read in: they stay as they are.
     blocks: Option<BlockChanges>,
     /// Turns finished since the last save.
     turns: Vec<TurnRecord>,
+    /// Context depletion & loaded-skills snapshot for this thread, if computed.
+    audit: Option<ContextAuditSnapshot>,
 }
 struct BlockChanges {
     /// How many blocks the thread has; saved ones past this go.
@@ -484,8 +612,12 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
         }
         for t in &project.threads {
             write_thread(&tx, project_id, t, plan.saved_at)?;
+            write_thread_skill_snapshot(&tx, t)?;
             for turn in &t.turns {
                 write_turn(&tx, t.id, &project.key, &t.agent, turn)?;
+            }
+            if let Some(audit) = &t.audit {
+                write_context_audit(&tx, t.id, &project.key, &t.agent, plan.saved_at, audit)?;
             }
         }
     }
@@ -520,6 +652,42 @@ fn write_turn(tx: &rusqlite::Transaction, thread: i64, project: &str, agent: &st
         tx.prepare_cached("INSERT OR REPLACE INTO turn_tools (turn, kind, calls, denied) VALUES (?1, ?2, ?3, ?4)")?
             .execute(params![turn, kind, calls, denied])?;
     }
+    Ok(())
+}
+
+fn write_context_audit(
+    tx: &rusqlite::Transaction,
+    thread: i64,
+    project: &str,
+    agent: &str,
+    updated_at: i64,
+    a: &ContextAuditSnapshot,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO context_audits (
+             thread, project, agent, updated_at, used_tokens, window_size,
+             instructions_tokens, skills_tokens, tool_output_tokens,
+             conversation_tokens, system_tokens, loaded_skills,
+             available_skills, frontmatter_tokens, top_contributors
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+    )?
+    .execute(params![
+        thread,
+        project,
+        agent,
+        updated_at,
+        a.used_tokens as i64,
+        a.window_size as i64,
+        a.instructions_tokens as i64,
+        a.skills_tokens as i64,
+        a.tool_output_tokens as i64,
+        a.conversation_tokens as i64,
+        a.system_tokens as i64,
+        json(&a.loaded_skills),
+        a.available_skills as i64,
+        a.frontmatter_tokens as i64,
+        json(&a.top_contributors),
+    ])?;
     Ok(())
 }
 
@@ -689,6 +857,17 @@ fn write_thread(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_
     Ok(())
 }
 
+/// The immutable policy snapshot was added after the original thread schema.
+/// It is deliberately separate from `write_thread`, which migration one calls
+/// while importing legacy JSON before this column exists.
+fn write_thread_skill_snapshot(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE threads SET disabled_skills = ?1 WHERE id = ?2",
+        params![t.disabled_skills, t.id],
+    )?;
+    Ok(())
+}
+
 /// The saved text of `project`'s threads that holds `needle`, ignoring case,
 /// as (thread id, block, text), in order. Opens its own connection, so it can
 /// run off the main thread while saves go on.
@@ -809,8 +988,10 @@ fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::Result<Vec<P
                 turn_began: s.turn_began,
                 created_at: s.created_at,
                 active_at: s.active_at,
+                disabled_skills: "[]".into(),
                 blocks: Some(BlockChanges { len: s.blocks.len() as i64, writes }),
                 turns: Vec::new(),
+                audit: None,
             };
             write_thread(tx, project, &plan, saved_at)?;
         }
@@ -860,7 +1041,8 @@ mod tests {
         let agents = AgentSpec::defaults();
         let mut store = Store::open_in(&dir).unwrap();
         let mut project = Project::chats();
-        let mut thread = Thread::new(1, 1);
+        let mut thread =
+            Thread::with_disabled_skills(1, 1, vec![PathBuf::from("/skills/one/SKILL.md")]);
         thread.title = "Add a greeting".into();
         thread.blocks.push(Block::User(Message::now("add a greeting")));
         thread.apply(Event::Text("Done.".into()));
@@ -882,7 +1064,18 @@ mod tests {
         assert_eq!((t.title.as_ref(), t.agent, t.created_at), ("Add a greeting", 1, Some(1_000)));
         assert_eq!(t.session_id.as_deref(), Some("s-1"));
         assert_eq!(t.picks, [("model".to_string(), "small".to_string())]);
+        assert_eq!(
+            t.disabled_skills,
+            [PathBuf::from("/skills/one/SKILL.md")],
+            "the SQLite row preserves this thread's policy snapshot"
+        );
+        let before_hydration = t.context_audit("", &[], &[], false);
         store.load_blocks(t);
+        let hydrated = t.context_audit("", &[], &[], false);
+        assert!(
+            !std::rc::Rc::ptr_eq(&before_hydration, &hydrated),
+            "loading saved blocks must invalidate an audit warmed before hydration"
+        );
         assert!(!t.unloaded);
         assert!(matches!(&t.blocks[0], Block::User(m) if m.at.is_some()), "a message keeps its time");
         assert!(matches!(&t.blocks[1], Block::Text(x) if x == "Done."));
@@ -998,6 +1191,7 @@ mod tests {
             denied: 1,
             stop: "finished",
             rebuilt: false,
+            context_used: None,
         });
         let mut project = Project::chats();
         project.threads.push(thread);
@@ -1129,6 +1323,92 @@ mod tests {
         // Opening again doesn't read anything in twice.
         let store = Store::open_in(&dir).unwrap();
         assert_eq!(store.load(&Project::chats(), &agents, 0, &mut next).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_blocks_restores_thread_turn_history() {
+        let dir = temp("turn-history");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+        let mut thread = Thread::new(1, 0);
+        thread.ready = true;
+        thread.submit("check stats", "check stats".into(), false);
+        thread.apply(crate::agent::Event::TurnUsage(crate::agent::TurnUsage {
+            tokens: crate::agent::Tokens { input: 1_000, output: 500, cache_read: 9_000, cache_write: 0 },
+            models: Vec::new(),
+        }));
+        thread.apply(crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)));
+        project.threads.push(thread);
+
+        let mut projects = vec![project];
+        let plan = store.plan(&mut projects, &agents);
+        write(&store.writer(), &plan).unwrap();
+        drop(store);
+
+        let store = Store::open_in(&dir).unwrap();
+        let mut next = 0;
+        let mut threads = store.load(&Project::chats(), &agents, 0, &mut next);
+        assert_eq!(threads.len(), 1);
+        store.load_blocks(&mut threads[0]);
+        assert_eq!(threads[0].turn_history.len(), 1);
+        let analytics = threads[0].analytics();
+        assert_eq!(analytics.turn_count, 1);
+        assert_eq!(analytics.output_tokens, 500);
+        assert!((analytics.cache_hit_pct.unwrap() - 90.0).abs() < 0.05);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_audits_persist_and_aggregate_across_threads() {
+        let dir = temp("context-audits");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+        let mut t1 = Thread::new(1, 0);
+        t1.blocks.push(Block::User(Message::now("hi")));
+        t1.latest_audit = Some(ContextAuditSnapshot {
+            used_tokens: 80_000,
+            window_size: 200_000,
+            instructions_tokens: 2_000,
+            skills_tokens: 4_000,
+            tool_output_tokens: 30_000,
+            conversation_tokens: 4_000,
+            system_tokens: 40_000,
+            loaded_skills: vec!["ui-animations".into(), "emil-design-eng".into()],
+            available_skills: 50,
+            frontmatter_tokens: 2_500,
+            top_contributors: Vec::new(),
+        });
+        let mut t2 = Thread::new(2, 0);
+        t2.blocks.push(Block::User(Message::now("yo")));
+        t2.latest_audit = Some(ContextAuditSnapshot {
+            used_tokens: 40_000,
+            window_size: 200_000,
+            instructions_tokens: 2_000,
+            skills_tokens: 1_500,
+            tool_output_tokens: 10_000,
+            conversation_tokens: 2_500,
+            system_tokens: 24_000,
+            loaded_skills: vec!["ui-animations".into()],
+            available_skills: 50,
+            frontmatter_tokens: 2_500,
+            top_contributors: Vec::new(),
+        });
+        project.threads.push(t1);
+        project.threads.push(t2);
+        let mut projects = vec![project];
+        let plan = store.plan(&mut projects, &agents);
+        write(&store.writer(), &plan).unwrap();
+
+        let summary = store.audit_summary();
+        assert_eq!(summary.audited_threads, 2);
+        assert_eq!(summary.avg_used_tokens, 60_000);
+        assert_eq!(summary.avg_system_tokens, 32_000);
+        assert_eq!(summary.avg_instructions_tokens, 2_000);
+        assert_eq!(summary.avg_tool_output_tokens, 20_000);
+        assert_eq!(summary.top_skills[0], ("ui-animations".to_string(), 2));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

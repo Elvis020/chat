@@ -7,7 +7,113 @@ use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use markdown::mdast::{AlignKind, Node};
-use std::{cell::Cell, ops::Range};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    ops::Range,
+    rc::Rc,
+};
+
+/// Parsed Markdown is stable across layout and paint redraws caused by
+/// unrelated UI animation. This deliberately retains only a recent tail: a
+/// long transcript cannot evict every message that is likely to be redrawn.
+const PARSE_CACHE_BUCKETS: usize = 32;
+const PARSE_CACHE_ENTRIES_PER_BUCKET: usize = 8;
+const PARSE_CACHE_BYTES_PER_BUCKET: usize = 16 * 1024;
+const CACHEABLE_MARKDOWN_BYTES: usize = 64 * 1024;
+
+struct ParsedMarkdown {
+    id: SharedString,
+    text: String,
+    ast: Rc<Node>,
+}
+
+impl ParsedMarkdown {
+    fn bytes(&self) -> usize {
+        self.id.len() + self.text.len()
+    }
+}
+
+struct ParseCache {
+    buckets: Vec<VecDeque<ParsedMarkdown>>,
+}
+
+impl Default for ParseCache {
+    fn default() -> Self {
+        Self {
+            buckets: (0..PARSE_CACHE_BUCKETS).map(|_| VecDeque::new()).collect(),
+        }
+    }
+}
+
+fn cache_bucket(id: &str) -> usize {
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    (hash as usize) % PARSE_CACHE_BUCKETS
+}
+
+thread_local! {
+    static PARSE_CACHE: RefCell<ParseCache> = RefCell::default();
+}
+
+fn parse_markdown(text: &str) -> Result<Rc<Node>, ()> {
+    markdown::to_mdast(text, &markdown::ParseOptions::gfm())
+        .map(Rc::new)
+        .map_err(|_| ())
+}
+
+fn parsed_markdown(id: &SharedString, text: &str) -> Result<Rc<Node>, ()> {
+    if text.len() > CACHEABLE_MARKDOWN_BYTES {
+        return parse_markdown(text);
+    }
+
+    PARSE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entries = &mut cache.buckets[cache_bucket(id)];
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.id == *id && entry.text == text)
+        {
+            let entry = entries.remove(index).expect("matching cache entry exists");
+            let ast = entry.ast.clone();
+            entries.push_back(entry);
+            return Ok(ast);
+        }
+
+        // Streaming text only needs its newest source under a render id; old
+        // prefixes can never be shown again and would otherwise consume the
+        // complete cache budget.
+        while let Some(index) = entries.iter().position(|entry| entry.id == *id) {
+            entries.remove(index).expect("matching render id exists");
+        }
+
+        let ast = parse_markdown(text)?;
+        let entry = ParsedMarkdown {
+            id: id.clone(),
+            text: text.to_string(),
+            ast,
+        };
+        let ast = entry.ast.clone();
+        entries.push_back(entry);
+
+        while entries.len() > PARSE_CACHE_ENTRIES_PER_BUCKET
+            || (entries.len() > 1
+                && entries.iter().map(ParsedMarkdown::bytes).sum::<usize>()
+                    > PARSE_CACHE_BYTES_PER_BUCKET)
+        {
+            entries
+                .pop_front()
+                .expect("cache bucket has an entry while over budget");
+        }
+        Ok(ast)
+    })
+}
+
+#[cfg(test)]
+fn clear_parse_cache() {
+    PARSE_CACHE.with(|cache| *cache.borrow_mut() = ParseCache::default());
+}
 
 /// How source newlines inside a paragraph read: Markdown files treat them as
 /// spaces; chat messages treat them as line breaks.
@@ -397,12 +503,12 @@ thread_local! {
     static COPIED: std::cell::RefCell<Option<(ElementId, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
 }
 
-fn recently_copied(id: &ElementId) -> bool {
+pub(super) fn recently_copied(id: &ElementId) -> bool {
     COPIED.with_borrow(|c| matches!(c, Some((at, when)) if at == id && when.elapsed() < COPIED_FOR))
 }
 
 /// Show the check on `id`'s button, then redraw once it should go back to "Copy".
-fn mark_copied(id: ElementId, cx: &mut App) {
+pub(super) fn mark_copied(id: ElementId, cx: &mut App) {
     COPIED.set(Some((id, std::time::Instant::now())));
     cx.refresh_windows();
     cx.spawn(async move |cx| {
@@ -421,12 +527,12 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
     Some(match node {
         Node::Paragraph(p) => div().w_full().line_height(relative(1.55)).child(inline(&p.children, cx)).into_any_element(),
         Node::Heading(h) => {
-            let size = match h.depth {
-                1 => 20.,
-                2 => 17.,
-                3 => 15.,
-                _ => 14.,
-            };
+            let size = crate::theme::scaled_ui(match h.depth {
+                1 => 19.,
+                2 => 16.5,
+                3 => 14.5,
+                _ => 13.5,
+            });
             div()
                 .w_full()
                 .pt(px(if h.depth <= 2 { 6. } else { 2. }))
@@ -475,9 +581,47 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
             let styles = c.lang.as_deref().and_then(|lang| super::syntax::cached(lang, &c.value));
             let lines = super::syntax::lines(&c.value);
             div()
-                .relative()
                 .w_full()
-                .group("code")
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .bg(rgb(colors.panel))
+                .overflow_hidden()
+                .child(
+                    row()
+                        .h(px(28.))
+                        .px_3()
+                        .border_b_1()
+                        .border_color(rgb(colors.row_border))
+                        .font_family(cx.mono.clone())
+                        .text_size(px(crate::theme::scaled_mono(11.)))
+                        .text_color(rgb(colors.quiet))
+                        .child(c.lang.as_deref().unwrap_or("text").to_string())
+                        .child(div().flex_1())
+                        .child(
+                            row()
+                                .id(copy_id.clone())
+                                .h(px(22.))
+                                .gap(px(4.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .text_color(rgb(if copied { colors.green } else { colors.muted }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .when(copied, |d| {
+                                    d.child(
+                                        super::ui::icon(gpui_component::IconName::Check)
+                                            .size(px(11.))
+                                            .text_color(rgb(colors.green)),
+                                    )
+                                })
+                                .child(if copied { "Copied" } else { "Copy" })
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                    mark_copied(copy_id.clone(), cx);
+                                }),
+                        ),
+                )
                 .child(
                     div()
                         .id(cx.id("code"))
@@ -489,10 +633,6 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                             d
                         })
                         .flex()
-                        .rounded(px(6.))
-                        .bg(rgb(colors.panel))
-                        .border_1()
-                        .border_color(rgb(colors.row_border))
                         .font_family(cx.mono.clone())
                         .text_size(cx.mono_size)
                         .line_height(relative(1.5))
@@ -504,35 +644,6 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                             let layout = styled.layout().clone();
                             div().whitespace_nowrap().min_h(px(4.)).child(cx.selectable(layout, line, styled.into_any_element()))
                         }))),
-                )
-                .child(
-                    div()
-                        .id(copy_id.clone())
-                        .absolute()
-                        .top(px(6.))
-                        .right(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .text_size(px(crate::theme::scaled_ui(11.)))
-                        .text_color(rgb(if copied { colors.green } else { colors.muted }))
-                        .bg(rgb(colors.background))
-                        .border_1()
-                        .border_color(rgb(colors.border))
-                        .cursor_pointer()
-                        // Stays visible while it says the copy worked, hovered or not.
-                        .when(!copied, |d| d.opacity(0.).group_hover("code", |d| d.opacity(1.)))
-                        .when(copied, |d| {
-                            d.child(super::ui::icon(gpui_component::IconName::Check).size(px(11.)).text_color(rgb(colors.green)))
-                        })
-                        .child(if copied { "Copied" } else { "Copy" })
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                            mark_copied(copy_id.clone(), cx);
-                        }),
                 )
                 .into_any_element()
         }
@@ -550,7 +661,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
             let widths = column_widths(t);
             let mut table = col()
                 .w_full()
-                .rounded(px(6.))
+                .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(colors.border))
                 .overflow_hidden();
@@ -620,15 +731,156 @@ pub fn render(
     on_link: Option<OnLink>,
 ) -> AnyElement {
     let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link };
-    match markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
-        Ok(Node::Root(root)) => col()
-            .w_full()
-            .gap(px(10.))
+    match parsed_markdown(&cx.id, text) {
+        Ok(ast) => match ast.as_ref() {
+            Node::Root(root) => col()
+                .w_full()
+                .gap(px(10.))
+                .text_size(px(crate::theme::ui_size()))
+                .children(blocks(&root.children, &cx))
+                .into_any_element(),
+            _ => div()
+                .text_size(px(crate::theme::ui_size()))
+                .child(text.to_string())
+                .into_any_element(),
+        },
+        Err(()) => div()
             .text_size(px(crate::theme::ui_size()))
-            .children(blocks(&root.children, &cx))
+            .child(text.to_string())
             .into_any_element(),
-        _ => div().text_size(px(crate::theme::ui_size())).child(text.to_string()).into_any_element(),
     }
+}
+
+/// The text segments `render` registers as selectable, without creating any
+/// layouts. Virtual transcript rows use this to keep find and copy complete
+/// before a row has ever been mounted.
+pub fn logical_segments(text: &str, breaks: Breaks) -> Vec<SharedString> {
+    let Ok(ast) = parse_markdown(text) else {
+        return vec![text.to_string().into()];
+    };
+
+    let mut segments = Vec::new();
+    match ast.as_ref() {
+        Node::Root(root) => collect_block_segments(&root.children, breaks, &mut segments),
+        node => collect_one_block_segment(node, breaks, &mut segments),
+    }
+    segments
+}
+
+fn collect_inline_segment(
+    nodes: &[Node],
+    style: &Style,
+    breaks: Breaks,
+    segments: &mut Vec<SharedString>,
+) {
+    let mut inline = Inline::default();
+    inline.walk(nodes, style, breaks);
+
+    // `Inline::element` omits its text child when an image is the sole inline
+    // content, so do the same rather than creating a key the renderer lacks.
+    if inline.images.is_empty() || !inline.text.trim().is_empty() {
+        segments.push(inline.text.into());
+    }
+}
+
+fn collect_block_segments(nodes: &[Node], breaks: Breaks, segments: &mut Vec<SharedString>) {
+    for node in nodes {
+        collect_one_block_segment(node, breaks, segments);
+    }
+}
+
+fn collect_one_block_segment(node: &Node, breaks: Breaks, segments: &mut Vec<SharedString>) {
+    match node {
+        Node::Paragraph(paragraph) => {
+            collect_inline_segment(&paragraph.children, &Style::default(), breaks, segments)
+        }
+        Node::Heading(heading) => {
+            collect_inline_segment(&heading.children, &Style::default(), breaks, segments)
+        }
+        Node::List(list) => {
+            for item in &list.children {
+                if let Node::ListItem(item) = item {
+                    collect_block_segments(&item.children, breaks, segments);
+                }
+            }
+        }
+        Node::Code(code) => segments.extend(super::syntax::lines(&code.value)),
+        Node::Blockquote(quote) => collect_block_segments(&quote.children, breaks, segments),
+        Node::Table(table) => {
+            for (row_index, row) in table.children.iter().enumerate() {
+                let Node::TableRow(row) = row else { continue };
+                let style = Style {
+                    bold: row_index == 0,
+                    ..Style::default()
+                };
+                for cell in &row.children {
+                    if let Node::TableCell(cell) = cell {
+                        collect_inline_segment(&cell.children, &style, breaks, segments);
+                    }
+                }
+            }
+        }
+        Node::Html(_)
+        | Node::ThematicBreak(_)
+        | Node::Definition(_)
+        | Node::FootnoteDefinition(_)
+        | Node::Yaml(_)
+        | Node::Toml(_) => {}
+        Node::Root(root) => collect_block_segments(&root.children, breaks, segments),
+        other => {
+            if let Some(children) = other.children() {
+                collect_inline_segment(children, &Style::default(), breaks, segments);
+            }
+        }
+    }
+}
+
+/// The Markdown targets and plain-text paths a transcript message refers to.
+pub(super) fn mentioned_paths(text: &str) -> Vec<String> {
+    fn visit(node: &Node, paths: &mut Vec<String>) {
+        let value = match node {
+            Node::Text(text) => Some(&text.value),
+            Node::InlineCode(code) => Some(&code.value),
+            Node::Image(image) => {
+                paths.push(image.url.clone());
+                None
+            }
+            Node::Link(link) if link.url.starts_with("chip:") => {
+                if let Some((_, sent)) = link.url.split_once('|') {
+                    paths.push(sent.trim_start_matches('@').to_string());
+                }
+                return;
+            }
+            Node::Link(link) => {
+                paths.push(link.url.clone());
+                None
+            }
+            _ => None,
+        };
+
+        if let Some(value) = value {
+            paths.extend(
+                path_spans(value)
+                    .into_iter()
+                    .map(|span| value[span].to_string()),
+            );
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                visit(child, paths);
+            }
+        }
+    }
+
+    let Ok(root) = parse_markdown(text) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    visit(&root, &mut paths);
+
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    paths
 }
 
 /// Where `s` names files or folders in plain text: `src/x.rs`, `src/x.rs:12`,
@@ -684,7 +936,79 @@ fn is_path(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-    use super::{Breaks, Inline, Node, Style, path_spans, strip_tags};
+    use super::{
+        Breaks, Inline, Node, PARSE_CACHE_BUCKETS, PARSE_CACHE_ENTRIES_PER_BUCKET, Style,
+        clear_parse_cache, logical_segments, mentioned_paths, parsed_markdown, path_spans,
+        strip_tags,
+    };
+
+    #[test]
+    fn finds_media_references_in_markdown_and_chips() {
+        let text = "Recorded `out/demo.mp4` and ![shot](/tmp/a.png).\n\nSee [the clip](./clips/b.webm), and [x](<chip:file|@shots/c.png>). Twice: out/demo.mp4";
+        assert_eq!(
+            mentioned_paths(text),
+            [
+                "out/demo.mp4",
+                "/tmp/a.png",
+                "./clips/b.webm",
+                "shots/c.png"
+            ]
+        );
+    }
+    use gpui::SharedString;
+    use std::rc::Rc;
+
+    #[test]
+    fn reuses_only_the_current_source_for_a_render_id() {
+        clear_parse_cache();
+        let id: SharedString = "markdown-cache-test".into();
+        let first = parsed_markdown(&id, "one").unwrap();
+        let again = parsed_markdown(&id, "one").unwrap();
+        let changed = parsed_markdown(&id, "two").unwrap();
+
+        assert!(
+            Rc::ptr_eq(&first, &again),
+            "unchanged Markdown reuses its parsed tree"
+        );
+        assert!(
+            !Rc::ptr_eq(&first, &changed),
+            "same-length edits replace stale Markdown"
+        );
+    }
+
+    #[test]
+    fn cache_admits_a_new_thread_after_reaching_capacity() {
+        clear_parse_cache();
+        for n in 0..PARSE_CACHE_BUCKETS * PARSE_CACHE_ENTRIES_PER_BUCKET {
+            let id: SharedString = format!("markdown-cache-overflow-{n}").into();
+            parsed_markdown(&id, "reply").unwrap();
+        }
+        let new_thread: SharedString = "markdown-cache-new-thread".into();
+        let first = parsed_markdown(&new_thread, "fresh reply").unwrap();
+        let again = parsed_markdown(&new_thread, "fresh reply").unwrap();
+
+        assert!(
+            Rc::ptr_eq(&first, &again),
+            "a new thread stays cacheable after earlier transcripts fill other buckets"
+        );
+    }
+
+    #[test]
+    fn cache_keeps_one_medium_sized_reply_warm() {
+        clear_parse_cache();
+        let id: SharedString = "markdown-cache-medium-reply".into();
+        let reply = format!("{}\n", "word ".repeat(4_800));
+        assert!(reply.len() > 16 * 1024 && reply.len() < 64 * 1024);
+
+        let first = parsed_markdown(&id, &reply).unwrap();
+        let again = parsed_markdown(&id, &reply).unwrap();
+
+        assert!(
+            Rc::ptr_eq(&first, &again),
+            "a cacheable medium reply remains warm in its bucket"
+        );
+    }
+
     fn flatten(src: &str, breaks: Breaks) -> Inline {
         let Ok(Node::Root(root)) = markdown::to_mdast(src, &markdown::ParseOptions::gfm()) else {
             panic!()
@@ -722,6 +1046,31 @@ mod tests {
         assert_eq!(found("Video: output/review-recordings/eng-1165/scan-to-admit.webm (about 35s)."), ["output/review-recordings/eng-1165/scan-to-admit.webm"]);
         assert_eq!(found("see (src/x.rs:12), ~/Downloads/a.png and /Users/me/notes."), ["src/x.rs:12", "~/Downloads/a.png", "/Users/me/notes"]);
         assert_eq!(found("and/or, km/h, 1.2/3.4, https://x.dev/a.rs, Cargo.toml, /"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn logical_segments_follow_rendered_selectable_order() {
+        let segments = logical_segments(
+            "heading\n=======\n\nA **paragraph**.\n\n```rs\nlet x = 1;\nlet y = 2;\n```\n\n| left | right |\n| --- | --- |\n| one | two |",
+            Breaks::Hard,
+        );
+
+        assert_eq!(
+            segments
+                .iter()
+                .map(AsRef::<str>::as_ref)
+                .collect::<Vec<_>>(),
+            [
+                "heading",
+                "A paragraph.",
+                "let x = 1;",
+                "let y = 2;",
+                "left",
+                "right",
+                "one",
+                "two"
+            ],
+        );
     }
     #[test]
     fn links_paths_only_when_asked() {

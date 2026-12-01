@@ -2,7 +2,7 @@
 use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
-use gpui_component::{ActiveTheme, Icon, IconName, scroll::ScrollableElement};
+use gpui_component::{ActiveTheme, Icon, IconName};
 
 const LINE: f32 = 20.;
 /// The file header's Open with button, where its list opens.
@@ -727,7 +727,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(self.scroll_sideways(key, longest, GUTTER + 65., window, list, cx))
-                    .vertical_scrollbar(&scroll)
+                    .slim_vertical_scrollbar(&scroll)
                     .on_mouse_move(cx.listener(Self::drag_text))
                     .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx))),
@@ -789,7 +789,13 @@ impl Workspace {
                     let track = sideways_track(bounds, gutter);
                     if let Some(bar) = store.borrow().get(&key).and_then(|s| s.thumb(track)) {
                         let lit = store.borrow().get(&key).is_some_and(|s| s.drag.is_some()) || track.contains(&window.mouse_position());
-                        window.paint_quad(fill(bar, if lit { thumb_hover } else { thumb }).corner_radii(px(3.)));
+                        let h = if lit { 5. } else { 3. };
+                        let bottom_inset = if lit { 2.5 } else { 3. };
+                        let slim = Bounds::new(
+                            point(bar.left(), bounds.bottom() - px(bottom_inset + h)),
+                            size(bar.size.width, px(h)),
+                        );
+                        window.paint_quad(fill(slim, if lit { thumb_hover } else { thumb }).corner_radii(px(h / 2.)));
                     }
 
                     // Trackpad swipes are taken whole: the axis the gesture starts
@@ -911,7 +917,7 @@ impl Workspace {
         let list = div().id(key.clone()).size_full().overflow_y_scroll().track_scroll(&scroll).child(rows);
         self.code_text.borrow_mut().forget_layout();
         self.scroll_sideways(key, longest, gutter, window, list, cx)
-            .vertical_scrollbar(&scroll)
+            .slim_vertical_scrollbar(&scroll)
             .on_mouse_move(cx.listener(Self::drag_text))
             .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
@@ -1156,8 +1162,16 @@ impl Workspace {
     }
 
     pub(super) fn terminal_view(&self, cwd: &Path, cx: &mut Context<Self>) -> AnyElement {
+        self.terminal_view_for_key(&TerminalKey::Folder(cwd.to_path_buf()), cx)
+    }
+
+    pub(super) fn login_terminal_view(&self, id: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.terminal_view_for_key(&TerminalKey::Login(id), cx)
+    }
+
+    fn terminal_view_for_key(&self, key: &TerminalKey, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        match self.terminals.get(cwd) {
+        match self.terminals.get(key) {
             Some(Ok(terminal)) => terminal.clone().into_any_element(),
             Some(Err(error)) => empty(colors, Glyph::Terminal, "Could not start terminal", error.clone()).into_any_element(),
             None => empty(colors, Glyph::Terminal, "Terminal", "Open a terminal to start a shell.").into_any_element(),

@@ -10,7 +10,6 @@ use crate::{
 use gpui_component::{Selectable, 
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
-    scroll::ScrollableElement,
     input::{Input, InputState},
 };
 
@@ -730,7 +729,7 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .child(div().id("git-changes-list").size_full().overflow_y_scroll().track_scroll(&self.git_changes_scroll).child(list))
-                .vertical_scrollbar(&self.git_changes_scroll),
+                .slim_vertical_scrollbar(&self.git_changes_scroll),
         );
 
         let staged = snapshot.entries.iter().filter(|e| e.staged()).count();

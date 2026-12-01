@@ -4,6 +4,8 @@ use gpui::*;
 use gpui_component::{Theme, ThemeMode};
 use std::cell::RefCell;
 
+use crate::settings::ThemePreset;
+
 /// The platform's own interface font.
 pub const SYSTEM_UI: &str = ".SystemUIFont";
 pub const DEFAULT_MONO: &str = "Menlo";
@@ -59,41 +61,114 @@ pub struct Palette {
 impl Global for Palette {}
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    fn new(dark: bool, preset: ThemePreset) -> Self {
         if dark {
-            Self {
-                dark: true,
-                code: 0xabb2bf,
-                background: 0x24272d,
-                chrome: 0x2b2e35,
-                panel: 0x2f333a,
-                border: 0x3a3e47,
-                row_border: 0x31353c,
-                text: 0xdcdfe4,
-                muted: 0x959ba6,
-                quiet: 0x6c727d,
-                blue: 0x74ade8,
-                green: 0x98c379,
-                amber: 0xe5c07b,
-                orange: 0xf0883e,
-                red: 0xe06c75,
-                selected: 0x2f3d52,
-                hover: 0x33373f,
-                primary_text: 0x1e2127,
-                blue_tint: 0x2a3647,
-                green_tint: 0x2c3a2e,
-                amber_tint: 0x3b3427,
-                red_tint: 0x3e2b2f,
-                popover: 0x2e3138,
-                scrim: 0x0000005c,
-                popover_hover: 0x3b3f48,
-                popover_border: 0x434852,
-                fill_blue: 0x74ade8,
-                fill_amber: 0xe5c07b,
-                fill_red: 0xe06c75,
-                lanes: [
-                    0x74ade8, 0xc678dd, 0x98c379, 0xe5c07b, 0xe06c75, 0x56b6c2, 0xd19a66, 0xa0a8f0,
-                ],
+            match preset {
+                ThemePreset::DraculaSoft => Self {
+                    dark: true,
+                    code: 0xf8f8f2,
+                    background: 0x282a36,
+                    chrome: 0x31333f,
+                    panel: 0x343440,
+                    border: 0x434656,
+                    row_border: 0x3a3d4a,
+                    text: 0xf8f8f2,
+                    muted: 0xa4a9bc,
+                    quiet: 0x727890,
+                    blue: 0xbd93f9,
+                    green: 0x50fa7b,
+                    amber: 0xf1fa8c,
+                    orange: 0xffb86c,
+                    red: 0xff5555,
+                    selected: 0x3f424b,
+                    hover: 0x383a47,
+                    primary_text: 0x1e1f29,
+                    blue_tint: 0x38314d,
+                    green_tint: 0x283e35,
+                    amber_tint: 0x3f3e30,
+                    red_tint: 0x452b35,
+                    popover: 0x343644,
+                    scrim: 0x00000066,
+                    popover_hover: 0x3f4250,
+                    popover_border: 0x4b4e60,
+                    fill_blue: 0xbd93f9,
+                    fill_amber: 0xffb86c,
+                    fill_red: 0xff5555,
+                    lanes: [
+                        0xbd93f9, 0x8be9fd, 0x50fa7b, 0xffb86c, 0xff79c6, 0xf1fa8c, 0xff5555,
+                        0xa48bf0,
+                    ],
+                },
+                ThemePreset::OneDark => Self {
+                    dark: true,
+                    code: 0xabb2bf,
+                    background: 0x24272d,
+                    chrome: 0x2b2e35,
+                    panel: 0x2f333a,
+                    border: 0x3a3e47,
+                    row_border: 0x31353c,
+                    text: 0xdcdfe4,
+                    muted: 0x959ba6,
+                    quiet: 0x6c727d,
+                    blue: 0x74ade8,
+                    green: 0x98c379,
+                    amber: 0xe5c07b,
+                    orange: 0xf0883e,
+                    red: 0xe06c75,
+                    selected: 0x2f3d52,
+                    hover: 0x33373f,
+                    primary_text: 0x1e2127,
+                    blue_tint: 0x2a3647,
+                    green_tint: 0x2c3a2e,
+                    amber_tint: 0x3b3427,
+                    red_tint: 0x3e2b2f,
+                    popover: 0x2e3138,
+                    scrim: 0x0000005c,
+                    popover_hover: 0x3b3f48,
+                    popover_border: 0x434852,
+                    fill_blue: 0x74ade8,
+                    fill_amber: 0xe5c07b,
+                    fill_red: 0xe06c75,
+                    lanes: [
+                        0x74ade8, 0xc678dd, 0x98c379, 0xe5c07b, 0xe06c75, 0x56b6c2, 0xd19a66,
+                        0xa0a8f0,
+                    ],
+                },
+                ThemePreset::Midnight => Self {
+                    dark: true,
+                    code: 0xd9e2f2,
+                    background: 0x1c1c1c,
+                    chrome: 0x151515,
+                    panel: 0x252525,
+                    border: 0x383838,
+                    row_border: 0x303030,
+                    text: 0xe5e5e5,
+                    muted: 0xa1a1a1,
+                    quiet: 0x737373,
+                    blue: 0x8ab4f8,
+                    green: 0x86efac,
+                    amber: 0xfacc15,
+                    orange: 0xfbbf24,
+                    red: 0xf87171,
+                    selected: 0x2d2d2d,
+                    hover: 0x292929,
+                    primary_text: 0x171717,
+                    blue_tint: 0x243044,
+                    green_tint: 0x203527,
+                    amber_tint: 0x3a3219,
+                    red_tint: 0x3b2424,
+                    popover: 0x252525,
+                    scrim: 0x00000073,
+                    popover_hover: 0x303030,
+                    popover_border: 0x454545,
+                    fill_blue: 0x8ab4f8,
+                    fill_amber: 0xfacc15,
+                    fill_red: 0xf87171,
+                    lanes: [
+                        0x8ab4f8, 0xc4b5fd, 0x86efac, 0xfbbf24, 0xf9a8d4, 0x67e8f9, 0xfca5a5,
+                        0xa5b4fc,
+                    ],
+                },
             }
         } else {
             Self {
@@ -181,7 +256,15 @@ pub fn sync(window: &mut Window, cx: &mut App) {
 }
 
 pub fn init(cx: &mut App) {
+    cx.set_global(ThemePreset::default());
     apply(cx.window_appearance(), cx);
+}
+
+/// Change the dark palette while preserving the current system appearance.
+pub fn set_preset(preset: ThemePreset, window: &Window, cx: &mut App) {
+    cx.set_global(preset);
+    apply(window.appearance(), cx);
+    cx.refresh_windows();
 }
 
 fn apply(appearance: WindowAppearance, cx: &mut App) {
@@ -192,7 +275,10 @@ fn apply(appearance: WindowAppearance, cx: &mut App) {
         _ => appearance,
     };
     Theme::change(appearance, None, cx);
-    let p = Palette::new(ThemeMode::from(appearance).is_dark());
+    let p = Palette::new(
+        ThemeMode::from(appearance).is_dark(),
+        *cx.global::<ThemePreset>(),
+    );
     cx.set_global(p);
     let c = |v: u32| -> Hsla { rgb(v).into() };
     let t = Theme::global_mut(cx);
@@ -201,8 +287,8 @@ fn apply(appearance: WindowAppearance, cx: &mut App) {
     t.font_family = ui_font();
     t.mono_font_family = mono();
     t.mono_font_size = px(mono_size());
-    t.radius = px(5.);
-    t.radius_lg = px(8.);
+    t.radius = px(8.);
+    t.radius_lg = px(12.);
     t.shadow = false;
     t.background = c(p.background);
     t.foreground = c(p.text);
@@ -232,6 +318,31 @@ fn apply(appearance: WindowAppearance, cx: &mut App) {
     t.list_active_border = c(p.selected);
     t.list_hover = c(p.hover);
     t.scrollbar = c(p.background).opacity(0.);
-    t.scrollbar_thumb = c(p.quiet).opacity(0.45);
-    t.scrollbar_thumb_hover = c(p.quiet).opacity(0.7);
+    t.scrollbar_thumb = c(p.quiet).opacity(if p.dark { 0.38 } else { 0.34 });
+    t.scrollbar_thumb_hover = c(p.muted).opacity(if p.dark { 0.68 } else { 0.62 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn dark_presets_have_distinct_shells() {
+        let dracula = Palette::new(true, ThemePreset::DraculaSoft);
+        let one_dark = Palette::new(true, ThemePreset::OneDark);
+        let midnight = Palette::new(true, ThemePreset::Midnight);
+
+        assert_eq!(dracula.background, 0x282a36);
+        assert_eq!(one_dark.background, 0x24272d);
+        assert_eq!(midnight.background, 0x1c1c1c);
+        assert_ne!(dracula.blue, one_dark.blue);
+    }
+
+    #[::core::prelude::v1::test]
+    fn light_palette_ignores_dark_preset() {
+        assert_eq!(
+            Palette::new(false, ThemePreset::DraculaSoft).background,
+            Palette::new(false, ThemePreset::Midnight).background,
+        );
+    }
 }

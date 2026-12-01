@@ -3,7 +3,10 @@
 //! agent uses whatever sign-in its own CLI already holds.
 pub use crate::agent::AgentSpec;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// What sending another message does while the agent is still working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,31 @@ pub enum ActivityMode {
     Summary,
     /// Always shown in place.
     Visible,
+}
+
+/// The dark palette used when the system appearance (or `CHAT_THEME`) is dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Chat's default: the soft, high-contrast Dracula palette.
+    #[default]
+    DraculaSoft,
+    OneDark,
+    Midnight,
+}
+
+impl gpui::Global for ThemePreset {}
+
+impl ThemePreset {
+    pub const ALL: [Self; 3] = [Self::DraculaSoft, Self::OneDark, Self::Midnight];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DraculaSoft => "Dracula Soft",
+            Self::OneDark => "One Dark",
+            Self::Midnight => "Midnight",
+        }
+    }
 }
 
 /// A project on the rail: its main folder (where agents run and threads are
@@ -78,6 +106,10 @@ impl From<SavedEntry> for ProjectEntry {
 #[serde(default)]
 pub struct Settings {
     pub projects: Vec<ProjectEntry>,
+    /// Folder projects deliberately removed from the sidebar. They are kept
+    /// only to restore their display name and additional roots if re-added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_projects: Vec<ProjectEntry>,
     /// Any command that speaks ACP on stdio can be listed here.
     pub agents: Vec<AgentSpec>,
     /// The agent new threads start with: the last one picked.
@@ -88,6 +120,9 @@ pub struct Settings {
     /// Base sizes for interface copy and monospace content; unset means the default.
     pub ui_font_size: Option<f32>,
     pub mono_font_size: Option<f32>,
+    /// The palette to use for dark appearance. Light follows the system palette.
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
     /// How messages sent during a running turn are delivered.
     pub follow_up_mode: FollowUpMode,
     /// How thinking and tool calls show in the transcript.
@@ -110,6 +145,16 @@ pub struct Settings {
     /// Language servers beside or instead of the defaults, matched by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub language_servers: Vec<crate::lsp::ServerSpec>,
+    /// Compress noisy agent shell output via `ztk` (hooks for Claude/Gemini,
+    /// concise session guidance for Codex, and live savings telemetry).
+    #[serde(default)]
+    pub ztk_compression: bool,
+    /// Canonical `SKILL.md` paths disabled for threads created in each project.
+    /// Existing threads keep their own snapshot, so changing this only affects
+    /// future work. Keeping this map separate from `projects` means removing a
+    /// project and adding it again does not forget its choices.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_disabled_skills: BTreeMap<PathBuf, Vec<PathBuf>>,
 }
 
 /// The commit box can't be dragged shorter than this.
@@ -129,6 +174,36 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// The canonical disabled-skill paths for `project`, in stable order.
+    pub fn disabled_skills_for(&self, project: &Path) -> Vec<PathBuf> {
+        let key = canonical_path(project);
+        self.project_disabled_skills
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Set one future-thread skill exclusion, normalizing both keys and values.
+    pub fn set_skill_disabled(&mut self, project: &Path, skill: &Path, disabled: bool) {
+        let project = canonical_path(project);
+        let skill = canonical_path(skill);
+        let skills = self
+            .project_disabled_skills
+            .entry(project.clone())
+            .or_default();
+        if disabled {
+            if !skills.contains(&skill) {
+                skills.push(skill);
+                skills.sort();
+            }
+        } else {
+            skills.retain(|path| path != &skill);
+            if skills.is_empty() {
+                self.project_disabled_skills.remove(&project);
+            }
+        }
+    }
+
     pub fn load() -> Self {
         let mut settings = dir()
             .and_then(|d| std::fs::read(d.join("settings.json")).ok())
@@ -158,6 +233,10 @@ impl Settings {
     }
 }
 
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +257,23 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_default_to_dracula_soft() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.theme_preset, ThemePreset::DraculaSoft);
+    }
+
+    #[test]
+    fn theme_preset_round_trips() {
+        let settings = Settings {
+            theme_preset: ThemePreset::Midnight,
+            ..Default::default()
+        };
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.theme_preset, ThemePreset::Midnight);
+    }
+
+    #[test]
     fn projects_read_bare_paths_and_full_entries() {
         let settings: Settings =
             serde_json::from_str(r#"{"projects": ["/a", {"path": "/b", "name": "Bee", "folders": ["/c"]}]}"#).unwrap();
@@ -186,6 +282,21 @@ mod tests {
         assert_eq!(settings.projects[1].folders, [PathBuf::from("/c")]);
         let again: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(again.projects, settings.projects);
+    }
+
+    #[test]
+    fn project_skill_defaults_round_trip_without_requiring_a_project_entry() {
+        let project = PathBuf::from("/project");
+        let skill = PathBuf::from("/shared/example/SKILL.md");
+        let mut settings = Settings::default();
+        settings.set_skill_disabled(&project, &skill, true);
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.disabled_skills_for(&project), [skill]);
+        assert!(
+            restored.projects.is_empty(),
+            "removing and re-adding a project keeps its independent skill defaults"
+        );
     }
 
     #[test]

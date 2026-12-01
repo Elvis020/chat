@@ -9,15 +9,20 @@ fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
 
 impl Workspace {
     pub(super) fn observe_command_draft(&mut self, cx: &mut Context<Self>) {
-        cx.subscribe(&self.composer, |s, _, event: &InputEvent, cx| {
+        let composer = self.composer.clone();
+        let observed = composer.clone();
+        let subscription = cx.subscribe(&composer, move |s, _, event: &InputEvent, cx| {
+            if s.composer != observed {
+                return;
+            }
             if matches!(event, InputEvent::Change | InputEvent::Blur) {
                 s.command_index = 0;
                 s.command_scroll.set_offset(point(px(0.), px(0.)));
                 s.commands_dismissed = false;
                 cx.notify();
             }
-        })
-        .detach();
+        });
+        self.composer_subscriptions.push(subscription);
     }
 
     fn command_matches<'a>(&'a self, window: &Window, cx: &App) -> Vec<&'a (String, String)> {
@@ -153,6 +158,11 @@ impl Workspace {
             .relative()
             .capture_action(cx.listener(|s, _: &MoveDown, w, cx| s.step_command(1, w, cx)))
             .capture_action(cx.listener(|s, _: &MoveUp, w, cx| s.step_command(-1, w, cx)))
+            // The composer maps plain Enter to Submit before the input's
+            // Enter action. Capture that action so a highlighted slash command
+            // wins; when no match is present it bubbles to send as usual.
+            .capture_action(cx.listener(|s, _: &Submit, w, cx| s.accept_command(w, cx)))
+            .capture_action(cx.listener(|s, _: &SteerNow, w, cx| s.accept_command(w, cx)))
             .capture_action(cx.listener(|s, action: &Enter, w, cx| {
                 if !action.secondary {
                     s.accept_command(w, cx);

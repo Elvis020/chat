@@ -16,7 +16,7 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 const HEIGHT: f32 = 20.;
 /// What reads as a URL in plain output; programs can also mark links themselves (OSC 8).
@@ -93,6 +93,29 @@ impl Drop for TerminalView {
 }
 impl TerminalView {
     pub fn new(cwd: PathBuf, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        Self::spawn(cwd, shell, vec!["-l".into()], None, cx)
+    }
+
+    /// Start one command directly in a fresh PTY. Unlike writing text into a
+    /// shell, this preserves program and argument boundaries exactly.
+    pub fn new_command(
+        cwd: PathBuf,
+        program: String,
+        args: Vec<String>,
+        path: Option<String>,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        Self::spawn(cwd, program, args, path, cx)
+    }
+
+    fn spawn(
+        cwd: PathBuf,
+        program: String,
+        args: Vec<String>,
+        path: Option<String>,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
         let (tx, mut rx) = unbounded();
         let listener = Listener(tx);
         let size = GridSize { rows: 24, cols: 80 };
@@ -104,18 +127,7 @@ impl TerminalView {
             &size,
             listener.clone(),
         )));
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let options = tty::Options {
-            shell: Some(tty::Shell::new(shell, vec!["-l".into()])),
-            working_directory: Some(cwd),
-            drain_on_exit: true,
-            env: [
-                ("TERM".into(), "xterm-256color".into()),
-                ("COLORTERM".into(), "truecolor".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
+        let options = pty_options(cwd, program, args, path);
         let pty = tty::new(&options, size.window(8.), 0)?;
         let io = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let notifier = Notifier(io.channel());
@@ -298,6 +310,29 @@ impl TerminalView {
         }
     }
 }
+
+fn pty_options(
+    cwd: PathBuf,
+    program: String,
+    args: Vec<String>,
+    path: Option<String>,
+) -> tty::Options {
+    let mut env = HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+    ]);
+    if let Some(path) = path {
+        env.insert("PATH".into(), path);
+    }
+    tty::Options {
+        shell: Some(tty::Shell::new(program, args)),
+        working_directory: Some(cwd),
+        drain_on_exit: true,
+        env,
+        ..Default::default()
+    }
+}
+
 fn paste(text: &str, bracketed: bool) -> String {
     if bracketed {
         format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
@@ -473,11 +508,13 @@ impl TerminalView {
                     (geometry(s), s.bar_drag.is_some() || s.bar_hover)
                 };
                 if let Some((top, height, _)) = drawn {
+                    let width = if lit { 5. } else { 3. };
+                    let right_inset = if lit { 2.5 } else { 3. };
                     let thumb = Bounds::new(
-                        point(bounds.left() + px(3.), bounds.top() + px(top)),
-                        size(px(BAR - 5.), px(height)),
+                        point(bounds.right() - px(right_inset + width), bounds.top() + px(top)),
+                        size(px(width), px(height)),
                     );
-                    window.paint_quad(fill(thumb, if lit { thumb_hover } else { thumb_color }).corner_radii(px(3.)));
+                    window.paint_quad(fill(thumb, if lit { thumb_hover } else { thumb_color }).corner_radii(px(width / 2.)));
                 }
 
                 let (e1, h1) = (entity.clone(), hitbox.clone());
@@ -974,6 +1011,54 @@ mod tests {
             if Instant::now() >= deadline {
                 let _ = sender.send(Msg::Shutdown);
                 panic!("PTY output missing: {output:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = sender.send(Msg::Shutdown);
+        thread.join().unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn pty_runs_a_structured_login_command_without_shell_input() {
+        let (tx, _rx) = unbounded();
+        let listener = Listener(tx);
+        let size = GridSize {
+            rows: 10,
+            cols: 100,
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &size,
+            listener.clone(),
+        )));
+        let options = pty_options(
+            PathBuf::from("/private/tmp"),
+            "/usr/bin/printf".into(),
+            vec!["LOGIN_OK:%s".into(), "argument with spaces".into()],
+            Some("/usr/bin".into()),
+        );
+        assert_eq!(
+            options.env.get("PATH").map(String::as_str),
+            Some("/usr/bin")
+        );
+        let pty = tty::new(&options, size.window(8.), 0).expect("allocate PTY");
+        let io = EventLoop::new(term.clone(), listener, pty, true, false).unwrap();
+        let sender = io.channel();
+        let thread = io.spawn();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = term
+                .lock()
+                .renderable_content()
+                .display_iter
+                .map(|cell| cell.c)
+                .collect::<String>();
+            if output.contains("LOGIN_OK:argument with spaces") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = sender.send(Msg::Shutdown);
+                panic!("structured program output missing: {output:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }

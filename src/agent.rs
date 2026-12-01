@@ -37,6 +37,15 @@ use std::{
 
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
+const ANTIGRAVITY_COMMAND: &str = "agy";
+
+/// Whether a built-in provider appears to have local credentials ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthStatus {
+    SignedIn,
+    SignedOut,
+    Unknown,
+}
 
 /// How to start an agent that speaks ACP on its stdio.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,12 +63,26 @@ impl AgentSpec {
             args: args.iter().map(|a| a.to_string()).collect(),
         }
     }
-    /// Claude Code and Codex, through their ACP adapters.
+    /// Claude Code, Codex, and Antigravity (Gemini), through their ACP adapters.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self::new("Claude Code", "npx", &["-y", CLAUDE_ACP_PACKAGE]),
             Self::new("Codex", "npx", &["-y", CODEX_ACP_PACKAGE]),
+            Self::new("Antigravity (Gemini)", ANTIGRAVITY_COMMAND, &["acp"]),
         ]
+    }
+
+    /// Whether two specs launch the same executable with the same ordered
+    /// arguments. The display name and a command's path do not affect identity.
+    pub fn same_agent_command(&self, other: &Self) -> bool {
+        let (Some(command), Some(other_command)) = (
+            Path::new(&self.command).file_name(),
+            Path::new(&other.command).file_name(),
+        ) else {
+            return false;
+        };
+
+        command == other_command && self.args == other.args
     }
 
     /// Which known agent this is, by its name or the adapter it runs, for its icon.
@@ -72,20 +95,103 @@ impl AgentSpec {
             if s.contains("codex") || s.contains("openai") {
                 return Some(crate::icons::Glyph::OpenAi);
             }
+            if s.contains("gemini") || s.contains("antigravity") || s == ANTIGRAVITY_COMMAND || s.ends_with("/agy") {
+                return Some(crate::icons::Glyph::Gemini);
+            }
         }
         None
     }
 
     /// The command that signs this agent in from a terminal, for the adapters
-    /// Chat knows. Claude Code's adapter carries its own CLI; Codex has its own.
-    fn sign_in(&self) -> Option<String> {
+    /// Chat knows. Claude Code's adapter carries its own CLI; Codex has its own;
+    /// Antigravity uses `agy acp --login`.
+    pub fn sign_in(&self) -> Option<String> {
+        self.sign_in_program().map(|(program, args)| {
+            std::iter::once(program)
+                .chain(args)
+                .map(|part| shell_quote(&part))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
+    /// Program and arguments for a one-purpose login terminal. This avoids
+    /// interpreting a command line in a shell, so custom paths containing
+    /// spaces keep their exact meaning.
+    pub fn sign_in_program(&self) -> Option<(String, Vec<String>)> {
         if self.uses_claude_adapter() {
-            Some(format!("npx -y {CLAUDE_ACP_PACKAGE} --cli auth login"))
+            Some((
+                "npx".into(),
+                vec![
+                    "-y".into(),
+                    CLAUDE_ACP_PACKAGE.into(),
+                    "--cli".into(),
+                    "auth".into(),
+                    "login".into(),
+                ],
+            ))
         } else if self.uses_codex_adapter() {
-            Some("npx -y @openai/codex login".into())
+            Some((
+                "npx".into(),
+                vec!["-y".into(), "@openai/codex".into(), "login".into()],
+            ))
+        } else if self.uses_antigravity_adapter() {
+            Some((self.command.clone(), vec!["acp".into(), "--login".into()]))
         } else {
             None
         }
+    }
+
+    /// Resolve a login executable and arguments, preferring an already-installed
+    /// local CLI (e.g. `codex` or `claude`) over slow `npx -y` downloads.
+    pub fn resolve_login_command(
+        &self,
+        path: Option<&str>,
+    ) -> Result<(String, Vec<String>), String> {
+        if self.uses_codex_adapter() {
+            if let Some(codex) = resolve_program("codex", path)
+                .or_else(|| cached_npx_bin("@openai/codex", "codex"))
+            {
+                return Ok((codex.to_string_lossy().into_owned(), vec!["login".into()]));
+            }
+        } else if self.uses_claude_adapter() {
+            if let Some(claude) = resolve_program("claude", path) {
+                return Ok((
+                    claude.to_string_lossy().into_owned(),
+                    vec!["auth".into(), "login".into()],
+                ));
+            }
+        }
+        let Some((program, args)) = self.sign_in_program() else {
+            return Err(format!("`{}` does not have a built-in login command", self.name));
+        };
+        let resolved = resolve_program(&program, path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| missing_program_message(&program, path))?;
+        Ok((resolved, args))
+    }
+
+    /// Fast, non-blocking local credential check for built-in providers.
+    /// Custom/unknown ACP agents report `AuthStatus::Unknown` so they remain available.
+    pub fn auth_status(&self) -> AuthStatus {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+        let has_env = |name: &str| {
+            std::env::var(name)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        auth_status_for(
+            self,
+            home.as_deref(),
+            codex_home.as_deref(),
+            has_env("OPENAI_API_KEY"),
+            has_env("ANTHROPIC_API_KEY"),
+            has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY"),
+        )
     }
 
     /// An agent that needs signing in says only "Authentication required";
@@ -98,7 +204,7 @@ impl AgentSpec {
         }
     }
 
-    fn uses_claude_adapter(&self) -> bool {
+    pub(crate) fn uses_claude_adapter(&self) -> bool {
         Path::new(&self.command).file_name() == Some(OsStr::new("claude-agent-acp"))
             || self.args.iter().any(|arg| {
                 arg == CLAUDE_ACP_PACKAGE
@@ -106,13 +212,209 @@ impl AgentSpec {
             })
     }
 
-    fn uses_codex_adapter(&self) -> bool {
+    pub(crate) fn uses_codex_adapter(&self) -> bool {
         Path::new(&self.command).file_name() == Some(OsStr::new("codex-acp"))
             || self.args.iter().any(|arg| {
                 arg == CODEX_ACP_PACKAGE
                     || arg.strip_prefix(CODEX_ACP_PACKAGE).is_some_and(|suffix| suffix.starts_with('@'))
             })
     }
+
+    pub(crate) fn uses_antigravity_adapter(&self) -> bool {
+        Path::new(&self.command).file_name() == Some(OsStr::new(ANTIGRAVITY_COMMAND))
+            && self.args.iter().any(|arg| arg == "acp")
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'/' | b'.' | b'_' | b'-' | b'=' | b'@' | b'+' | b':' | b'%' | b','
+                )
+        })
+    {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn local_bin_path(command: &str) -> Option<PathBuf> {
+    if !matches!(
+        command,
+        ANTIGRAVITY_COMMAND | "codex" | "claude" | "codex-acp" | "claude-agent-acp"
+    ) {
+        return None;
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin").join(command))
+}
+
+/// Resolve through the login-shell PATH first, then `~/.local/bin` for known CLIs.
+fn resolve_program(command: &str, path: Option<&str>) -> Option<PathBuf> {
+    resolve_program_with_fallback(command, path, local_bin_path(command).as_deref())
+}
+
+fn resolve_program_with_fallback(
+    command: &str,
+    path: Option<&str>,
+    fallback: Option<&Path>,
+) -> Option<PathBuf> {
+    crate::lsp::which(command, path).or_else(|| {
+        fallback.and_then(|path| crate::lsp::which(&path.to_string_lossy(), None))
+    })
+}
+
+/// Find an already-cached npx binary in `~/.npm/_npx/*/node_modules/.bin/<bin_name>`
+/// so repeated connects bypass `npx` startup & registry resolution overhead.
+fn cached_npx_bin(package: &str, bin_name: &str) -> Option<PathBuf> {
+    let npx_root = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".npm/_npx"))?;
+    cached_npx_bin_in(&npx_root, package, bin_name)
+}
+
+fn cached_npx_bin_in(npx_root: &Path, package: &str, bin_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(npx_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let pkg_json = dir.join("node_modules").join(package).join("package.json");
+        if !pkg_json.is_file() {
+            continue;
+        }
+        let bin = dir.join("node_modules/.bin").join(bin_name);
+        let Some(executable) = crate::lsp::which(&bin.to_string_lossy(), None) else {
+            continue;
+        };
+        let mtime = std::fs::metadata(&pkg_json)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(best_time, _)| mtime > *best_time) {
+            best = Some((mtime, executable));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Resolve the executable and args for launching an ACP agent. For stock `npx -y`
+/// Codex/Claude ACP specs, prefer a directly installed or cached binary to avoid
+/// multi-second `npx` startup overhead on every connect.
+fn resolve_agent_launch(
+    spec: &AgentSpec,
+    path: Option<&str>,
+) -> Result<(PathBuf, Vec<String>), String> {
+    if Path::new(&spec.command).file_name() == Some(OsStr::new("npx")) {
+        let non_yes_args: Vec<&str> = spec
+            .args
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| *arg != "-y" && *arg != "--yes")
+            .collect();
+        if non_yes_args == [CODEX_ACP_PACKAGE]
+            && let Some(bin) = resolve_program("codex-acp", path)
+                .or_else(|| cached_npx_bin(CODEX_ACP_PACKAGE, "codex-acp"))
+        {
+            return Ok((bin, Vec::new()));
+        }
+        if non_yes_args == [CLAUDE_ACP_PACKAGE]
+            && let Some(bin) = resolve_program("claude-agent-acp", path)
+                .or_else(|| cached_npx_bin(CLAUDE_ACP_PACKAGE, "claude-agent-acp"))
+        {
+            return Ok((bin, Vec::new()));
+        }
+    }
+    let command = resolve_program(&spec.command, path)
+        .ok_or_else(|| missing_program_message(&spec.command, path))?;
+    Ok((command, spec.args.clone()))
+}
+
+fn auth_status_for(
+    spec: &AgentSpec,
+    home: Option<&Path>,
+    codex_home: Option<&Path>,
+    env_openai: bool,
+    env_anthropic: bool,
+    env_gemini: bool,
+) -> AuthStatus {
+    if spec.uses_codex_adapter() {
+        if env_openai {
+            return AuthStatus::SignedIn;
+        }
+        let signed_in = codex_home
+            .and_then(|dir| std::fs::read_to_string(dir.join("auth.json")).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|json| {
+                json.get("OPENAI_API_KEY")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || json
+                        .get("tokens")
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|obj| !obj.is_empty())
+            });
+        return if signed_in {
+            AuthStatus::SignedIn
+        } else {
+            AuthStatus::SignedOut
+        };
+    }
+    if spec.uses_claude_adapter() {
+        if env_anthropic {
+            return AuthStatus::SignedIn;
+        }
+        let has_creds_file = home
+            .and_then(|h| std::fs::read_to_string(h.join(".claude/.credentials.json")).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|json| {
+                json.get("claudeAiOauth")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|obj| !obj.is_empty())
+            });
+        let has_oauth_account = home
+            .and_then(|h| std::fs::read_to_string(h.join(".claude.json")).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|json| {
+                json.get("oauthAccount")
+                    .is_some_and(|v| !v.is_null())
+            });
+        return if has_creds_file || has_oauth_account {
+            AuthStatus::SignedIn
+        } else {
+            AuthStatus::SignedOut
+        };
+    }
+    if spec.uses_antigravity_adapter() {
+        if env_gemini {
+            return AuthStatus::SignedIn;
+        }
+        let has_oauth_creds = home.is_some_and(|h| h.join(".gemini/oauth_creds.json").is_file());
+        let has_onboarding = home
+            .and_then(|h| {
+                std::fs::read_to_string(h.join(".gemini/antigravity-cli/cache/onboarding.json"))
+                    .ok()
+            })
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|json| {
+                ["onboardingComplete", "consumerOnboardingComplete", "enterpriseOnboardingComplete"]
+                    .iter()
+                    .any(|key| json.get(*key).and_then(|v| v.as_bool()) == Some(true))
+            });
+        return if has_oauth_creds || has_onboarding {
+            AuthStatus::SignedIn
+        } else {
+            AuthStatus::SignedOut
+        };
+    }
+    AuthStatus::Unknown
+}
+
+fn missing_program_message(program: &str, path: Option<&str>) -> String {
+    let searched = path
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    format!("`{program}` wasn't found on PATH ({searched})")
 }
 
 /// What a session setting is for, so the composer knows where to show it.
@@ -454,6 +756,113 @@ impl RateLimit {
     }
 }
 
+/// Read the most recent Codex rollout in `$CODEX_HOME/sessions` (or `~/.codex/sessions`)
+/// for `rate_limits` telemetry so the status-bar usage widget works for Codex too.
+pub fn latest_codex_rate_limits() -> Vec<RateLimit> {
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+    let Some(dir) = codex_home else { return Vec::new() };
+    latest_codex_rate_limits_in(&dir)
+}
+
+fn latest_codex_rate_limits_in(codex_home: &Path) -> Vec<RateLimit> {
+    let sessions = codex_home.join("sessions");
+    if !sessions.is_dir() {
+        return Vec::new();
+    }
+    // Sessions live under YYYY/MM/DD/rollout-*.jsonl. Walk descending by name so
+    // we only touch the newest day folders and latest rollout files.
+    let mut days = Vec::new();
+    let Ok(years) = std::fs::read_dir(&sessions) else { return Vec::new() };
+    let mut year_dirs: Vec<PathBuf> = years.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    year_dirs.sort_by(|a, b| b.cmp(a));
+    'outer: for y in year_dirs {
+        let Ok(months) = std::fs::read_dir(&y) else { continue };
+        let mut month_dirs: Vec<PathBuf> = months.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        month_dirs.sort_by(|a, b| b.cmp(a));
+        for m in month_dirs {
+            let Ok(d_entries) = std::fs::read_dir(&m) else { continue };
+            let mut day_dirs: Vec<PathBuf> = d_entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            day_dirs.sort_by(|a, b| b.cmp(a));
+            for d in day_dirs {
+                days.push(d);
+                if days.len() >= 5 {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let mut rollouts: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for day in days {
+        let Ok(files) = std::fs::read_dir(&day) else { continue };
+        for entry in files.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                rollouts.push((mtime, path));
+            }
+        }
+    }
+    rollouts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in rollouts.into_iter().take(6) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines().rev() {
+            if !line.contains("rate_limits") {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let rl = val
+                .get("payload")
+                .and_then(|p| p.get("rate_limits"))
+                .or_else(|| val.get("rate_limits"));
+            if let Some(rl) = rl {
+                let parsed = parse_codex_rate_limits(rl);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn parse_codex_rate_limits(rl: &serde_json::Value) -> Vec<RateLimit> {
+    let mut limits = Vec::new();
+    let reached = rl.get("rate_limit_reached_type").is_some_and(|v| !v.is_null());
+    for key in ["primary", "secondary"] {
+        let Some(win) = rl.get(key).filter(|v| v.is_object()) else { continue };
+        let Some(used) = win.get("used_percent").and_then(|v| v.as_f64()) else { continue };
+        let mins = win.get("window_minutes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let window = match mins {
+            0..=360 => "five_hour".to_string(),
+            7_200.. => "seven_day".to_string(),
+            m => format!("{m}m"),
+        };
+        let resets_at = win.get("resets_at").and_then(|v| v.as_i64());
+        let status = if reached || used >= 100. {
+            LimitStatus::Rejected
+        } else if used >= 80. {
+            LimitStatus::Warning
+        } else {
+            LimitStatus::Allowed
+        };
+        if !limits.iter().any(|l: &RateLimit| l.window == window) {
+            limits.push(RateLimit {
+                window,
+                status,
+                used: Some(used.max(0.)),
+                resets_at,
+            });
+        }
+    }
+    limits
+}
+
 fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
@@ -529,6 +938,15 @@ pub enum Command {
     Reply { id: u64, replies: Option<Vec<(String, Reply)>> },
 }
 
+/// Per-process launch policy. Only the Codex adapter consumes skill exclusions
+/// and measurement isolation; other ACP adapters retain their current behavior.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchOptions {
+    pub ztk_compression: bool,
+    pub disabled_skills: Vec<PathBuf>,
+    pub measurement_read_only: bool,
+}
+
 /// Open a connection: returns the command and event ends, and the future that
 /// drives it. Dropping that future kills the agent process. With `previous`,
 /// the agent is asked to reopen that session rather than start a new one.
@@ -539,11 +957,23 @@ pub fn connect(
     previous: Option<String>,
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
+    options: LaunchOptions,
 ) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, impl Future<Output = ()> + Send + 'static) {
     let (command_tx, command_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
     let run = async move {
-        let result = run(spec.clone(), cwd, extra, previous, picks, tool, command_rx, event_tx.clone()).await;
+        let result = run(
+            spec.clone(),
+            cwd,
+            extra,
+            previous,
+            picks,
+            tool,
+            options,
+            command_rx,
+            event_tx.clone(),
+        )
+        .await;
         let _ = event_tx.unbounded_send(Event::Closed(result.err().map(|e| spec.failure(e))));
     };
     (command_tx, event_rx, run)
@@ -563,12 +993,31 @@ are drawn. Do this only when seeing the image helps the user, not for every imag
 /// Session `_meta` for the agent. The Claude adapter appends
 /// `systemPrompt.append` to Claude Code's own prompt on new, resumed and
 /// loaded sessions alike.
-fn session_meta(spec: &AgentSpec) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn session_meta(spec: &AgentSpec, ztk_fallback_guidance: bool) -> Option<serde_json::Map<String, serde_json::Value>> {
     spec.uses_claude_adapter().then(|| {
         let mut meta = serde_json::Map::new();
-        meta.insert("systemPrompt".into(), serde_json::json!({ "append": PLANNING_PROMPT }));
+        let prompt = if ztk_fallback_guidance {
+            format!("{PLANNING_PROMPT}\n\n{}", crate::ztk::FALLBACK_GUIDANCE)
+        } else {
+            PLANNING_PROMPT.to_string()
+        };
+        meta.insert("systemPrompt".into(), serde_json::json!({ "append": prompt }));
         meta
     })
+}
+
+fn ensure_dir_in_path(path: Option<String>, dir: &Path) -> String {
+    let dir_str = dir.to_string_lossy();
+    match path {
+        Some(existing) if !existing.is_empty() => {
+            if std::env::split_paths(&existing).any(|p| p == dir) {
+                existing
+            } else {
+                format!("{dir_str}:{existing}")
+            }
+        }
+        _ => dir_str.into_owned(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -579,18 +1028,27 @@ async fn run(
     previous: Option<String>,
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
+    options: LaunchOptions,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<Event>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let path = shell_path();
+    let mut path = shell_path();
+    let ztk_bin = options
+        .ztk_compression
+        .then(|| crate::ztk::find_binary(path.as_deref()))
+        .flatten();
+    if let Some(dir) = ztk_bin.as_deref().and_then(Path::parent) {
+        path = Some(ensure_dir_in_path(path, dir));
+    }
     // Found here rather than at spawn, so a missing command is named along with
     // where it was looked for instead of surfacing as a bare "os error 2".
-    let Some(command) = crate::lsp::which(&spec.command, path.as_deref()) else {
-        let searched = path.or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
-        let message = format!("`{}` wasn't found on PATH ({searched})", spec.command);
-        return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message));
+    let (command, args) = match resolve_agent_launch(&spec, path.as_deref()) {
+        Ok(launch) => launch,
+        Err(message) => {
+            return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message));
+        }
     };
-    let mut config = AcpAgentConfig::new(command).args(spec.args.iter().cloned());
+    let mut config = AcpAgentConfig::new(command).args(args);
     if let Some(path) = path {
         config = config.env("PATH", path);
     }
@@ -599,11 +1057,21 @@ async fn run(
     if spec.uses_claude_adapter() && std::env::var_os("CLAUDE_CODE_ENABLE_TODO_TOOLS").is_none() {
         config = config.env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
     }
-    // The adapter forwards CODEX_CONFIG with thread/resume. Restoring the model
-    // through session/set_config_option happens after Codex checks the rollout.
-    if previous.is_some() && spec.uses_codex_adapter() {
+    // The adapter forwards CODEX_CONFIG with thread/resume and new sessions.
+    // Restoring the model happens on resume; when ztk compression is enabled,
+    // also attach concise `ztk run` shell guidance for Codex sessions.
+    if spec.uses_codex_adapter() {
         let inherited = std::env::var_os("CODEX_CONFIG");
-        if let Some(overrides) = codex_resume_config(inherited.as_deref(), &picks) {
+        let resume_picks = previous.is_some().then_some(picks.as_slice());
+        let overrides = codex_config_with_skill_exclusions(
+            inherited.as_deref(),
+            resume_picks,
+            ztk_bin.is_some(),
+            &options.disabled_skills,
+            options.measurement_read_only,
+        )
+        .map_err(|message| agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message))?;
+        if let Some(overrides) = overrides {
             config = config.env("CODEX_CONFIG", overrides);
         }
     }
@@ -613,7 +1081,12 @@ async fn run(
         .map(|(args, exe)| McpServer::Stdio(McpServerStdio::new("chat", exe).args(args)))
         .into_iter()
         .collect();
-    let meta = session_meta(&spec);
+    let claude_ztk_fallback = ztk_bin.is_some()
+        && spec.uses_claude_adapter()
+        && !std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .is_some_and(|home| crate::ztk::has_claude_hook(&home));
+    let meta = session_meta(&spec, claude_ztk_fallback);
     let mut agent = AcpAgent::new(config);
     if std::env::var_os("CHAT_ACP_LOG").is_some() {
         agent = agent.with_debug(|line, direction| {
@@ -864,17 +1337,109 @@ async fn run(
 
 const LEGACY_MODE: &str = "\0mode";
 
+#[cfg(test)]
 fn codex_resume_config(inherited: Option<&OsStr>, picks: &[(String, String)]) -> Option<String> {
-    let (_, model) = picks.iter().find(|(id, value)| id == "model" && !value.is_empty())?;
+    codex_config_with_skill_exclusions(inherited, Some(picks), false, &[], false)
+        .ok()
+        .flatten()
+}
+
+pub fn codex_config_with_skill_exclusions(
+    inherited: Option<&OsStr>,
+    resume_picks: Option<&[(String, String)]>,
+    ztk_enabled: bool,
+    disabled_skills: &[PathBuf],
+    measurement_read_only: bool,
+) -> Result<Option<String>, String> {
+    let model = resume_picks
+        .and_then(|picks| picks.iter().find(|(id, value)| id == "model" && !value.is_empty()))
+        .map(|(_, value)| value.as_str());
+    if model.is_none() && !ztk_enabled && disabled_skills.is_empty() && !measurement_read_only {
+        return Ok(None);
+    }
     let mut config: serde_json::Map<String, serde_json::Value> = match inherited {
-        Some(value) if !value.is_empty() => serde_json::from_str(value.to_str()?).ok()?,
+        Some(value) if !value.is_empty() => {
+            let text = value
+                .to_str()
+                .ok_or_else(|| "CODEX_CONFIG is not valid Unicode".to_string())?;
+            serde_json::from_str(text)
+                .map_err(|e| format!("CODEX_CONFIG is not valid JSON: {e}"))?
+        }
         _ => serde_json::Map::new(),
     };
-    config.insert("model".into(), model.as_str().into());
-    if let Some((_, effort)) = picks.iter().find(|(id, value)| id == "reasoning_effort" && !value.is_empty()) {
-        config.insert("model_reasoning_effort".into(), effort.as_str().into());
+    if !disabled_skills.is_empty() {
+        normalize_skill_config(&mut config)?;
     }
-    Some(serde_json::Value::Object(config).to_string())
+    if let Some(model) = model {
+        config.insert("model".into(), model.into());
+        if let Some(picks) = resume_picks
+            && let Some((_, effort)) = picks.iter().find(|(id, value)| id == "reasoning_effort" && !value.is_empty())
+        {
+            config.insert("model_reasoning_effort".into(), effort.as_str().into());
+        }
+    }
+    if ztk_enabled {
+        let next = match config.get("developer_instructions").and_then(|v| v.as_str()) {
+            Some(existing) if !existing.trim().is_empty() => {
+                if existing.contains("ztk run") {
+                    existing.to_string()
+                } else {
+                    format!("{existing}\n\n{}", crate::ztk::CODEX_GUIDANCE)
+                }
+            }
+            _ => crate::ztk::CODEX_GUIDANCE.to_string(),
+        };
+        config.insert("developer_instructions".into(), next.into());
+    }
+    if measurement_read_only {
+        // Measurement sessions never need to make changes. Codex's read-only
+        // sandbox denies filesystem writes and network access; `never` keeps a
+        // probe from blocking on an approval UI if an adapter asks anyway.
+        config.insert("approval_policy".into(), "never".into());
+        config.insert("sandbox_mode".into(), "read-only".into());
+    }
+    if !disabled_skills.is_empty() {
+        let skills = config
+            .get_mut("skills")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("normalized skills table");
+        let rules = skills
+            .get_mut("config")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("normalized skill rules");
+        for path in disabled_skills {
+            rules.push(serde_json::json!({ "path": path, "enabled": false }));
+        }
+    }
+    Ok(Some(serde_json::Value::Object(config).to_string()))
+}
+
+/// Codex-acp reads `skills.config` as a nested table. Older external overrides
+/// occasionally use a dotted key; normalize it without discarding any rule.
+fn normalize_skill_config(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let dotted = config.remove("skills.config");
+    let skills = match config.remove("skills") {
+        Some(serde_json::Value::Object(skills)) => skills,
+        Some(_) => return Err("CODEX_CONFIG `skills` must be an object".into()),
+        None => serde_json::Map::new(),
+    };
+    let mut skills = skills;
+    let nested = skills.remove("config");
+    let mut rules = match dotted {
+        Some(serde_json::Value::Array(rules)) => rules,
+        Some(_) => return Err("CODEX_CONFIG `skills.config` must be an array".into()),
+        None => Vec::new(),
+    };
+    match nested {
+        Some(serde_json::Value::Array(nested)) => rules.extend(nested),
+        Some(_) => return Err("CODEX_CONFIG `skills.config` must be an array".into()),
+        None => {}
+    }
+    skills.insert("config".into(), serde_json::Value::Array(rules));
+    config.insert("skills".into(), serde_json::Value::Object(skills));
+    Ok(())
 }
 
 fn settings(options: Vec<SessionConfigOption>, modes: Option<SessionModeState>) -> Vec<Setting> {
@@ -1288,15 +1853,193 @@ mod tests {
     /// Drive the stand-in agent through a model switch and a steer during a permission request.
     #[test]
     fn a_signed_out_agent_is_told_apart_with_its_sign_in_command() {
-        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
         let refused = || agent_client_protocol::Error::from(ErrorCode::AUTH_REQUIRED);
         let Failure::SignedOut { agent, command } = claude.failure(refused()) else { panic!() };
         assert_eq!((agent.as_str(), command.as_deref()), ("Claude Code", Some("npx -y @agentclientprotocol/claude-agent-acp --cli auth login")));
         assert!(matches!(codex.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c.contains("codex login")));
+        assert!(matches!(antigravity.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c == "agy acp --login"));
         let other = AgentSpec::new("Mock", "python3", &["mock-agent.py"]);
         assert_eq!(other.failure(refused()), Failure::SignedOut { agent: "Mock".into(), command: None });
         let broken = agent_client_protocol::Error::from(ErrorCode::INTERNAL_ERROR);
         assert!(matches!(claude.failure(broken), Failure::Other(_)));
+    }
+
+    #[test]
+    fn same_agent_command_uses_executable_basenames_and_exact_args() {
+        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let local_antigravity =
+            AgentSpec::new("Local Antigravity", "/Users/TT/.local/bin/agy", &["acp"]);
+        let local_claude = AgentSpec::new(
+            "Team Claude",
+            "/usr/local/bin/npx",
+            &["-y", CLAUDE_ACP_PACKAGE],
+        );
+
+        assert!(local_antigravity.same_agent_command(&antigravity));
+        assert!(local_claude.same_agent_command(&claude));
+        assert!(!local_claude.same_agent_command(&codex));
+        assert!(!local_antigravity.same_agent_command(&AgentSpec::new(
+            "Different args",
+            "agy",
+            &["acp", "--verbose"],
+        )));
+        assert!(!local_antigravity.same_agent_command(&AgentSpec::new(
+            "Different executable",
+            "gemini",
+            &["acp"],
+        )));
+        assert!(!local_antigravity.same_agent_command(&AgentSpec::new(
+            "Missing executable",
+            "",
+            &["acp"],
+        )));
+    }
+
+    #[test]
+    fn login_command_quotes_a_custom_antigravity_path() {
+        let agent = AgentSpec::new("Antigravity", "/Applications/Agent's Tools/agy", &["acp"]);
+
+        assert_eq!(
+            agent.sign_in().as_deref(),
+            Some("'/Applications/Agent'\"'\"'s Tools/agy' acp --login")
+        );
+    }
+
+    #[test]
+    fn resolver_prefers_path_and_rejects_a_non_executable_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "chat-agent-resolver-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let path_dir = root.join("path");
+        let fallback = root.join("local/agy");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+
+        let path_agy = path_dir.join(ANTIGRAVITY_COMMAND);
+        std::fs::write(&path_agy, "#!/bin/sh\n").unwrap();
+        std::fs::write(&fallback, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            resolve_program_with_fallback(ANTIGRAVITY_COMMAND, path_dir.to_str(), Some(&fallback)),
+            Some(path_agy.clone())
+        );
+
+        std::fs::remove_file(&path_agy).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            resolve_program_with_fallback(ANTIGRAVITY_COMMAND, path_dir.to_str(), Some(&fallback)),
+            None
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auth_status_detects_signed_in_and_signed_out_providers() {
+        let root = std::env::temp_dir().join(format!(
+            "chat-agent-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let home = root.join("home");
+        let codex_home = home.join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+
+        let [claude, codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let custom = AgentSpec::new("Mock", "python3", &["mock-agent.py"]);
+
+        // Initially nothing signed in.
+        assert_eq!(auth_status_for(&codex, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&claude, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
+        assert_eq!(auth_status_for(&custom, Some(&home), Some(&codex_home), false, false, false), AuthStatus::Unknown);
+
+        // Codex tokens file marks Codex signed in.
+        std::fs::write(codex_home.join("auth.json"), r#"{"tokens":{"access_token":"x"}}"#).unwrap();
+        assert_eq!(auth_status_for(&codex, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+
+        // Claude oauthAccount in ~/.claude.json marks Claude signed in.
+        std::fs::write(home.join(".claude.json"), r#"{"oauthAccount":{"email":"a@b.c"}}"#).unwrap();
+        assert_eq!(auth_status_for(&claude, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+
+        // Antigravity post-onboarding wizard state alone does NOT mean signed in;
+        // onboarding.json must actually report completion.
+        let agy_dir = home.join(".gemini/antigravity-cli");
+        let agy_cache = agy_dir.join("cache");
+        std::fs::create_dir_all(&agy_cache).unwrap();
+        std::fs::write(agy_dir.join("jetski_state.pbtxt"), "post_onboarding { completed_steps: WELCOME }\n").unwrap();
+        std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":false}"#).unwrap();
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedOut);
+
+        std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":true}"#).unwrap();
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_npx_bin_finds_cached_codex_acp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "chat-npx-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let pkg_dir = root.join("abc123/node_modules").join(CODEX_ACP_PACKAGE);
+        let bin_dir = root.join("abc123/node_modules/.bin");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(pkg_dir.join("package.json"), r#"{"name":"@agentclientprotocol/codex-acp"}"#).unwrap();
+        let bin = bin_dir.join("codex-acp");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(cached_npx_bin_in(&root, CODEX_ACP_PACKAGE, "codex-acp"), Some(bin));
+        assert_eq!(cached_npx_bin_in(&root, CLAUDE_ACP_PACKAGE, "claude-agent-acp"), None);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_login_command_prefers_local_codex_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "chat-login-codex-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let local_codex = root.join("codex");
+        std::fs::write(&local_codex, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&local_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let codex = AgentSpec::new("Codex", "npx", &["-y", CODEX_ACP_PACKAGE]);
+        let (program, args) = codex.resolve_login_command(root.to_str()).unwrap();
+        assert_eq!(program, local_codex.to_string_lossy());
+        assert_eq!(args, ["login"]);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1333,7 +2076,15 @@ mod tests {
             return;
         }
         let spec = AgentSpec::new("Mock", "python3", &[script]);
-        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None);
+        let (commands, mut events, run) = connect(
+            spec,
+            std::env::temp_dir(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+            LaunchOptions::default(),
+        );
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
         for skip in [false, true] {
@@ -1375,7 +2126,15 @@ mod tests {
             return;
         }
         let spec = AgentSpec::new("Mock", "python3", &[script]);
-        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None);
+        let (commands, mut events, run) = connect(
+            spec,
+            std::env::temp_dir(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+            LaunchOptions::default(),
+        );
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
 
@@ -1444,7 +2203,15 @@ mod tests {
             return;
         }
         let spec = AgentSpec::new("Mock", "python3", &[script]);
-        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), Some("mock-7".into()), Vec::new(), None);
+        let (commands, mut events, run) = connect(
+            spec,
+            std::env::temp_dir(),
+            Vec::new(),
+            Some("mock-7".into()),
+            Vec::new(),
+            None,
+            LaunchOptions::default(),
+        );
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
         let Event::Ready { session, history, .. } = (0..10).map(|_| next()).find(|e| !matches!(e, Event::Commands(_))).unwrap()
@@ -1460,5 +2227,98 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn codex_session_config_injects_ztk_guidance_alongside_existing_overrides() {
+        let inherited = OsStr::new(r#"{"approval_policy":"never","developer_instructions":"Keep replies brief."}"#);
+        let picks = vec![("model".into(), "gpt-5.4".into()), ("reasoning_effort".into(), "medium".into())];
+        let merged =
+            codex_config_with_skill_exclusions(Some(inherited), Some(&picks), true, &[], false)
+                .unwrap()
+                .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(val["approval_policy"], "never");
+        assert_eq!(val["model"], "gpt-5.4");
+        assert_eq!(val["model_reasoning_effort"], "medium");
+        let dev = val["developer_instructions"].as_str().unwrap();
+        assert!(dev.starts_with("Keep replies brief."));
+        assert!(dev.contains("ztk run"));
+    }
+
+    #[test]
+    fn codex_skill_exclusions_append_to_nested_rules_without_losing_overrides() {
+        let inherited = OsStr::new(
+            r#"{"approval_policy":"never","skills":{"config":[{"name":"global","enabled":false}]},"skills.config":[{"path":"/old/SKILL.md","enabled":false}]}"#,
+        );
+        let disabled = vec![PathBuf::from("/project/new/SKILL.md")];
+        let merged =
+            codex_config_with_skill_exclusions(Some(inherited), None, false, &disabled, false)
+                .unwrap()
+                .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(val["approval_policy"], "never");
+        assert!(
+            val.get("skills.config").is_none(),
+            "dotted overrides normalize for codex-acp"
+        );
+        assert_eq!(
+            val["skills"]["config"],
+            serde_json::json!([
+                {"path":"/old/SKILL.md","enabled":false},
+                {"name":"global","enabled":false},
+                {"path":"/project/new/SKILL.md","enabled":false}
+            ])
+        );
+    }
+
+    #[test]
+    fn codex_skill_exclusions_reject_malformed_inherited_config() {
+        let result = codex_config_with_skill_exclusions(
+            Some(OsStr::new("not json")),
+            None,
+            false,
+            &[PathBuf::from("/project/SKILL.md")],
+            false,
+        );
+        assert!(result.unwrap_err().contains("not valid JSON"));
+    }
+
+    #[test]
+    fn codex_measurement_config_is_read_only_and_non_interactive() {
+        let merged = codex_config_with_skill_exclusions(None, None, false, &[], true)
+            .unwrap()
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(config["approval_policy"], "never");
+        assert_eq!(config["sandbox_mode"], "read-only");
+    }
+
+    #[test]
+    fn codex_rate_limits_read_from_rollout_jsonl() {
+        let root = std::env::temp_dir().join(format!("chat-codex-rl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("sessions/2026/11/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let line = serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": { "used_percent": 18.0, "window_minutes": 10080, "resets_at": 1796288290 },
+                    "secondary": { "used_percent": 85.0, "window_minutes": 300, "resets_at": 1796000000 }
+                }
+            }
+        });
+        std::fs::write(day.join("rollout-2026-11-27.jsonl"), format!("{line}\n")).unwrap();
+        let limits = latest_codex_rate_limits_in(&root);
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].window, "seven_day");
+        assert_eq!(limits[0].used, Some(18.0));
+        assert_eq!(limits[0].status, LimitStatus::Allowed);
+        assert_eq!(limits[1].window, "five_hour");
+        assert_eq!(limits[1].used, Some(85.0));
+        assert_eq!(limits[1].status, LimitStatus::Warning);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
