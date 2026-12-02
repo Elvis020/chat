@@ -88,6 +88,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::Terminal(_) => Glyph::Terminal.into(),
         TabKind::ServerLog(..) => Glyph::Zap.into(),
         TabKind::LoginTerminal { .. } => Glyph::Terminal.into(),
+        TabKind::Prototype(_) => Glyph::Columns.into(),
     }
 }
 
@@ -973,6 +974,55 @@ impl Workspace {
             .into_any_element()
     }
 
+    pub(super) fn tab_name(&self, kind: &TabKind) -> (String, String) {
+        match kind {
+            TabKind::Prototype(dir) => (crate::model::folder_name(dir), "Prototype".to_string()),
+            TabKind::Chat => ("Chat".to_string(), String::new()),
+            TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
+                let relative = self.current_project().relative(path);
+                // Outside the project (a library's source), from home.
+                let relative = if relative.is_absolute() {
+                    crate::model::tilde(&relative)
+                } else {
+                    relative.to_string_lossy().into_owned()
+                };
+                let (name, dir) = split_path(&relative);
+                let detail = match kind {
+                    TabKind::GitDiff(_, staged) => {
+                        let section = if *staged { "Staged" } else { "Unstaged" };
+                        if dir.is_empty() {
+                            section.to_string()
+                        } else {
+                            format!("{section} · {dir}")
+                        }
+                    }
+                    _ => dir.to_string(),
+                };
+                (name.to_string(), detail)
+            }
+            TabKind::Terminal(cwd) => {
+                // With several folders, which one it's in tells the terminals apart.
+                let many = self.current_project().roots().len() > 1;
+                (
+                    "Terminal".to_string(),
+                    if many {
+                        crate::model::folder_name(cwd)
+                    } else {
+                        String::new()
+                    },
+                )
+            }
+            TabKind::ServerLog(name, root) => {
+                let folder = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (format!("{name} logs"), folder)
+            }
+            TabKind::LoginTerminal { label, .. } => (format!("Sign in · {label}"), String::new()),
+        }
+    }
+
     pub(super) fn tabs_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let tab_count = self.tabs.len();
@@ -999,35 +1049,7 @@ impl Workspace {
             let pinned = t.fixed();
             let stale = self.stale(&t.kind).is_some();
             let group = SharedString::from(format!("tab-{}", t.id));
-            let (name, detail) = match &t.kind {
-                TabKind::Chat => ("Chat".to_string(), String::new()),
-                TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
-                    let relative = self.current_project().relative(path);
-                    // Outside the project (a library's source), from home.
-                    let relative = if relative.is_absolute() { crate::model::tilde(&relative) } else { relative.to_string_lossy().into_owned() };
-                    let (name, dir) = split_path(&relative);
-                    let detail = match &t.kind {
-                        TabKind::GitDiff(_, staged) => {
-                            let section = if *staged { "Staged" } else { "Unstaged" };
-                            if dir.is_empty() { section.to_string() } else { format!("{section} · {dir}") }
-                        }
-                        _ => dir.to_string(),
-                    };
-                    (name.to_string(), detail)
-                }
-                TabKind::Terminal(cwd) => {
-                    // With several folders, which one it's in tells the terminals apart.
-                    let many = self.current_project().roots().len() > 1;
-                    ("Terminal".to_string(), if many { crate::model::folder_name(cwd) } else { String::new() })
-                }
-                TabKind::ServerLog(name, root) => {
-                    let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    (format!("{name} logs"), folder)
-                }
-                TabKind::LoginTerminal { label, .. } => {
-                    (format!("Sign in · {label}"), String::new())
-                }
-            };
+            let (name, detail) = self.tab_name(&t.kind);
             // What the tab holds in full: the label is cut short, the tooltip isn't.
             let tip = {
                 let full = |path: &Path| crate::model::tilde(path);
@@ -1041,6 +1063,7 @@ impl Workspace {
                     TabKind::LoginTerminal { cwd, label, .. } => {
                         format!("Sign in · {label}\n{}", full(cwd))
                     }
+                    TabKind::Prototype(dir) => format!("Prototype · {}", full(dir)),
                 };
                 SharedString::from(if stale { format!("{what}\nOut of date — open it to see why") } else { what })
             };
@@ -1161,12 +1184,14 @@ impl Workspace {
             TabKind::Chat
             | TabKind::Terminal(_)
             | TabKind::ServerLog(..)
+            | TabKind::Prototype(_)
             | TabKind::LoginTerminal { .. } => None,
         }
     }
 
-    pub(super) fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let kind = &self.tabs[self.active].kind;
+    pub(super) fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let tab = &self.tabs[self.active];
+        let kind = &tab.kind;
         let body = match kind {
             TabKind::Chat => self.chat_view(window, cx),
             TabKind::File(path) => self.file_view(path.clone(), window, cx),
@@ -1176,6 +1201,10 @@ impl Workspace {
             TabKind::Terminal(cwd) => return self.terminal_view(cwd, cx),
             TabKind::ServerLog(name, root) => return self.server_log_view(name, root, cx),
             TabKind::LoginTerminal { id, .. } => return self.login_terminal_view(*id, cx),
+            TabKind::Prototype(dir) => {
+                let dir = dir.clone();
+                return self.prototype_view(tab.id, &dir, window, cx);
+            }
         };
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {
@@ -1240,6 +1269,7 @@ impl Workspace {
             .when_some(self.mission_button(cx), |s, button| s.child(button))
             .when_some(self.servers_button(cx), |s, button| s.child(button))
             .child(self.remote_button(cx))
+            .when_some(self.install_button(cx), |s, button| s.child(button))
             .child(div().flex_1())
             .when(working > 0, |s| {
                 s.child(

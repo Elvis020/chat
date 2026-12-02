@@ -77,7 +77,9 @@ EOF_LIST
     printf 'Enter a number between 1 and %d.\n' "$count"
   done
   chosen=$(printf '%s\n' "$list" | sed -n "${choice}p")
-  printf '%s\n' "${chosen%% *}" > "$repo_root/.signing-identity"
+  CHAT_SIGN_IDENTITY="${chosen%% *}"
+  export CHAT_SIGN_IDENTITY
+  printf '%s\n' "$CHAT_SIGN_IDENTITY" > "$repo_root/.signing-identity"
   printf 'Saved %s; later builds will sign with it.\n' "${chosen#* }"
 }
 
@@ -85,7 +87,28 @@ if $choose_identity; then
   pick_identity
 fi
 
+# Do not replace a verified signed installation with an ad-hoc build: doing so
+# changes its identity and discards macOS privacy grants. Preserve its signer
+# when that certificate is still available, otherwise fail before overwrite.
+if [ -d "$destination" ] && codesign --verify --deep --strict "$destination" 2>/dev/null; then
+  installed_signature=$(codesign -dvvv "$destination" 2>&1)
+  installed_identity=$(printf '%s\n' "$installed_signature" | sed -nE 's/^Authority=(Developer ID Application: .+|Apple Development: .+)$/\1/p' | head -n 1)
+  if [ -z "$installed_identity" ] && ! printf '%s\n' "$installed_signature" | grep -q '^Signature=adhoc$'; then
+    printf 'Verified installed Chat.app uses an unrecognized signing identity; refusing to replace it with a different signature.\n' >&2
+    exit 1
+  fi
+  if [ -n "$installed_identity" ] && [ -z "${CHAT_SIGN_IDENTITY:-}" ]; then
+    CHAT_SIGN_IDENTITY="$installed_identity"
+    export CHAT_SIGN_IDENTITY
+  fi
+  if [ -n "$installed_identity" ]; then
+    CHAT_REQUIRE_SIGN_IDENTITY=1
+    export CHAT_REQUIRE_SIGN_IDENTITY
+  fi
+fi
+
 "$repo_root/scripts/build-app.sh"
+codesign --verify --deep --strict "$source_app"
 
 if [ ! -d "$install_dir" ]; then
   if ! mkdir -p "$install_dir" 2>/dev/null; then

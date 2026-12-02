@@ -2,9 +2,18 @@
 set -eu
 cd "$(dirname "$0")/.."
 mode="${CHAT_BUILD_MODE:-release}"
+shader_features=""
+# GPUI normally compiles Metal shaders during the build. A cached Cargo tree can
+# still make a usable local build without an installed Metal SDK by stitching
+# the verified runtime shader source instead. Do not use this fallback when
+# Metal is available: precompiled shaders remain the normal release path.
+if ! xcrun --sdk macosx metal -v >/dev/null 2>&1; then
+  shader_features="--features gpui/runtime_shaders"
+  printf 'Metal SDK unavailable; using GPUI runtime shaders.\n' >&2
+fi
 case "$mode" in
-  debug) cargo build --locked ;;
-  release) cargo build --release --locked ;;
+  debug) cargo build --locked $shader_features ;;
+  release) cargo build --release --locked $shader_features ;;
   *) printf "Unknown build mode: %s\n" "$mode" >&2; exit 1 ;;
 esac
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
@@ -58,6 +67,12 @@ if [ -z "$identity" ]; then
 fi
 if [ -z "$identity" ]; then
   identity="-"
+fi
+if [ "$identity" = "-" ]; then
+  if [ "${CHAT_REQUIRE_SIGN_IDENTITY:-}" = "1" ]; then
+    printf 'Replacing the signed Chat app requires a signing identity. Choose it with install-app.sh --choose-identity or set CHAT_SIGN_IDENTITY.\n' >&2
+    exit 1
+  fi
   printf 'No signing identity found: signing ad hoc, so macOS will ask for permissions again after each update.\n' >&2
 fi
 codesign --force --deep --sign "$identity" "$app"

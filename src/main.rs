@@ -1,4 +1,5 @@
 mod agent;
+mod canvas;
 mod editors;
 mod icons;
 mod git;
@@ -90,6 +91,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", FoundUp, Some("FileFind > Input")),
         KeyBinding::new("down", FoundDown, Some("FileFind > Input")),
         KeyBinding::new("escape", CloseFileFind, Some("FileFind > Input")),
+        KeyBinding::new("cmd-k", OpenLauncher, None),
+        KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
+        KeyBinding::new("up", LauncherUp, Some("Launcher > Input")),
+        KeyBinding::new("down", LauncherDown, Some("Launcher > Input")),
+        KeyBinding::new("escape", CloseLauncher, Some("Launcher > Input")),
     ]
 }
 
@@ -99,72 +105,77 @@ fn main() {
         worktree_tool::serve(&args[1..]);
         return;
     }
-    Application::new().with_assets(icons::Assets).run(move |cx| {
-        gpui_component::init(cx);
-        theme::init(cx);
-        workspace::init_terminal_keys(cx);
-        cx.bind_keys(key_bindings());
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_app_quit(|_| async { worktree_tool::cleanup() }).detach();
-        cx.set_menus(vec![
-            Menu {
-                name: "Chat".into(),
-                items: vec![
-                    MenuItem::action("Settings…", OpenPreferences),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Chat", Quit),
-                ],
-            },
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("New Thread", NewThread),
-                    MenuItem::action("Add Project…", AddProject),
-                    MenuItem::action("Open Terminal", OpenTerminal),
-                    MenuItem::separator(),
-                    MenuItem::action("Close Tab", CloseTab),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Context", ShowContext),
-                    MenuItem::action("Changes", ShowChanges),
-                    MenuItem::action("Files", ShowFiles),
-                    MenuItem::action("Token Budget", ShowBudget),
-                    MenuItem::action("Skills", ShowSkills),
-                    MenuItem::separator(),
-                    MenuItem::action("Toggle Threads", ToggleThreads),
-                    MenuItem::action("Toggle Side Panel", ToggleSide),
-                    MenuItem::separator(),
-                    MenuItem::action("Next Tab", NextTab),
-                    MenuItem::action("Previous Tab", PreviousTab),
-                ],
-            },
-        ]);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitleBar::title_bar_options()),
-                window_min_size: Some(size(px(980.), px(600.))),
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.set_window_title("Chat");
-                theme::sync(window, cx);
-                window.observe_window_appearance(theme::sync).detach();
-                let view = cx.new(|cx| Workspace::new(window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        )
-        .expect("Could not open Chat window");
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        cx.activate(true);
-    });
+    Application::new()
+        .with_assets(icons::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            theme::init(cx);
+            workspace::init_terminal_keys(cx);
+            cx.bind_keys(key_bindings());
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_app_quit(|_| async { worktree_tool::cleanup() })
+                .detach();
+            cx.set_menus(vec![
+                Menu {
+                    name: "Chat".into(),
+                    items: vec![
+                        MenuItem::action("Settings…", OpenPreferences),
+                        MenuItem::separator(),
+                        MenuItem::action("Quit Chat", Quit),
+                    ],
+                },
+                Menu {
+                    name: "File".into(),
+                    items: vec![
+                        MenuItem::action("New Thread", NewThread),
+                        MenuItem::action("Add Project…", AddProject),
+                        MenuItem::action("Open Terminal", OpenTerminal),
+                        MenuItem::separator(),
+                        MenuItem::action("Close Tab", CloseTab),
+                    ],
+                },
+                Menu {
+                    name: "View".into(),
+                    items: vec![
+                        MenuItem::action("Launcher…", OpenLauncher),
+                        MenuItem::separator(),
+                        MenuItem::action("Context", ShowContext),
+                        MenuItem::action("Changes", ShowChanges),
+                        MenuItem::action("Files", ShowFiles),
+                        MenuItem::action("Token Budget", ShowBudget),
+                        MenuItem::action("Skills", ShowSkills),
+                        MenuItem::separator(),
+                        MenuItem::action("Toggle Threads", ToggleThreads),
+                        MenuItem::action("Toggle Side Panel", ToggleSide),
+                        MenuItem::separator(),
+                        MenuItem::action("Next Tab", NextTab),
+                        MenuItem::action("Previous Tab", PreviousTab),
+                    ],
+                },
+            ]);
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitleBar::title_bar_options()),
+                    window_min_size: Some(size(px(980.), px(600.))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    window.set_window_title("Chat");
+                    theme::sync(window, cx);
+                    window.observe_window_appearance(theme::sync).detach();
+                    let view = cx.new(|cx| Workspace::new(window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
+            .expect("Could not open Chat window");
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
 }

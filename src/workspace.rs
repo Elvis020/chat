@@ -7,6 +7,7 @@ mod dashboard;
 mod effort;
 mod file_kind;
 mod find;
+mod launcher;
 mod chrome;
 mod md;
 mod media;
@@ -14,6 +15,7 @@ mod mentions;
 mod missions;
 mod panes;
 mod points;
+mod prototype;
 mod remote;
 mod retro_mac;
 mod preferences;
@@ -21,6 +23,7 @@ mod scrollbar;
 use scrollbar::SlimScrollableElement;
 mod search;
 mod select;
+mod self_update;
 mod side;
 mod skill_usage;
 mod symbols;
@@ -102,6 +105,12 @@ actions!(
         OpenFound,
         FoundUp,
         FoundDown,
+        OpenLauncher,
+        CloseLauncher,
+        LauncherUp,
+        LauncherDown,
+        LauncherPick,
+        OpenPrototypes,
     ]
 );
 
@@ -122,6 +131,7 @@ pub enum TabKind {
     },
     /// A language server's log, by its name and root.
     ServerLog(String, PathBuf),
+    Prototype(PathBuf),
 }
 
 pub struct Tab {
@@ -278,6 +288,7 @@ pub struct Workspace {
     project: usize,
     thread: usize,
     next_thread: usize,
+    session_generation: u64,
     /// The chat tab is always first and can't be closed.
     tabs: Vec<Tab>,
     active: usize,
@@ -325,6 +336,10 @@ pub struct Workspace {
     /// Projects not showing, by index, as they were left.
     views: HashMap<usize, ProjectView>,
     thread_search: Entity<InputState>,
+    launcher: launcher::Launcher,
+    prototypes: prototype::PrototypeState,
+    own_repo: Option<PathBuf>,
+    update_status: self_update::UpdateStatus,
     /// The find bar over the transcript (⌘ F), and whether it's showing.
     thread_find: Entity<InputState>,
     thread_find_open: bool,
@@ -569,6 +584,7 @@ impl Workspace {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let thread_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
+        let launcher = launcher::Launcher::new(window, cx);
         let file_mentions = Rc::new(RefCell::new(Vec::new()));
         let composer_mentions = file_mentions.clone();
         let composer = cx.new(|cx| {
@@ -658,6 +674,7 @@ impl Workspace {
             hidden_projects: HashSet::new(),
             thread: 0,
             next_thread,
+            session_generation: 0,
             tabs: vec![Tab { id: 0, kind: TabKind::Chat, pinned: false }],
             active: 0,
             next_tab: 1,
@@ -685,6 +702,10 @@ impl Workspace {
             terminals: HashMap::new(),
             views: HashMap::new(),
             thread_search,
+            launcher,
+            prototypes: prototype::PrototypeState::default(),
+            own_repo: None,
+            update_status: self_update::UpdateStatus::default(),
             thread_find,
             thread_find_open: false,
             file_find,
@@ -860,7 +881,7 @@ impl Workspace {
             workspace.settings.indent_guides.unwrap_or(true),
         );
         // Before any agent starts, so each one is offered the worktree tool.
-        workspace.listen_for_worktrees(cx);
+        workspace.listen_for_worktrees(window, cx);
         // Reopen where things were left: the project's latest thread.
         if workspace.current_project().threads.is_empty() {
             workspace.start_thread(cx);
@@ -872,6 +893,7 @@ impl Workspace {
         workspace.start_git_watch(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
         workspace.remote_init(cx);
+        workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
             if s.window_active {
@@ -1254,6 +1276,7 @@ impl Workspace {
                     s.add_project_path(path, cx);
                 }
                 s.save_projects_logged();
+                s.find_own_repo(cx);
                 cx.notify();
             });
         })
@@ -1399,6 +1422,7 @@ impl Workspace {
             self.settings.removed_projects = removed_before;
             eprintln!("chat: couldn't remove project from sidebar: {error}");
         }
+        self.find_own_repo(cx);
         cx.notify();
     }
     /// Add folders to a project. Its agents are told about them from their next session on.
@@ -1511,6 +1535,8 @@ impl Workspace {
             return;
         };
         let id = t.id;
+        self.session_generation = self.session_generation.wrapping_add(1);
+        let generation = self.session_generation;
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
         let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
@@ -1530,7 +1556,10 @@ impl Workspace {
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
-                if this.update(cx, |s, cx| s.on_event(id, event, cx)).is_err() {
+                if this
+                    .update(cx, |s, cx| s.on_event(id, generation, event, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1542,27 +1571,40 @@ impl Workspace {
             t.state = ThreadState::Idle;
         }
         t.settings.clear();
-        t.session = Some(Session { commands, _driver: driver, _listener: listener });
+        t.session = Some(Session {
+            generation,
+            commands,
+            _driver: driver,
+            _listener: listener,
+        });
         self.live.retain(|l| *l != id);
         self.live.push(id);
         self.stop_idle_agents();
     }
 
     /// Take reports from agents' tools as they come.
-    fn listen_for_worktrees(&mut self, cx: &mut Context<Self>) {
+    fn listen_for_worktrees(&mut self, window: &Window, cx: &mut Context<Self>) {
         let (tx, mut reports) = futures::channel::mpsc::unbounded();
-        if crate::worktree_tool::listen(move |report| {
-            let _ = tx.unbounded_send(report);
+        if crate::worktree_tool::listen(move |report, reply| {
+            let _ = tx.unbounded_send((report, reply));
         })
         .is_err()
         {
             return;
         }
-        cx.spawn(async move |this, cx| {
-            while let Some(report) = reports.next().await {
-                let handled = this.update(cx, |s, cx| match report {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some((report, reply)) = reports.next().await {
+                let handled = this.update_in(cx, |s, window, cx| match report {
                     crate::worktree_tool::Message::Worktree(report) => s.on_worktree(report, cx),
-                    crate::worktree_tool::Message::Title { thread, title } => s.on_title(thread, title, cx),
+                    crate::worktree_tool::Message::Title { thread, title } => {
+                        s.on_title(thread, title, cx)
+                    }
+                    crate::worktree_tool::Message::Prototype { thread, call } => {
+                        let result = s.on_prototype_call(thread, call, window, cx);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
+                        }
+                    }
                 });
                 if handled.is_err() {
                     break;
@@ -1735,12 +1777,20 @@ impl Workspace {
             }
         }
     }
-    fn on_event(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
+    fn on_event(&mut self, id: usize, generation: u64, event: Event, cx: &mut Context<Self>) {
         let seen = self.window_active && self.current_thread().is_some_and(|t| t.id == id);
         let current = self.current_thread().is_some_and(|t| t.id == id);
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
         };
+        // A replaced adapter can still have an event queued for this thread.
+        if thread
+            .session
+            .as_ref()
+            .is_none_or(|session| session.generation != generation)
+        {
+            return;
+        }
         let agent_index = thread.agent;
         match &event {
             Event::Ready { .. } => {
@@ -1847,8 +1897,7 @@ impl Workspace {
             .unwrap_or(agent::AuthStatus::Unknown)
     }
 
-    /// Switch the current thread to another agent. Only a thread with no history
-    /// can: an agent's session holds the conversation, and it doesn't travel.
+    /// Set the default and switch the current blank thread to that agent.
     fn set_agent(&mut self, agent: usize, cx: &mut Context<Self>) {
         if self.agent_auth(agent) == agent::AuthStatus::SignedOut {
             return;
@@ -1877,6 +1926,72 @@ impl Workspace {
             self.connect(project, index, cx);
         }
         cx.notify();
+    }
+
+    fn request_agent_switch(&mut self, agent: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread() else {
+            return;
+        };
+        if thread.blocks.is_empty() {
+            self.set_agent(agent, cx);
+            return;
+        }
+        if thread.agent == agent
+            || !thread.can_hand_off()
+            || self.agent_auth(agent) == agent::AuthStatus::SignedOut
+        {
+            return;
+        }
+
+        let id = thread.id;
+        let previous = thread.agent;
+        let Some(from) = self
+            .settings
+            .agents
+            .get(previous)
+            .map(|spec| spec.name.clone())
+        else {
+            return;
+        };
+        let Some(target) = self.settings.agents.get(agent).cloned() else {
+            return;
+        };
+        let response = window.prompt(
+            PromptLevel::Info,
+            &format!("Hand off to {}?", target.name),
+            Some("Your next message will include a summary of this chat, its plan, and the files touched. The new agent will start a fresh session."),
+            &["Hand off", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if response.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |s, cx| {
+                let still_selected = s.current_thread().is_some_and(|thread| {
+                    thread.id == id && thread.agent == previous && thread.can_hand_off()
+                });
+                let same_target = s.settings.agents.get(agent).is_some_and(|spec| {
+                    spec.name == target.name && spec.same_agent_command(&target)
+                });
+                if !still_selected
+                    || !same_target
+                    || s.agent_auth(agent) == agent::AuthStatus::SignedOut
+                {
+                    return;
+                }
+
+                let (project, index) = (s.project, s.thread);
+                let thread = &mut s.projects[project].threads[index];
+                if thread.hand_off(agent, &from, &target.name, Vec::new()) {
+                    s.reset_skill_measurement();
+                    s.connect(project, index, cx);
+                    s.save_soon(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     /// Change a session setting (model, effort, mode) on the live session.
     fn set_setting(&mut self, setting: String, choice: String, cx: &mut Context<Self>) {
@@ -2147,6 +2262,7 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
+        let text = crate::canvas::expand_command(&text).unwrap_or(text);
         if !steer_now && thread.session.is_none() {
             self.connect(project, index, cx);
         }
@@ -2647,6 +2763,60 @@ impl Workspace {
         self.popup = Some(menu);
         cx.notify();
     }
+
+    fn open_prototypes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project;
+        let folders = self.prototype_roots();
+        let mut canvases = Vec::new();
+        for root in folders {
+            canvases.extend(
+                crate::canvas::list(&root)
+                    .into_iter()
+                    .map(|(slug, canvas)| {
+                        let name = canvas
+                            .map(|canvas| canvas.name)
+                            .unwrap_or_else(|_| slug.clone());
+                        (name, crate::canvas::canvases_dir(&root).join(slug))
+                    }),
+            );
+        }
+
+        let weak = cx.weak_entity();
+        let build: popover::Builder = Rc::new(move |_| {
+            if canvases.is_empty() {
+                return vec![popover::Entry::Label(
+                    "Ask the agent to prototype a flow for this project.".into(),
+                )];
+            }
+            canvases
+                .iter()
+                .map(|(name, path)| {
+                    let weak = weak.clone();
+                    let path = path.clone();
+                    popover::Entry::Item(popover::Item::new(name.clone()).on_click(move |_, cx| {
+                        let path = path.clone();
+                        let _ = weak.update(cx, |s, cx| {
+                            if s.project == project {
+                                s.open_prototype(path, cx);
+                            }
+                        });
+                    }))
+                })
+                .collect()
+        });
+        let viewport = window.viewport_size();
+        self.open_popover(
+            false,
+            "prototypes",
+            point(viewport.width / 2. + px(160.), viewport.height - px(36.)),
+            Corner::BottomRight,
+            320.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
 }
 
 /// Whether `ztk` shell compression is active for the configured agent at `agent_idx`.
@@ -2995,6 +3165,7 @@ impl Render for Workspace {
                     .when(show_tabs, |s| s.child(self.tabs_view(window, cx)))
                     .child(div().flex_1().min_h_0().child(self.content(window, cx))),
             );
+        self.observe_prototype_visibility(cx);
         let body = if self.side_open || self.side_exiting {
             h_resizable("side-panels")
                 .with_state(&self.side_panels)
@@ -3072,6 +3243,12 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::add_project))
+            .on_action(cx.listener(|s, _: &OpenLauncher, w, cx| s.open_launcher(w, cx)))
+            .on_action(cx.listener(|s, _: &CloseLauncher, w, cx| s.close_launcher(w, cx)))
+            .on_action(cx.listener(|s, _: &LauncherUp, _, cx| s.launcher_step(-1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherDown, _, cx| s.launcher_step(1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherPick, w, cx| s.launcher_pick(None, w, cx)))
+            .on_action(cx.listener(|s, _: &OpenPrototypes, w, cx| s.open_prototypes(w, cx)))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::steer_now))
             .on_action(cx.listener(|s, _: &SmartNewline, window, cx| {
@@ -3213,6 +3390,9 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(main)),
             )
             .child(self.status(cx))
+            .when(self.launcher.open, |root| {
+                root.child(deferred(self.launcher_view(window, cx)).with_priority(4))
+            })
             .when(self.prefs_open || self.prefs_exiting, |root| {
                 root.child(self.preferences_view(cx))
             })

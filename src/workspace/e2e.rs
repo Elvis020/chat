@@ -16,8 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod agent_handoff;
+mod borrowed_launcher;
 mod composer_drafts;
 mod composer_keyboard;
+mod prototypes;
 mod remote_companion;
 
 const COMMITTED_MAIN: &str = "mod util;\n\nfn main() {\n\tlet total = util::twice(21);\n\tlet unused = util::twice(1);\n\tlet café = total + 1;\n\tprintln!(\"{total} {café}\");\n}\n";

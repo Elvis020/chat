@@ -1,0 +1,111 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{{TITLE}}</title>
+<style id="theme">{{THEME}}</style>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--background); color: var(--text);
+    font: var(--ui-size) / 1.4 var(--ui-font), -apple-system, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  button { font: inherit; color: inherit; }
+
+  /* The bar, as Chat draws its own. */
+  #bar { position: fixed; inset: 0 0 auto 0; height: 36px; display: flex; align-items: center; gap: 2px; padding: 0 8px;
+    background: var(--chrome); border-bottom: 1px solid var(--border); z-index: 10; user-select: none; }
+  #bar .title { font-weight: 500; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #bar .tag { color: var(--muted); font-size: 0.85em; padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; margin-right: 6px; }
+  .grow { flex: 1; }
+  .ghost { height: 26px; min-width: 26px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; color: var(--muted);
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: default; }
+  .ghost:hover { background: var(--hover); color: var(--text); }
+  .ghost.on { color: var(--blue); }
+  .ghost svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #zoom { min-width: 48px; font-variant-numeric: tabular-nums; }
+
+  #problems { color: var(--amber); display: none; }
+  #problem-list { position: fixed; top: 40px; right: 8px; width: 380px; max-height: 60vh; overflow: auto; display: none; z-index: 11;
+    background: var(--popover); border: 1px solid var(--popover-border); border-radius: 8px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.18); padding: 6px; }
+  #problem-list div { padding: 6px 8px; border-radius: 6px; color: var(--text); }
+  #problem-list div + div { border-top: 1px solid var(--border); }
+
+  /* The board, on the app's surface: the colour of its side panels. */
+  #stage { position: fixed; inset: 36px 0 0 0; overflow: hidden; cursor: default; background: var(--chrome); }
+  #stage.panning { cursor: grabbing; }
+  #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  #flows { position: absolute; overflow: visible; pointer-events: none; z-index: 2; }
+  /* Stroke widths are set per zoom by the script: WebKit ignores non-scaling strokes under a transform. */
+  #flows path { fill: none; stroke: var(--quiet); stroke-linecap: round; stroke-linejoin: round; }
+  #flows .ring { fill: var(--chrome); stroke: var(--quiet); }
+  #flows .source { fill: none; stroke: var(--quiet); opacity: 0.6; }
+  #flows.off { display: none; }
+
+  .artboard { position: absolute; }
+  .artboard .label { position: absolute; left: 0; bottom: 100%; padding-bottom: 8px; display: flex; gap: 8px; align-items: baseline;
+    white-space: nowrap; overflow: hidden; color: var(--muted); font-size: 12px; transform-origin: 0 100%; user-select: none; }
+  .artboard .label .name { color: var(--text); font-weight: 500; flex-shrink: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .artboard .label .start { color: var(--blue); }
+  .artboard .screen { position: absolute; inset: 0; background: #fff; overflow: hidden; border-radius: 14px;
+    box-shadow: 0 0 0 1px var(--border); }
+  .artboard iframe { width: 100%; height: 100%; border: 0; display: block; pointer-events: none; background: #fff; }
+  .artboard.selected .screen { box-shadow: 0 0 0 2px var(--blue); }
+  .artboard.selected .label .name { color: var(--blue); }
+  .artboard.live .screen { box-shadow: 0 0 0 2px var(--green); }
+  .artboard.live iframe { pointer-events: auto; }
+  .artboard .missing { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center;
+    padding: 24px; color: var(--muted); background: var(--panel); font-size: 13px; }
+
+  #hint { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 10; padding: 3px 4px 3px 12px; border-radius: 14px;
+    background: var(--popover); border: 1px solid var(--popover-border); color: var(--muted); font-size: 12px; display: none;
+    align-items: center; gap: 8px; }
+  #hint .ghost { height: 22px; color: var(--blue); }
+  /* Annotating inside screens: drawn by the board, at its own size. */
+  /* Playing: one screen at a time, following its links. */
+  #play { position: fixed; inset: 0; z-index: 20; display: none; flex-direction: column; background: var(--chrome); }
+  #play-bar { height: 36px; flex-shrink: 0; display: flex; align-items: center; gap: 2px; padding: 0 8px;
+    background: var(--chrome); border-bottom: 1px solid var(--border); user-select: none; }
+  #play-title { font-weight: 500; }
+  #play-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  #play-box { position: relative; flex-shrink: 0; }
+  #play-frame { position: absolute; left: 0; top: 0; transform-origin: 0 0; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 0 0 1px var(--border); background: #fff; }
+  #play-screen { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+  #empty { position: fixed; inset: 36px 0 0 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); }
+  #empty strong { color: var(--text); font-weight: 500; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span class="title" id="title"></span>
+  <span class="grow"></span>
+  <button class="ghost" id="problems"></button>
+  <button class="ghost" id="refresh" aria-label="Refresh canvas" title="Refresh canvas">
+    <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+  </button>
+  <button class="ghost" id="play-button">
+    <svg viewBox="0 0 24 24"><path d="M7 5.5v13a1 1 0 0 0 1.5.86l11-6.5a1 1 0 0 0 0-1.72l-11-6.5A1 1 0 0 0 7 5.5z"/></svg>Play
+  </button>
+  <button class="ghost on" id="flows-toggle" title="">
+    <svg viewBox="0 0 24 24"><path d="M5 12h11"/><path d="m12 6 6 6-6 6"/></svg>Flows
+  </button>
+  <button class="ghost" id="zoom-out"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+  <button class="ghost" id="zoom"></button>
+  <button class="ghost" id="zoom-in"><svg viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></svg></button>
+  <button class="ghost" id="fit">Fit</button>
+</div>
+<div id="problem-list"></div>
+<div id="stage"><div id="world"><svg id="flows"></svg></div></div>
+<div id="empty"><strong>No screens yet</strong><span>Screens the agent adds to this canvas show up here.</span></div>
+<div id="play">
+  <div id="play-bar">
+    <button class="ghost" id="play-back"><svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>Back</button>
+    <button class="ghost" id="play-restart"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>Restart</button>
+    <span class="grow"></span><span id="play-title"></span><span class="grow"></span>
+    <button class="ghost" id="play-close">Close</button>
+  </div>
+  <div id="play-stage"><div id="play-box"><div id="play-frame"><iframe id="play-screen"></iframe></div></div></div>
+</div>
+<div id="hint"><span id="hint-text"></span><button class="ghost" id="done">Done</button></div>
+<script>{{SCRIPT}}</script>
+</body>
+</html>

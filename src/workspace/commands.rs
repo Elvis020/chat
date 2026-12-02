@@ -1,6 +1,9 @@
 //! Slash command suggestions for the chat composer.
 use super::{ui::*, *};
 use gpui_component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp};
+use std::sync::OnceLock;
+
+static PROTOTYPE_COMMAND: OnceLock<(String, String)> = OnceLock::new();
 
 fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
     let prefix = text.get(..cursor)?.strip_prefix('/')?;
@@ -38,9 +41,17 @@ impl Workspace {
             return vec![];
         };
         let prefix = prefix.to_lowercase();
+        let prototype = PROTOTYPE_COMMAND.get_or_init(|| {
+            (
+                crate::canvas::COMMAND.into(),
+                crate::canvas::COMMAND_SUMMARY.into(),
+            )
+        });
         self.current_thread()
             .into_iter()
             .flat_map(|t| &t.commands)
+            .filter(|(name, _)| name != crate::canvas::COMMAND)
+            .chain(std::iter::once(prototype))
             .filter(|(name, _)| name.to_lowercase().starts_with(&prefix))
             .collect()
     }

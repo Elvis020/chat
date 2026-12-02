@@ -7,7 +7,7 @@ description = "A native GPUI agent IDE: projects, threads, and a tabbed workspac
 
 [dependencies]
 gpui = "=0.2.2"
-gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages"] }
+gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages", "webview"] }
 gpui-component-assets = "=0.5.0"
 similar = "2"
 markdown = "=1.0.0"
@@ -31,6 +31,7 @@ hex = "0.4"
 data-encoding = "2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "fs"] }
+wry = { package = "lb-wry", version = "0.53.3" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

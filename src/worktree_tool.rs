@@ -10,13 +10,16 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{OnceLock, mpsc::SyncSender},
+    time::Duration,
 };
 
 /// The flag that starts the binary as the tool server instead of the app.
 pub const FLAG: &str = "--worktree-tool";
 const TOOL: &str = "set_worktree";
 const TITLE_TOOL: &str = "set_title";
+const PROTOTYPE_CREATE_TOOL: &str = "prototype_create";
+const PROTOTYPE_OPEN_TOOL: &str = "prototype_open";
 /// Longer titles are cut here; the thread list shows far less anyway.
 const TITLE_LIMIT: usize = 120;
 
@@ -34,6 +37,16 @@ pub struct Report {
 pub enum Message {
     Worktree(Report),
     Title { thread: usize, title: String },
+    Prototype { thread: usize, call: PrototypeCall },
+}
+
+/// A deliberately narrow request for the native prototype tab. Paths are
+/// resolved by the app from the thread's active worktree, never supplied by
+/// the agent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PrototypeCall {
+    Create { name: String, platform: String },
+    Open { canvas: String },
 }
 
 static SOCKET: OnceLock<PathBuf> = OnceLock::new();
@@ -45,28 +58,45 @@ pub fn socket() -> Option<&'static Path> {
 
 /// Listen for reports; each arrives on `send`. Failing to listen leaves the
 /// tool out of new sessions and nothing else.
-pub fn listen(send: impl Fn(Message) + Send + 'static) -> std::io::Result<()> {
+pub fn listen(
+    send: impl Fn(Message, Option<SyncSender<Result<String, String>>>) + Send + 'static,
+) -> std::io::Result<()> {
     let path = std::env::temp_dir().join(format!("chat-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     let _ = SOCKET.set(path);
-    std::thread::Builder::new().name("worktree-tool".into()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            let reply = match serde_json::from_str::<Message>(&line) {
-                Ok(message) => {
-                    send(message);
-                    "ok\n"
+    std::thread::Builder::new()
+        .name("worktree-tool".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut line = String::new();
+                let mut reader = BufReader::new(&stream);
+                if reader.read_line(&mut line).is_err() {
+                    continue;
                 }
-                Err(_) => "bad report\n",
-            };
-            let _ = (&stream).write_all(reply.as_bytes());
-        }
-    })?;
+                let reply: Result<String, String> = match serde_json::from_str::<Message>(&line) {
+                    Ok(message @ Message::Prototype { .. }) => {
+                        let (result, received) = std::sync::mpsc::sync_channel(1);
+                        send(message, Some(result));
+                        match received.recv_timeout(Duration::from_secs(5)) {
+                            Ok(result) => result,
+                            Err(_) => {
+                                Err("The app did not finish opening the prototype in time.".into())
+                            }
+                        }
+                    }
+                    Ok(message) => {
+                        send(message, None);
+                        Ok(String::new())
+                    }
+                    Err(_) => Err("bad report".into()),
+                };
+                let reply = serde_json::to_string(&reply).unwrap_or_else(|_| "\"error\"".into());
+                let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
+            }
+        })?;
     Ok(())
 }
 
@@ -79,19 +109,40 @@ pub fn cleanup() {
 
 /// The arguments the agent starts the tool server with.
 pub fn args(socket: &Path, thread: usize, folders: &[PathBuf]) -> Vec<String> {
-    let mut args = vec![FLAG.to_owned(), socket.to_string_lossy().into_owned(), thread.to_string()];
+    let mut args = vec![
+        FLAG.to_owned(),
+        socket.to_string_lossy().into_owned(),
+        thread.to_string(),
+    ];
     args.extend(folders.iter().map(|f| f.to_string_lossy().into_owned()));
     args
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_owned())
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches('\n')
+            .to_owned()
+    })
 }
 
 /// A checkout's top level and the repository it belongs to, both absolute.
 fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let out = git(dir, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])?;
+    let out = git(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+    )?;
     let mut lines = out.lines();
     let top = std::fs::canonicalize(lines.next()?).ok()?;
     let common = std::fs::canonicalize(lines.next()?).ok()?;
@@ -103,33 +154,59 @@ fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<Report, String> {
     let path = Path::new(worktree);
     if !path.is_absolute() {
-        return Err(format!("`worktree` must be an absolute path, not {worktree:?}."));
+        return Err(format!(
+            "`worktree` must be an absolute path, not {worktree:?}."
+        ));
     }
-    let (top, common) = checkout(path).ok_or_else(|| format!("{worktree} is not inside a Git checkout."))?;
+    let (top, common) =
+        checkout(path).ok_or_else(|| format!("{worktree} is not inside a Git checkout."))?;
     let wanted = folder.map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| PathBuf::from(f)));
     let mut matches = folders.iter().filter_map(|f| {
         let (own, repo) = checkout(f)?;
-        let named = wanted.as_ref().is_none_or(|w| std::fs::canonicalize(f).is_ok_and(|c| &c == w));
+        let named = wanted
+            .as_ref()
+            .is_none_or(|w| std::fs::canonicalize(f).is_ok_and(|c| &c == w));
         (repo == common && named).then(|| (f.clone(), own))
     });
     let Some((folder, own)) = matches.next() else {
-        let list = folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
-        return Err(format!("{} is not a worktree of any project folder ({list}).", top.display()));
+        let list = folders
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "{} is not a worktree of any project folder ({list}).",
+            top.display()
+        ));
     };
     if matches.next().is_some() {
-        return Err("Several project folders share this repository; pass `folder` to pick one.".into());
+        return Err(
+            "Several project folders share this repository; pass `folder` to pick one.".into(),
+        );
     }
-    Ok(Report { thread: 0, folder, worktree: (top != own).then_some(top) })
+    Ok(Report {
+        thread: 0,
+        folder,
+        worktree: (top != own).then_some(top),
+    })
 }
 
-fn send(socket: &Path, message: &Message) -> Result<(), String> {
-    let mut stream = UnixStream::connect(socket).map_err(|e| format!("The app isn't listening: {e}"))?;
+fn send(socket: &Path, message: &Message) -> Result<String, String> {
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("The app isn't listening: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(7)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut line = serde_json::to_string(message).map_err(|e| e.to_string())?;
     line.push('\n');
-    stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| e.to_string())?;
     let mut reply = String::new();
-    BufReader::new(&stream).read_line(&mut reply).map_err(|e| e.to_string())?;
-    if reply.trim() == "ok" { Ok(()) } else { Err(reply.trim().to_owned()) }
+    BufReader::new(&stream)
+        .read_line(&mut reply)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(reply.trim())
+        .map_err(|error| format!("The app returned an invalid reply: {error}"))
 }
 
 /// A title as the agent gave it, on one line and not too long.
@@ -178,6 +255,49 @@ fn describe() -> Value {
     })
 }
 
+fn describe_prototypes() -> [Value; 2] {
+    [
+        json!({
+            "name": PROTOTYPE_CREATE_TOOL,
+            "description": "Create and open a local prototype canvas for this thread's active project worktree. Use this before building a real app when the user asks for a proposed UX, mockup, screen flow, or pre-app concept. It creates only .chat/canvases/<name>/ with HTML screens and shared CSS; use synthetic roles/accounts for auth states and do not build real sign-in or collect credentials.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "Short canvas name, e.g. 'Team inbox'."},
+                "platform": {"type": "string", "enum": ["mobile", "web"], "description": "The intended canvas frame."}
+            }, "required": ["name", "platform"]}
+        }),
+        json!({
+            "name": PROTOTYPE_OPEN_TOOL,
+            "description": "Open an existing local prototype canvas in this thread's active project worktree. Use this when the user asks to continue or review a prototype that already exists; pass its canvas folder or display name, not a filesystem path.",
+            "inputSchema": {"type": "object", "properties": {
+                "canvas": {"type": "string", "description": "Existing canvas folder or display name."}
+            }, "required": ["canvas"]}
+        }),
+    ]
+}
+
+fn prototype_call(name: &str, args: &Value) -> Result<PrototypeCall, String> {
+    let text = |key: &str| {
+        args[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    match name {
+        PROTOTYPE_CREATE_TOOL => match (text("name"), text("platform")) {
+            (Some(name), Some(platform)) if matches!(platform.as_str(), "mobile" | "web") => {
+                Ok(PrototypeCall::Create { name, platform })
+            }
+            (None, _) => Err("`name` is required.".into()),
+            _ => Err("`platform` must be `mobile` or `web`.".into()),
+        },
+        PROTOTYPE_OPEN_TOOL => text("canvas")
+            .map(|canvas| PrototypeCall::Open { canvas })
+            .ok_or_else(|| "`canvas` is required.".into()),
+        _ => Err(format!("Unknown tool {name}.")),
+    }
+}
+
 /// Answer one JSON-RPC message; `None` for notifications.
 fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) -> Option<Value> {
     let id = message.get("id")?.clone();
@@ -193,14 +313,32 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             let mut tools = vec![describe_title()];
             if !folders.is_empty() {
                 tools.push(describe());
+                tools.extend(describe_prototypes());
             }
             json!({"tools": tools})
+        }
+        "tools/call"
+            if matches!(
+                message["params"]["name"].as_str(),
+                Some(PROTOTYPE_CREATE_TOOL | PROTOTYPE_OPEN_TOOL)
+            ) =>
+        {
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            let outcome = prototype_call(name, &message["params"]["arguments"])
+                .and_then(|call| send(socket, &Message::Prototype { thread, call }));
+            tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == TITLE_TOOL => {
             let outcome = match message["params"]["arguments"]["title"].as_str() {
                 None => Err("`title` is required.".to_owned()),
                 Some(title) => clean_title(title).and_then(|title| {
-                    send(socket, &Message::Title { thread, title: title.clone() })?;
+                    send(
+                        socket,
+                        &Message::Title {
+                            thread,
+                            title: title.clone(),
+                        },
+                    )?;
                     Ok(format!("Renamed this thread to {title:?}."))
                 }),
             };
@@ -210,18 +348,31 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             let args = &message["params"]["arguments"];
             let outcome = match args["worktree"].as_str() {
                 None => Err("`worktree` is required.".to_owned()),
-                Some(worktree) => resolve(folders, args["folder"].as_str(), worktree).and_then(|mut report| {
-                    report.thread = thread;
-                    send(socket, &Message::Worktree(report.clone()))?;
-                    Ok(match &report.worktree {
-                        Some(w) => format!("Recorded: {} is being worked on in {}.", report.folder.display(), w.display()),
-                        None => format!("Recorded: back to working in {} itself.", report.folder.display()),
+                Some(worktree) => {
+                    resolve(folders, args["folder"].as_str(), worktree).and_then(|mut report| {
+                        report.thread = thread;
+                        send(socket, &Message::Worktree(report.clone()))?;
+                        Ok(match &report.worktree {
+                            Some(w) => format!(
+                                "Recorded: {} is being worked on in {}.",
+                                report.folder.display(),
+                                w.display()
+                            ),
+                            None => format!(
+                                "Recorded: back to working in {} itself.",
+                                report.folder.display()
+                            ),
+                        })
                     })
-                }),
+                }
             };
             tool_result(outcome)
         }
-        _ => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Unknown method {method}")}})),
+        _ => {
+            return Some(
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Unknown method {method}")}}),
+            );
+        }
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
@@ -236,7 +387,8 @@ fn tool_result(outcome: Result<String, String>) -> Value {
 
 /// Run as the tool server: `FLAG socket thread folder…`, MCP over stdio.
 pub fn serve(args: &[String]) {
-    let (Some(socket), Some(thread)) = (args.first(), args.get(1).and_then(|t| t.parse().ok())) else {
+    let (Some(socket), Some(thread)) = (args.first(), args.get(1).and_then(|t| t.parse().ok()))
+    else {
         eprintln!("usage: chat {FLAG} <socket> <thread> <folder>…");
         std::process::exit(2);
     };
@@ -244,7 +396,9 @@ pub fn serve(args: &[String]) {
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if let Some(reply) = handle(&message, Path::new(socket), thread, &folders) {
             let _ = writeln!(out, "{reply}");
             let _ = out.flush();
@@ -268,10 +422,30 @@ mod tests {
         let main = root.join("main");
         for args in [
             &["init", "-q"][..],
-            &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "x"],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
             &["worktree", "add", "-q", "-b", "side", "../side"],
         ] {
-            assert!(Command::new("git").arg("-C").arg(&main).args(args).status().unwrap().success());
+            assert!(
+                Command::new("git")
+                    .arg("-c")
+                    .arg("core.hooksPath=/dev/null")
+                    .arg("-C")
+                    .arg(&main)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         std::fs::canonicalize(root).unwrap()
     }
@@ -282,7 +456,10 @@ mod tests {
         let folders = vec![root.join("main")];
         let side = root.join("side");
         let report = resolve(&folders, None, side.to_str().unwrap()).unwrap();
-        assert_eq!((report.folder, report.worktree), (root.join("main"), Some(side.clone())));
+        assert_eq!(
+            (report.folder, report.worktree),
+            (root.join("main"), Some(side.clone()))
+        );
         // The folder itself clears the report.
         let report = resolve(&folders, None, root.join("main").to_str().unwrap()).unwrap();
         assert_eq!(report.worktree, None);
@@ -296,11 +473,39 @@ mod tests {
         let folders = vec![PathBuf::from("/nope")];
         let init = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), Path::new("/nope"), 1, &folders).is_none());
-        let list = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), Path::new("/nope"), 1, &folders).unwrap();
-        let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
-        assert_eq!(names, [TITLE_TOOL, TOOL]);
-        let bare = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), Path::new("/nope"), 1, &[]).unwrap();
+        assert!(
+            handle(
+                &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                Path::new("/nope"),
+                1,
+                &folders
+            )
+            .is_none()
+        );
+        let list = handle(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            Path::new("/nope"),
+            1,
+            &folders,
+        )
+        .unwrap();
+        let names: Vec<_> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            [TITLE_TOOL, TOOL, PROTOTYPE_CREATE_TOOL, PROTOTYPE_OPEN_TOOL]
+        );
+        let bare = handle(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            Path::new("/nope"),
+            1,
+            &[],
+        )
+        .unwrap();
         assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 1);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": TOOL, "arguments": {}}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(call["result"]["isError"], true);
@@ -309,8 +514,39 @@ mod tests {
     }
 
     #[test]
+    fn restricts_prototype_calls_to_names_and_platforms() {
+        assert_eq!(
+            prototype_call(
+                PROTOTYPE_CREATE_TOOL,
+                &json!({"name": "Roster", "platform": "web"})
+            ),
+            Ok(PrototypeCall::Create {
+                name: "Roster".into(),
+                platform: "web".into()
+            })
+        );
+        assert!(
+            prototype_call(
+                PROTOTYPE_CREATE_TOOL,
+                &json!({"name": "Roster", "platform": "desktop"})
+            )
+            .is_err()
+        );
+        assert!(prototype_call(PROTOTYPE_OPEN_TOOL, &json!({"canvas": "  "})).is_err());
+        assert_eq!(
+            prototype_call(PROTOTYPE_OPEN_TOOL, &json!({"canvas": "roster"})),
+            Ok(PrototypeCall::Open {
+                canvas: "roster".into()
+            })
+        );
+    }
+
+    #[test]
     fn cleans_titles() {
-        assert_eq!(clean_title("  ENG-1166:\n Highlight  memo ").unwrap(), "ENG-1166: Highlight memo");
+        assert_eq!(
+            clean_title("  ENG-1166:\n Highlight  memo ").unwrap(),
+            "ENG-1166: Highlight memo"
+        );
         assert!(clean_title(" \n ").is_err());
         let long = clean_title(&"a".repeat(200)).unwrap();
         assert_eq!(long.chars().count(), TITLE_LIMIT + 1);

@@ -170,6 +170,10 @@ def turn(rid, session, prompt, cwd):
             for i, p in enumerate(plan)
         ]})
 
+    if prompt == "Summarize the greeting.":
+        say(session, "agent_message_chunk", "The greeting prints hello.")
+        return finish(rid, session)
+
     if "question" in prompt.lower() and client["forms"]:
         # Asked the way the Claude adapter forwards AskUserQuestion: one pick-one
         # question and its free-text "Other" companion.

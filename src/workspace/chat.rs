@@ -16,6 +16,7 @@ use std::{
 
 /// The transcript and composer share one readable column.
 const COLUMN: f32 = 760.;
+const CHAT_DROP: &str = "chat-file-drop";
 /// How much of a tool's output an opened tool call shows: the end, where results are.
 const TOOL_OUTPUT_LINES: usize = 200;
 use super::mentions::{ID_MARKER as FILE_ID_MARKER, MARKER as FILE_MARKER};
@@ -1643,19 +1644,24 @@ impl Workspace {
             260.,
             None,
             |s, weak, _| {
-                // An agent's session holds the conversation, so a thread stays with the one it started on.
                 let started = s.current_thread().is_some_and(|t| !t.blocks.is_empty());
                 let current = s.current_thread().map(|t| t.agent);
-                let mut entries = vec![Entry::Label(if started { "Agent · fixed once a thread starts" } else { "Agent" }.into())];
+                let can_hand_off = s.current_thread().is_some_and(Thread::can_hand_off);
+                let label = match (started, can_hand_off) {
+                    (true, true) => "Hand off to",
+                    (true, false) => "Handoff available between turns",
+                    (false, _) => "Agent",
+                };
+                let mut entries = vec![Entry::Label(label.into())];
                 for (i, spec) in s.settings.agents.iter().enumerate() {
                     let weak = weak.clone();
                     let signed_out = s.agent_auth(i) == crate::agent::AuthStatus::SignedOut;
                     let mut item = Item::new(spec.name.clone())
                         .icon(super::chrome::agent_glyph(Some(spec)))
                         .checked(current == Some(i))
-                        .disabled(signed_out || (started && current != Some(i)))
-                        .on_click(move |_, cx| {
-                            let _ = weak.update(cx, |s, cx| s.set_agent(i, cx));
+                        .disabled(signed_out || (started && (current == Some(i) || !can_hand_off)))
+                        .on_click(move |window, cx| {
+                            let _ = weak.update(cx, |s, cx| s.request_agent_switch(i, window, cx));
                         });
                     if signed_out {
                         item = item.detail("Not signed in");
@@ -1860,10 +1866,9 @@ impl Workspace {
             })
             .bg(rgb(colors.panel))
             .shadow_md()
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(colors.blue_tint)).border_color(rgb(colors.blue)))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
-                s.insert_dropped_paths(paths.paths(), window, cx);
-            }))
+            .group_drag_over::<ExternalPaths>(CHAT_DROP, move |s| {
+                s.bg(rgb(colors.blue_tint)).border_color(rgb(colors.blue))
+            })
             // Ahead of the input's own paste, which only knows text.
             .capture_action(cx.listener(|s, _: &gpui_component::input::Paste, window, cx| {
                 if s.paste_image(window, cx) {
@@ -2233,6 +2238,13 @@ impl Workspace {
                         .into_any_element(),
                     Block::SignIn { agent, command } => self
                         .sign_in_block(colors, thread.id, index, agent, command.as_deref())
+                        .into_any_element(),
+                    Block::Handoff { from, to, .. } => row()
+                        .py(px(6.))
+                        .gap_2()
+                        .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
+                        .child(meta(colors, format!("Handed off from {from} to {to}")))
+                        .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
                         .into_any_element(),
                 };
                 if let Some(footer) = footer
@@ -2621,7 +2633,13 @@ impl Workspace {
                 )
         });
         col()
+            .id(CHAT_DROP)
+            .group(CHAT_DROP)
             .size_full()
+            .debug_selector(|| CHAT_DROP.into())
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
+                s.insert_dropped_paths(paths.paths(), window, cx);
+            }))
             .child(div().relative().flex_1().min_h_0().child(transcript).children(prompt_rail).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
