@@ -5,6 +5,7 @@ use crate::{
     agent::Step,
     icons::Glyph,
     model::{ContextAudit, DepletionKind, ThreadAnalytics, TimelinePoint},
+    settings::SkillProfile,
 };
 use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
@@ -95,12 +96,304 @@ fn compact_duration(ms: u64) -> String {
 }
 
 impl Workspace {
+    pub(super) fn codebase_index_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.codebase_indexer_on() {
+            return None;
+        }
+        let root = self.current_project().path.as_deref()?;
+        let report = crate::codebase_index::cached_evaluate_project(root);
+        let colors = palette(cx);
+        let card_bg = blend(colors.background, colors.panel, 0.45);
+
+        let drift_pct = report.drift_pct;
+        let threshold = report.reindex_threshold;
+        let changed_count = report.changed_files;
+
+        let body = match report.verdict {
+            crate::codebase_index::IndexVerdict::Skip => return None,
+            crate::codebase_index::IndexVerdict::Fresh { docs_count } => {
+                let warming = drift_pct >= 55;
+                let bar_color = if warming { colors.amber } else { colors.green };
+                let tip = if changed_count == 0 {
+                    format!(
+                        "{docs_count} index docs fresh (0/{threshold} files changed) · reaches 100% when re-index is needed"
+                    )
+                } else {
+                    format!(
+                        "{changed_count} of {threshold} source files changed ({drift_pct}% drift) · agent verifies changed files on disk; re-index needed at 100%"
+                    )
+                };
+                let fill_ratio = (drift_pct as f32 / 100.).clamp(0., 1.);
+                col()
+                    .id("codebase-index-status")
+                    .debug_selector(|| "codebase-index-fresh".into())
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(5.))
+                    .rounded(px(8.))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(bar_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text))
+                                    .child(format!("Codebase indexed · {docs_count} docs")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_ui(10.)))
+                                    .text_color(rgb(if warming { colors.amber } else { colors.muted }))
+                                    .child(format!("{drift_pct}%")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgb(colors.hover))
+                            .overflow_hidden()
+                            .when(fill_ratio > 0., |track| {
+                                track.child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fill_ratio))
+                                        .rounded_full()
+                                        .bg(rgb(bar_color)),
+                                )
+                            }),
+                    )
+            }
+            crate::codebase_index::IndexVerdict::Stale {
+                docs_count,
+                changed_files,
+            } => {
+                let tip = format!(
+                    "{changed_files} source files changed (100% of {threshold}-file drift budget) · {docs_count} stale docs paused until re-indexed to prevent hallucinations"
+                );
+                col()
+                    .id("codebase-index-status")
+                    .debug_selector(|| "codebase-index-stale".into())
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(rgb(colors.amber_tint))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(6.))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(colors.amber)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.amber))
+                                            .child("Needs re-index · 100%"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("codebase-index-action")
+                                    .debug_selector(|| "codebase-index-action".into())
+                                    .flex_shrink_0()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.panel))
+                                    .border_1()
+                                    .border_color(rgb(colors.border))
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.amber))
+                                    .hover(|h| h.bg(rgb(colors.hover)))
+                                    .on_click(
+                                        cx.listener(|s, _, window, cx| s.update_codebase_index(window, cx)),
+                                    )
+                                    .child("Re-index"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgb(colors.hover))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(rgb(colors.amber)),
+                            ),
+                    )
+            }
+            crate::codebase_index::IndexVerdict::Eligible { supplement } => {
+                let files = report.stats.source_files;
+                let files_label = if files == 1 {
+                    "1 source file".to_string()
+                } else {
+                    format!("{files} source files")
+                };
+                let btn_label = if supplement {
+                    "Supplement Index"
+                } else {
+                    "Index Codebase"
+                };
+                row()
+                    .id("codebase-index-status")
+                    .debug_selector(|| "codebase-index-eligible".into())
+                    .px(px(9.))
+                    .py(px(6.))
+                    .gap(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(8.))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                icon(Glyph::FileCode)
+                                    .size(px(12.))
+                                    .text_color(rgb(colors.muted)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child(files_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("codebase-index-action")
+                            .debug_selector(|| "codebase-index-action".into())
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(rgb(colors.hover))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .hover(|h| h.bg(rgb(colors.selected)))
+                            .on_click(
+                                cx.listener(|s, _, window, cx| s.index_codebase(window, cx)),
+                            )
+                            .child(btn_label),
+                    )
+            }
+        };
+
+        Some(col().px_3().pt_2().pb_1().child(body))
+    }
+
     fn toggle_skill_for_future(&mut self, path: &Path, disabled: bool, cx: &mut Context<Self>) {
         self.reset_skill_measurement();
         if let Err(error) = self.set_skill_disabled_for_future(path, disabled, cx)
             && let Some(thread) = self.current_thread_mut()
         {
             thread.notice(error);
+        }
+        cx.notify();
+    }
+
+    fn apply_skill_profile_preset(&mut self, profile: SkillProfile, cx: &mut Context<Self>) {
+        let Some(project_path) = self.current_project().path.clone() else {
+            return;
+        };
+        let agent_name = self
+            .current_thread()
+            .and_then(|t| self.settings.agents.get(t.agent))
+            .map_or("", |a| a.name.as_str())
+            .to_string();
+        let available: Vec<(PathBuf, String, String)> = self
+            .skills
+            .get(&Some(project_path.clone()))
+            .into_iter()
+            .flatten()
+            .filter(|s| crate::model::scope_matches_agent(s.scope, &agent_name))
+            .map(|s| (s.path.clone(), s.name.clone(), s.description.clone()))
+            .collect();
+
+        self.reset_skill_measurement();
+        let before_settings = self.settings.project_disabled_skills.clone();
+        self.settings
+            .apply_skill_profile(&project_path, &available, profile);
+        let updated_disabled = self.settings.disabled_skills_for(&project_path);
+        let before_thread = self
+            .current_thread()
+            .filter(|t| t.is_blank())
+            .map(|t| t.disabled_skills.clone());
+        if let Some(thread) = self.current_thread_mut()
+            && thread.is_blank()
+        {
+            thread.disabled_skills = updated_disabled;
+        }
+        if let Err(error) = self.settings.save() {
+            self.settings.project_disabled_skills = before_settings;
+            if let Some(prev) = before_thread
+                && let Some(thread) = self.current_thread_mut()
+            {
+                thread.disabled_skills = prev;
+            }
+            if let Some(thread) = self.current_thread_mut() {
+                thread.notice(format!("Couldn't save the skill profile: {error}"));
+            }
         }
         cx.notify();
     }
@@ -830,6 +1123,7 @@ impl Workspace {
             );
         }
         let folders = self.folders_section(cx);
+        let codebase_index = self.codebase_index_row(cx);
         col()
             .pb_3()
             .children(folders)
@@ -837,6 +1131,7 @@ impl Workspace {
                 s.child(col().px_3().pt_3().pb_2().child(meter))
             })
             .when(has_breakdown, |s| s.child(breakdown_strip))
+            .children(codebase_index)
             .when(!thread.plan.is_empty(), |s| {
                 let total = thread.plan.len();
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
@@ -982,6 +1277,37 @@ impl Workspace {
             );
         }
 
+        let highlight_compact =
+            audit.window_size > 0 && audit.used_tokens.saturating_mul(2) >= audit.window_size;
+        let mut unloaded_skills_count = 0usize;
+        let mut passive_skill_tokens = 0u64;
+        for skill in &audit.available_skills {
+            if !audit
+                .loaded_skills
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case(&skill.name))
+            {
+                unloaded_skills_count += 1;
+                passive_skill_tokens += skill.frontmatter_tokens;
+            }
+        }
+        let header_usage = if audit.window_size > 0 && audit.used_tokens > 0 {
+            let pct = (audit.used_tokens as f64 / audit.window_size as f64 * 100.0).min(100.0);
+            format!(
+                "~{} / {} ({pct:.0}%)",
+                compact_tokens(audit.used_tokens),
+                compact_tokens(audit.window_size),
+            )
+        } else if audit.total_represented() > 0 {
+            format!(
+                "~{}{}",
+                compact_tokens(audit.total_represented()),
+                if audit.scaled_to_window { " est." } else { "" }
+            )
+        } else {
+            "empty".into()
+        };
+
         let breakdown_card = col()
             .px(px(10.))
             .py(px(9.))
@@ -996,16 +1322,8 @@ impl Workspace {
                         div()
                             .font_family(crate::theme::mono())
                             .text_size(px(crate::theme::scaled_ui(10.5)))
-                            .text_color(rgb(colors.muted))
-                            .child(if audit.total_represented() > 0 {
-                                format!(
-                                    "~{}{}",
-                                    compact_tokens(audit.total_represented()),
-                                    if audit.scaled_to_window { " est." } else { "" }
-                                )
-                            } else {
-                                "empty".into()
-                            }),
+                            .text_color(rgb(if highlight_compact { colors.blue } else { colors.muted }))
+                            .child(header_usage),
                     ),
             )
             .when(audit.total_represented() > 0, |s| {
@@ -1020,7 +1338,80 @@ impl Workspace {
                         .text_color(rgb(colors.quiet))
                         .child("Start a turn to measure what consumes your context window."),
                 )
-            });
+            })
+            .when(passive_skill_tokens >= 300 && unloaded_skills_count > 0, |s| {
+                s.child(
+                    row()
+                        .mt(px(8.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .gap(px(6.))
+                        .justify_between()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(rgb(colors.amber_tint))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.amber))
+                                .child(format!(
+                                    "{unloaded_skills_count} unused skills · ~{} catalog waste",
+                                    compact_tokens(passive_skill_tokens),
+                                )),
+                        )
+                        .when(project.path.is_some(), |r| {
+                            r.child(
+                                div()
+                                    .id("budget-trim-skills")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.blue))
+                                    .hover(|h| h.underline())
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.side = Side::Skills;
+                                        cx.notify();
+                                    }))
+                                    .child("Profiles →"),
+                            )
+                        }),
+                )
+            })
+            .child(
+                row()
+                    .id("compact-and-continue-btn")
+                    .debug_selector(|| "compact-and-continue-btn".into())
+                    .mt(px(8.))
+                    .justify_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(rgb(if highlight_compact { colors.blue_tint } else { colors.hover }))
+                    .border_1()
+                    .border_color(rgb(if highlight_compact { colors.blue } else { colors.border }))
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if highlight_compact { colors.blue } else { colors.text }))
+                    .hover(move |s| {
+                        if highlight_compact {
+                            s.opacity(0.9)
+                        } else {
+                            s.bg(rgb(colors.selected))
+                        }
+                    })
+                    .tooltip(|w, cx| {
+                        Tooltip::new("Compact this thread into a summary and continue in a fresh session")
+                            .build(w, cx)
+                    })
+                    .on_click(cx.listener(|s, _, window, cx| s.compact_and_continue(window, cx)))
+                    .child(icon(Glyph::Archive).size(px(12.)))
+                    .child("Compact & Continue"),
+            );
 
         // 2. Biggest Drains (top individual contributors)
         let max_drain = audit.top_contributors.iter().map(|c| c.est_tokens).max().unwrap_or(1).max(1);
@@ -1446,9 +1837,11 @@ impl Workspace {
                 ),
         );
 
+        let codebase_index = self.codebase_index_row(cx);
         col()
             .pb_3()
             .child(depletion_panel)
+            .children(codebase_index)
             .children(insights_box)
             .child(ztk_card)
             .child(history_footer)
@@ -1613,7 +2006,10 @@ impl Workspace {
                     &skill.name,
                     note,
                 )
+                .flex_1()
+                .min_w_0()
                 .id(("loaded-skill", i))
+                .debug_selector(|| "loaded-skill-row".into())
                 .when(path.is_some(), |s| {
                     s.cursor_pointer().hover(|h| h.bg(rgb(colors.hover)))
                 })
@@ -1732,7 +2128,10 @@ impl Workspace {
                     &skill.name,
                     note,
                 )
+                .flex_1()
+                .min_w_0()
                 .id(("avail-skill", i))
+                .debug_selector(|| "catalog-skill-row".into())
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(colors.hover)))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -1883,9 +2282,117 @@ impl Workspace {
             col()
         };
 
-        col()
-            .pb_3()
+        // Compact Skill Profiles preset selector (shown for project folders).
+        let profiles_row = project.path.as_ref().map(|_| {
+            let active_profile = if disabled_paths.is_empty() {
+                Some(SkillProfile::All)
+            } else {
+                SkillProfile::ALL.into_iter().skip(1).find(|profile| {
+                    audit.available_skills.iter().all(|skill| {
+                        disabled_paths.contains(&skill.path)
+                            == !profile.matches(&skill.name, &skill.description)
+                    }) && disabled_paths
+                        .iter()
+                        .all(|path| audit.available_skills.iter().any(|s| &s.path == path))
+                })
+            };
+            let enabled_count = audit
+                .available_skills
+                .iter()
+                .filter(|skill| !disabled_paths.contains(&skill.path))
+                .count();
+            let mut pills = div().flex().flex_wrap().gap(px(4.));
+            for (i, profile) in SkillProfile::ALL.into_iter().enumerate() {
+                let is_active = active_profile == Some(profile);
+                let tip = match profile {
+                    SkillProfile::All => "Enable all discovered skills for future threads",
+                    SkillProfile::Frontend => "Keep UI, design, animation, and browser skills",
+                    SkillProfile::Rust => "Keep Rust, Cargo, GPUI, perf, and debug skills",
+                    SkillProfile::Review => "Keep review, audit, security, and test skills",
+                    SkillProfile::Minimal => "Keep only core universal skills (git, test, debug, ztk)",
+                };
+                pills = pills.child(
+                    div()
+                        .id(("skill-profile", i))
+                        .debug_selector(move || {
+                            format!("skill-profile-{}", profile.label().to_lowercase())
+                        })
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgb(if is_active { colors.blue } else { colors.border }))
+                        .bg(rgb(if is_active { colors.blue_tint } else { colors.hover }))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if is_active { colors.blue } else { colors.muted }))
+                        .hover(move |s| {
+                            if is_active {
+                                s
+                            } else {
+                                s.bg(rgb(colors.selected)).text_color(rgb(colors.text))
+                            }
+                        })
+                        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.apply_skill_profile_preset(profile, cx);
+                        }))
+                        .child(profile.label()),
+                );
+            }
+            col().px_3().pt_2().pb_1().child(
+                col()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .rounded(px(9.))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        row()
+                            .justify_between()
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(11.)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(colors.text))
+                                    .child("Skill Profiles"),
+                            )
+                            .when(!audit.available_skills.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .font_family(crate::theme::mono())
+                                        .text_size(px(crate::theme::scaled_ui(10.)))
+                                        .text_color(rgb(colors.quiet))
+                                        .child(format!(
+                                            "{enabled_count}/{} enabled",
+                                            audit.available_skills.len()
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(pills),
+            )
+        });
+
+        let sticky_header = col()
+            .flex_shrink_0()
+            .pb_2()
+            .bg(rgb(colors.background))
+            .border_b_1()
+            .border_color(rgb(colors.row_border))
             .child(summary_strip)
+            .children(profiles_row);
+
+        let list = col()
+            .pb_3()
             .child(measurement)
             .child(section(
                 colors,
@@ -1894,7 +2401,29 @@ impl Workspace {
             ))
             .child(loaded_rows)
             .child(section(colors, "Available skills", Some(audit.available_skills.len())))
-            .child(catalog_rows)
+            .child(catalog_rows);
+
+        col()
+            .size_full()
+            .flex_1()
+            .min_h_0()
+            .child(sticky_header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("side-page")
+                            .debug_selector(|| "side-page".into())
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.side_scroll)
+                            .child(list),
+                    )
+                    .slim_vertical_scrollbar(&self.side_scroll),
+            )
     }
 
     /// The rows under `dir`, walking into every open folder.
@@ -2031,120 +2560,239 @@ impl Workspace {
 
     pub(super) fn side_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let has_changes = self.git_snapshot().is_some_and(|s| !s.entries.is_empty());
-        let has_loaded_skills = self.current_thread().is_some_and(|thread| {
+        let changes_count = self.git_snapshot().map_or(0, |s| s.entries.len());
+        let has_changes = changes_count > 0;
+        let (loaded_skills_count, context_pct) = self.current_thread().map_or((0, None), |thread| {
             let project = self.current_project();
             let agent_name = self.settings.agents.get(thread.agent).map_or("", |a| a.name.as_str());
             let found = self.instructions.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
             let skills = self.skills.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
-            !thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent)).loaded_skills.is_empty()
+            let audit = thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
+            let pct = (audit.window_size > 0 && audit.used_tokens > 0).then(|| {
+                ((audit.used_tokens as f64 / audit.window_size as f64) * 100.0)
+                    .min(100.0)
+                    .round() as u32
+            });
+            (audit.loaded_skills.len(), pct)
         });
+        let has_loaded_skills = loaded_skills_count > 0;
         let copied_audit = self.audit_copied_at.is_some();
-        let mut strip = row()
-            .h(px(BAR))
-            .flex_shrink_0()
-            .mx_2()
-            .mt_1()
-            .px_1()
+
+        let active_pill_bg = if colors.dark { colors.selected } else { colors.background };
+        let mut pill_track = row()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .p(px(3.))
             .gap(px(2.))
-            .rounded(px(7.))
-            .bg(rgb(colors.panel));
+            .rounded_full()
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .overflow_hidden();
+
         for (i, side) in Side::ALL.into_iter().enumerate() {
             let active = self.side == side;
-            let tip = format!("{} · ⌘ {}", side.title(), i + 1);
-            strip = strip.child(
+            let badge: Option<(String, u32, u32)> = match side {
+                Side::Changes if has_changes => {
+                    Some((changes_count.to_string(), colors.amber_tint, colors.amber))
+                }
+                Side::Skills if has_loaded_skills => {
+                    Some((loaded_skills_count.to_string(), colors.green_tint, colors.green))
+                }
+                Side::Budget | Side::Context => {
+                    context_pct.map(|pct| (format!("{pct}%"), colors.hover, colors.muted))
+                }
+                _ => None,
+            };
+            let tip = match side {
+                Side::Changes if has_changes => {
+                    format!("{} ({changes_count}) · ⌘ {}", side.title(), i + 1)
+                }
+                Side::Skills if has_loaded_skills => {
+                    format!("{} ({loaded_skills_count}) · ⌘ {}", side.title(), i + 1)
+                }
+                _ => format!("{} · ⌘ {}", side.title(), i + 1),
+            };
+            let tab = if active {
                 row()
                     .id(("side-tab", i))
-                    .relative()
-                    .w(px(30.))
+                    .debug_selector(move || format!("side-tab-{}", side.title().to_lowercase()))
                     .h(px(26.))
-                    .justify_center()
-                    .rounded(px(6.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .rounded_full()
                     .cursor_pointer()
-                    .map(|s| {
-                        if active {
-                            s.bg(rgb(colors.selected)).text_color(rgb(colors.blue))
-                        } else {
-                            s.text_color(rgb(colors.muted))
-                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                        }
-                    })
-                    .child(icon(side_glyph(side)).size(px(14.5)))
-                    .when(side == Side::Changes && has_changes, |s| {
-                        // The repository has staged or unstaged changes.
-                        s.child(div().absolute().top(px(6.)).right(px(5.)).size(px(5.)).rounded_full().bg(rgb(colors.amber)))
-                    })
-                    .when(side == Side::Skills && has_loaded_skills, |s| {
-                        // At least one skill is actively loaded in this thread.
-                        s.child(div().absolute().top(px(6.)).right(px(5.)).size(px(5.)).rounded_full().bg(rgb(colors.green)))
+                    .bg(rgb(active_pill_bg))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .shadow_sm()
+                    .child(
+                        icon(side_glyph(side))
+                            .size(px(13.5))
+                            .flex_shrink_0()
+                            .text_color(rgb(colors.blue)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .child(side.title()),
+                    )
+                    .when_some(badge, |s, (text, bg, fg)| {
+                        s.child(
+                            row()
+                                .h(px(16.))
+                                .px(px(5.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgb(bg))
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(9.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(fg))
+                                .child(text),
+                        )
                     })
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.side = side;
                         cx.notify();
-                    })),
-            );
+                    }))
+            } else {
+                row()
+                    .id(("side-tab", i))
+                    .debug_selector(move || format!("side-tab-{}", side.title().to_lowercase()))
+                    .relative()
+                    .size(px(26.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(rgb(colors.muted))
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .child(icon(side_glyph(side)).size(px(14.)))
+                    .when(side == Side::Changes && has_changes, |s| {
+                        // The repository has staged or unstaged changes.
+                        s.child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgb(colors.amber)),
+                        )
+                    })
+                    .when(side == Side::Skills && has_loaded_skills, |s| {
+                        // At least one skill is actively loaded in this thread.
+                        s.child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgb(colors.green)),
+                        )
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.side = side;
+                        cx.notify();
+                    }))
+            };
+            pill_track = pill_track.child(tab);
         }
-        strip = strip.child(
-            row()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pl_2()
-                .pr_1()
-                .child(label(colors, self.side.title()).flex_1().truncate())
-                .when(
-                    (self.side == Side::Context || self.side == Side::Budget) && self.current_thread().is_some(),
-                    |s| {
-                        s.child(
-                            compact_icon_button(
-                                colors,
-                                "copy-context-audit",
-                                if copied_audit { IconName::Check } else { IconName::Copy },
-                                if copied_audit { "Copied audit report" } else { "Copy context & skills audit report" },
-                            )
-                            .on_click(cx.listener(|s, _, _, cx| s.copy_context_audit(cx))),
-                        )
-                    },
+
+        let action_slot = if (self.side == Side::Context || self.side == Side::Budget)
+            && self.current_thread().is_some()
+        {
+            Some(
+                compact_icon_button(
+                    colors,
+                    "copy-context-audit",
+                    if copied_audit { IconName::Check } else { IconName::Copy },
+                    if copied_audit { "Copied audit report" } else { "Copy context & skills audit report" },
                 )
-                .when(
-                    self.side == Side::Files && !self.current_project().roots().is_empty(),
-                    |s| {
-                        s.child(
-                            compact_icon_button(
-                                colors,
-                                "find-in-files",
-                                IconName::Search,
-                                "Go to file · ⌘ ⇧ O",
-                            )
-                            .on_click(cx.listener(|s, _, window, cx| s.open_file_find(window, cx))),
-                        )
-                    },
-                ),
-        );
+                .on_click(cx.listener(|s, _, _, cx| s.copy_context_audit(cx)))
+                .into_any_element(),
+            )
+        } else if self.side == Side::Files && !self.current_project().roots().is_empty() {
+            Some(
+                compact_icon_button(
+                    colors,
+                    "find-in-files",
+                    IconName::Search,
+                    "Go to file · ⌘ ⇧ O",
+                )
+                .on_click(cx.listener(|s, _, window, cx| s.open_file_find(window, cx)))
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let strip = row()
+            .flex_shrink_0()
+            .px_2()
+            .py(px(7.))
+            .gap(px(6.))
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(colors.row_border))
+            .child(pill_track)
+            .child(
+                row()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .children(action_slot),
+            );
         let finding = self.side == Side::Files && self.file_find_open;
-        // Changes owns its own scroll region. Context, Files, Budget, and Skills
-        // share this panel's page scroll and the file-finder replacement view.
+        // Changes and Skills own their own scroll regions (Skills keeps its
+        // summary and profile bar sticky). Context, Files, and Budget share this
+        // panel's page scroll and the file-finder replacement view.
         let body = if self.side == Side::Changes {
             self.changes_page(cx).into_any_element()
+        } else if self.side == Side::Skills {
+            self.skills_page(cx).into_any_element()
         } else if finding && !self.file_find.read(cx).value().trim().is_empty() {
             self.file_results(cx)
         } else {
             let page = match self.side {
                 Side::Context => self.context_page(cx),
-                Side::Changes => unreachable!("Changes has its own scroll region"),
+                Side::Changes | Side::Skills => unreachable!("handled above"),
                 Side::Files => self.files_page(cx),
                 Side::Budget => self.budget_page(cx),
-                Side::Skills => self.skills_page(cx),
             };
             div()
                 .relative()
+                .size_full()
                 .flex_1()
                 .min_h_0()
                 .child(div().id("side-page").size_full().overflow_y_scroll().track_scroll(&self.side_scroll).child(page))
                 .slim_vertical_scrollbar(&self.side_scroll)
                 .into_any_element()
         };
+        let animated_body = crate::motion::entrance_fill(
+            ("side-body", self.side as usize),
+            true,
+            crate::motion::Surface::TabSwitch,
+            body,
+        );
         div()
             .size_full()
             .p(px(6.))
@@ -2161,7 +2809,7 @@ impl Workspace {
                     .overflow_hidden()
                     .child(strip)
                     .when(finding, |s| s.child(self.file_find_box(colors, cx)))
-                    .child(body),
+                    .child(col().flex_1().min_h_0().child(animated_body)),
             )
             .into_any_element()
     }
