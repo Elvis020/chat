@@ -1,8 +1,11 @@
 mod agent;
 mod canvas;
+mod codebase_index;
+mod context_pack;
 mod editors;
 mod icons;
 mod git;
+mod graph;
 mod git_watch;
 mod lsp;
 mod menu;
@@ -11,7 +14,9 @@ mod model;
 mod motion;
 mod notify;
 mod pasteboard;
+mod pstack;
 mod remote;
+mod revisit;
 mod settings;
 mod stats;
 mod store;
@@ -52,6 +57,14 @@ pub fn key_bindings() -> Vec<KeyBinding> {
             Some("Composer > Input"),
         ),
         KeyBinding::new("cmd-shift-7", NumberLines, Some("Composer > Input")),
+        // Editing a queued message: Enter saves, Escape puts it back as it was.
+        KeyBinding::new("enter", SaveQueuedEdit, Some("QueueEdit > Input")),
+        KeyBinding::new("escape", CancelQueuedEdit, Some("QueueEdit > Input")),
+        KeyBinding::new(
+            "shift-enter",
+            gpui_component::input::Enter { secondary: true },
+            Some("QueueEdit > Input"),
+        ),
         KeyBinding::new("alt-shift-up", MovePointUp, Some("Composer > Input")),
         KeyBinding::new("alt-shift-down", MovePointDown, Some("Composer > Input")),
         KeyBinding::new("shift-up", SelectComposerVisualUp, Some("Composer > Input")),
