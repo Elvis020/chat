@@ -201,6 +201,7 @@ impl Workspace {
         self.popup = None;
         self.refresh_agent_auth();
         self.refresh_ztk_status();
+        self.refresh_revisit_status();
         self.prefs_search.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -921,6 +922,415 @@ impl Workspace {
             })
     }
 
+    pub(super) fn refresh_revisit_status(&mut self) {
+        self.revisit_status =
+            crate::revisit::detect(None, self.settings.revisit_ui_script.as_deref());
+    }
+
+    pub(super) fn set_revisit_ui(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.refresh_revisit_status();
+        self.settings.revisit_ui = enabled;
+        let _ = self.settings.save();
+        self.reconnect_idle_sessions(cx);
+        cx.notify();
+    }
+
+    pub(super) fn allow_git_push_pr_on(&self) -> bool {
+        self.settings.allow_git_push_pr == Some(true)
+    }
+
+    pub(super) fn set_allow_git_push_pr(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.allow_git_push_pr = enabled.then_some(true);
+        let _ = self.settings.save();
+        self.reconnect_idle_sessions(cx);
+        cx.notify();
+    }
+
+    pub(super) fn codebase_indexer_on(&self) -> bool {
+        self.settings.codebase_indexer_enabled()
+    }
+
+    pub(super) fn set_codebase_indexer(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.codebase_indexer = (!enabled).then_some(false);
+        let _ = self.settings.save();
+        self.reconnect_idle_sessions(cx);
+        cx.notify();
+    }
+
+    fn codebase_index_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let enabled = self.codebase_indexer_on();
+        let status_badge = if enabled {
+            ("Active", colors.green_tint, colors.green)
+        } else {
+            ("Off", colors.hover, colors.muted)
+        };
+        let status_pill = |label: String, bg: u32, fg: u32| {
+            row()
+                .h(px(20.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded_full()
+                .bg(rgb(bg))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(fg))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(fg)))
+                .child(label)
+        };
+        let pill = |label: &str, active: bool| {
+            let (bg, fg) = if active {
+                (colors.green_tint, colors.green)
+            } else {
+                (colors.hover, colors.muted)
+            };
+            status_pill(label.to_string(), bg, fg)
+        };
+        let (project_label, project_bg, project_fg) = match self.current_project().path.as_deref() {
+            Some(root) => {
+                let rep = crate::codebase_index::cached_evaluate_project(root);
+                match rep.verdict {
+                    crate::codebase_index::IndexVerdict::Fresh { docs_count } => (
+                        format!("Project · Indexed ({docs_count} docs · {}% drift)", rep.drift_pct),
+                        if enabled { colors.green_tint } else { colors.hover },
+                        if enabled { colors.green } else { colors.muted },
+                    ),
+                    crate::codebase_index::IndexVerdict::Stale { .. } => (
+                        "Project · Needs re-index (100%)".to_string(),
+                        if enabled { colors.amber_tint } else { colors.hover },
+                        if enabled { colors.amber } else { colors.muted },
+                    ),
+                    crate::codebase_index::IndexVerdict::Eligible { .. } => (
+                        "Project · Eligible".to_string(),
+                        if enabled { colors.green_tint } else { colors.hover },
+                        if enabled { colors.green } else { colors.muted },
+                    ),
+                    crate::codebase_index::IndexVerdict::Skip => (
+                        "Project · Skipped (small repo)".to_string(),
+                        colors.hover,
+                        colors.muted,
+                    ),
+                }
+            }
+            None => ("Project · None".to_string(), colors.hover, colors.muted),
+        };
+
+        col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .px_4()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(if enabled { colors.green_tint } else { colors.hover }))
+                            .child(
+                                icon(crate::icons::Glyph::FileCode)
+                                    .size(px(15.))
+                                    .text_color(rgb(if enabled { colors.green } else { colors.muted })),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(14.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("Codebase indexer"),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(19.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(status_badge.1))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(status_badge.2))
+                                            .child(status_badge.0),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Evaluate large repositories locally and inject compact guidance when .codebase-indexer/docs/ exists."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "pref-codebase-indexer".into())
+                            .child(
+                                Switch::new("pref-codebase-indexer")
+                                    .checked(enabled)
+                                    .on_click(cx.listener(|s, checked: &bool, _, cx| {
+                                        s.set_codebase_indexer(*checked, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(pill("Native Rust engine", enabled))
+                    .child(pill("Auto-eligibility gate", enabled))
+                    .child(status_pill(project_label, project_bg, project_fg)),
+            )
+    }
+
+    fn git_pr_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let enabled = self.allow_git_push_pr_on();
+        let status_badge = if enabled {
+            ("Active", colors.green_tint, colors.green)
+        } else {
+            ("Off", colors.hover, colors.muted)
+        };
+        let pill = |label: &str, active: bool| {
+            let (bg, fg) = if active {
+                (colors.green_tint, colors.green)
+            } else {
+                (colors.hover, colors.muted)
+            };
+            row()
+                .h(px(20.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded_full()
+                .bg(rgb(bg))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(fg))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(fg)))
+                .child(label.to_string())
+        };
+
+        col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .px_4()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(if enabled { colors.green_tint } else { colors.hover }))
+                            .child(
+                                icon(crate::icons::Glyph::Branch)
+                                    .size(px(15.))
+                                    .text_color(rgb(if enabled { colors.green } else { colors.muted })),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(14.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("Allow git push and PRs"),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(19.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(status_badge.1))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(status_badge.2))
+                                            .child(status_badge.0),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Override global AGENTS.md and CLAUDE.md bans so threads in Chat can run git commit, git push, and gh pr commands when you ask."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "pref-git-push-pr".into())
+                            .child(
+                                Switch::new("pref-git-push-pr")
+                                    .checked(enabled)
+                                    .on_click(cx.listener(|s, checked: &bool, _, cx| {
+                                        s.set_allow_git_push_pr(*checked, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(pill("Codex · developer_instructions override", enabled))
+                    .child(pill("Claude · systemPrompt.append override", enabled))
+                    .child(pill("Only when explicitly requested", enabled)),
+            )
+    }
+
+    fn revisit_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let available = self.revisit_status.available();
+        let enabled = self.settings.revisit_ui && available;
+        let status_badge = if available {
+            ("Ready", colors.green_tint, colors.green)
+        } else {
+            ("Not found", colors.amber_tint, colors.amber)
+        };
+        let pill = |label: &str, active: bool| {
+            let (bg, fg) = if active {
+                (colors.green_tint, colors.green)
+            } else {
+                (colors.hover, colors.muted)
+            };
+            row()
+                .h(px(20.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded_full()
+                .bg(rgb(bg))
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(fg))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(fg)))
+                .child(label.to_string())
+        };
+        let path_note = if let Some(script) = &self.revisit_status.script {
+            if self.revisit_status.database.is_some() {
+                script.to_string_lossy().into_owned()
+            } else {
+                format!("Missing data/library.sqlite3 beside {}", script.display())
+            }
+        } else if let Some(custom) = &self.settings.revisit_ui_script {
+            format!("Script not found at {}", custom.display())
+        } else if let Some(default_path) = crate::revisit::default_script_path() {
+            format!("Expected {}", default_path.display())
+        } else {
+            "Set revisit_ui_script in settings.json".to_string()
+        };
+
+        col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .px_4()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(if enabled { colors.green_tint } else { colors.hover }))
+                            .child(
+                                icon(IconName::Palette)
+                                    .size(px(15.))
+                                    .text_color(rgb(if enabled { colors.green } else { colors.muted })),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(14.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("Revisit UI Library"),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(19.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(status_badge.1))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(status_badge.2))
+                                            .child(status_badge.0),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child("Attach the local revisit-ui MCP server and design rule to new Claude Code and Codex threads."),
+                            ),
+                    )
+                    .child(
+                        Switch::new("pref-revisit-ui")
+                            .checked(self.settings.revisit_ui)
+                            .disabled(!available)
+                            .on_click(cx.listener(|s, checked: &bool, _, cx| {
+                                s.set_revisit_ui(*checked, cx);
+                            })),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(pill("Claude · MCP + prompt rule", enabled))
+                    .child(pill("Codex · MCP + developer rule", enabled))
+                    .child(pill("Antigravity · Native MCP + rule", available))
+                    .child(pill("Skill · revisit-ui", self.revisit_status.skill_installed)),
+            )
+            .child(
+                div()
+                    .font_family(mono())
+                    .text_size(px(crate::theme::scaled_mono(11.)))
+                    .text_color(rgb(colors.muted))
+                    .child(path_note),
+            )
+    }
+
     fn agents_page(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
         let can_remove = self.settings.agents.len() > 1;
         let list = col()
@@ -1052,8 +1462,14 @@ impl Workspace {
                             .text_color(rgb(colors.quiet)),
                     ),
             )
+            .child(card_section_header(colors, "Git & pull requests"))
+            .child(self.git_pr_section(colors, cx))
             .child(card_section_header(colors, "Shell compression (ztk)"))
             .child(self.ztk_section(colors, cx))
+            .child(card_section_header(colors, "Design references (Revisit UI)"))
+            .child(self.revisit_section(colors, cx))
+            .child(card_section_header(colors, "Codebase index"))
+            .child(self.codebase_index_section(colors, cx))
     }
 
     fn apply_indentation(&mut self) {
@@ -1117,7 +1533,7 @@ impl Workspace {
     }
 
     pub(super) fn set_missions(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.missions = (!on).then_some(false);
+        self.settings.missions = on.then_some(true);
         let _ = self.settings.save();
         if !on {
             self.close_mission(cx);
@@ -1130,6 +1546,46 @@ impl Workspace {
         row().child(Switch::new("missions").checked(self.missions_on()).on_click(move |on, _, cx| {
             let on = *on;
             let _ = this.update(cx, |s, cx| s.set_missions(on, cx));
+        }))
+    }
+
+    pub(super) fn snow_on(&self) -> bool {
+        self.settings.snow == Some(true)
+    }
+
+    pub(super) fn set_snow(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.snow = on.then_some(true);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub(super) fn auto_handoff_on(&self) -> bool {
+        self.settings.auto_handoff_enabled()
+    }
+
+    pub(super) fn set_auto_handoff(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.auto_handoff = (!on).then_some(false);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn auto_handoff_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        row().child(Switch::new("auto-handoff").checked(self.auto_handoff_on()).on_click(move |on, _, cx| {
+            let on = *on;
+            let _ = this.update(cx, |s, cx| s.set_auto_handoff(on, cx));
+        }))
+    }
+
+    pub(super) fn toggle_snow(&mut self, cx: &mut Context<Self>) {
+        self.set_snow(!self.snow_on(), cx);
+    }
+
+    fn snow_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        row().child(Switch::new("snow").checked(self.snow_on()).on_click(move |on, _, cx| {
+            let on = *on;
+            let _ = this.update(cx, |s, cx| s.set_snow(on, cx));
         }))
     }
 
@@ -1308,6 +1764,13 @@ impl Workspace {
             ),
             row(
                 Appearance,
+                "Theme",
+                "Snow",
+                "Gentle snowfall across the chat pane with a frosted drift along the composer.",
+                self.snow_switch(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
                 "Fonts",
                 "Interface font",
                 "Everything outside code: the transcript, menus, tabs and panels.",
@@ -1366,8 +1829,15 @@ impl Workspace {
                 Chat,
                 "Notifications",
                 "Notify when a thread needs you",
-                "A system notification when a turn finishes or the agent asks a question while its thread isn't on screen or Chat isn't in front. Click one to open the thread.",
+                "A system notification when a turn finishes or the agent needs permission or clarification. Click one to open the thread.",
                 self.notifications_switch(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Context",
+                "Auto-handoff at context limit",
+                "Hands off to a fresh thread with a compact digest at 250K tokens or 75% of the context window, whichever comes first.",
+                self.auto_handoff_switch(cx).into_any_element(),
             ),
             row(
                 Chat,
