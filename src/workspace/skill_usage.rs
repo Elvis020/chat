@@ -394,6 +394,7 @@ impl Workspace {
                             ztk_compression: key.ztk,
                             disabled_skills,
                             measurement_read_only: true,
+                            ..Default::default()
                         },
                     );
                     let driver = executor.spawn(run);

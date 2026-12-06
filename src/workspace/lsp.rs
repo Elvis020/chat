@@ -119,6 +119,8 @@ impl Look {
 fn source_path(source: &LineSource) -> &Path {
     match source {
         LineSource::File(path) | LineSource::Diff(path) | LineSource::GitDiff(path, _) => path,
+        // Commit blobs are immutable snapshots, not files managed by the LSP.
+        LineSource::Commit(_, _, path) => path,
     }
 }
 
@@ -127,6 +129,7 @@ fn tab_of(source: &LineSource) -> TabKind {
         LineSource::File(path) => TabKind::File(path.clone()),
         LineSource::Diff(path) => TabKind::Diff(path.clone()),
         LineSource::GitDiff(path, staged) => TabKind::GitDiff(path.clone(), *staged),
+        LineSource::Commit(root, ..) => TabKind::Commits(root.clone()),
     }
 }
 
@@ -552,7 +555,7 @@ impl Workspace {
                 let Some(Ok(file)) = self.files.get(path) else { return None };
                 (file.text == doc).then_some(row)?
             }
-            LineSource::Diff(_) | LineSource::GitDiff(..) => {
+            LineSource::Diff(_) | LineSource::GitDiff(..) | LineSource::Commit(..) => {
                 let (old, new) = self.diff_sides(source)?;
                 let shown_line = diff_lines(&old, &new).into_iter().nth(row)?;
                 let n = shown_line.new.filter(|_| shown_line.kind != LineKind::Del)?;

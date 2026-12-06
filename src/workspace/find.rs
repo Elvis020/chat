@@ -283,7 +283,7 @@ impl Workspace {
     // ── Files by name ───────────────────────────────────────────────────────
 
     pub(super) fn open_file_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_side_open_from_click(true, false, cx);
+        self.set_side_open(true, true, cx);
         self.side = Side::Files;
         self.file_find_open = true;
         self.file_find_selected = 0;
@@ -393,6 +393,7 @@ impl Workspace {
         }
         div()
             .relative()
+            .size_full()
             .flex_1()
             .min_h_0()
             .child(div().id("found-files").size_full().overflow_y_scroll().track_scroll(&self.file_find_scroll).child(list))

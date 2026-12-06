@@ -69,7 +69,7 @@ impl MissionUi {
 
 impl Workspace {
     pub(super) fn missions_on(&self) -> bool {
-        self.settings.missions != Some(false)
+        self.settings.missions == Some(true)
     }
 
     /// A turn ended somewhere: a mission waiting on turns counts it, and an

@@ -36,7 +36,7 @@ pub struct Media {
 }
 
 /// Have Quick Look render a still of `path`, at most `size` pixels on a side.
-fn still(path: &Path) -> Option<PathBuf> {
+pub(super) fn still(path: &Path) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hash);

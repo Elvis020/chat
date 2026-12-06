@@ -55,6 +55,8 @@ pub(super) enum LineSource {
     Diff(PathBuf),
     /// A file's change from the Git panel, staged or not.
     GitDiff(PathBuf, bool),
+    /// A file's change in a commit: repository root, commit, then file path.
+    Commit(PathBuf, String, PathBuf),
 }
 
 /// Whole lines selected in a file or diff pane, by row: a file's line index, or
@@ -554,7 +556,7 @@ fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, now: i64) -
 }
 
 /// A span of seconds as a short "how long ago".
-fn ago(seconds: i64) -> String {
+pub(super) fn ago(seconds: i64) -> String {
     let (minute, hour, day) = (60, 3600, 86400);
     match seconds.max(0) {
         s if s < hour => format!("{} min ago", (s / minute).max(1)),
@@ -613,6 +615,9 @@ impl Workspace {
             Some(Err(why)) => return empty(colors, Glyph::FileText, relative, why.clone()).into_any_element(),
             None => return empty(colors, Glyph::FileText, relative, "This file is no longer open.").into_any_element(),
         };
+        let copy_id: ElementId = SharedString::from(format!("copy-file-contents-{}", path.display())).into();
+        let copied = md::recently_copied(&copy_id);
+        let file_for_copy = file.clone();
         let edited = self.current_thread().is_some_and(|t| t.changes().iter().any(|c| c.path == path));
         let count = file.lines.len();
         let key = SharedString::from(format!("file-{}", path.display()));
@@ -710,6 +715,20 @@ impl Workspace {
                         )
                     })
                     .child(label(colors, format!("{count} lines")))
+                    .child(
+                        compact_icon_button(
+                            colors,
+                            copy_id.clone(),
+                            if copied { IconName::Check } else { IconName::Copy },
+                            if copied { "Copied file contents" } else { "Copy file contents" },
+                        )
+                        .debug_selector(|| "copy-file-contents".into())
+                        .when(copied, |s| s.text_color(rgb(colors.green)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(file_for_copy.text.clone()));
+                            md::mark_copied(copy_id.clone(), cx);
+                        })),
+                    )
                     .child(self.open_with_button(&path, cx))
                     .when(has_blame, |s| {
                         s.child(
@@ -899,6 +918,7 @@ impl Workspace {
         let colors = palette(cx);
         let name = match &source {
             LineSource::File(path) | LineSource::Diff(path) | LineSource::GitDiff(path, _) => path.to_string_lossy().into_owned(),
+            LineSource::Commit(_, _, path) => path.to_string_lossy().into_owned(),
         };
         let this = cx.weak_entity();
         let select = Some((&this, &source, self.selected_rows(&source)));
@@ -1104,6 +1124,10 @@ impl Workspace {
                 Some(Ok(crate::git::Diff::Text { old, new })) => Some((old.clone(), new.clone())),
                 _ => None,
             },
+            LineSource::Commit(root, sha, path) => match self.histories.get(root)?.diffs.get(&(sha.clone(), path.clone())) {
+                Some(Ok(crate::git::Diff::Text { old, new })) => Some((old.clone(), new.clone())),
+                _ => None,
+            },
         }
     }
 
@@ -1118,7 +1142,7 @@ impl Workspace {
                 let text = picked.iter().map(|l| l.as_ref()).collect::<Vec<&str>>().join("\n");
                 Some(super::mentions::file_lines_mention(path, root, rows.start() + 1, rows.start() + picked.len(), &text))
             }
-            LineSource::Diff(path) | LineSource::GitDiff(path, _) => {
+            LineSource::Diff(path) | LineSource::GitDiff(path, _) | LineSource::Commit(_, _, path) => {
                 let (old, new) = self.diff_sides(&lines.source)?;
                 let all = diff_lines(&old, &new);
                 let picked = all.get(*rows.start()..=(*rows.end()).min(all.len().checked_sub(1)?))?;
@@ -1207,4 +1231,5 @@ mod tests {
             ]
         );
     }
+
 }
