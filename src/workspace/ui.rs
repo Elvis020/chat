@@ -5,6 +5,7 @@ use gpui_component::{Icon, IconName, Sizable, spinner::Spinner};
 
 /// Shared layout rhythm: tab strip and panel headers line up.
 pub const BAR: f32 = 34.;
+pub const RAIL: f32 = 52.;
 pub const CHROME_ICON: f32 = 16.;
 pub const CHROME_BUTTON: f32 = 28.;
 pub const COMPACT_ICON: f32 = 13.;
@@ -158,7 +159,7 @@ pub fn count_badge(colors: Palette, n: usize) -> Div {
 /// A branch name behind its glyph, in mono on a quiet chip.
 pub fn branch_chip(colors: Palette, text: impl Into<SharedString>) -> Div {
     div()
-        .flex_shrink_0()
+        .min_w_0()
         .max_w(px(220.))
         .px(px(6.))
         .h(px(18.))
@@ -171,7 +172,7 @@ pub fn branch_chip(colors: Palette, text: impl Into<SharedString>) -> Div {
         .font_family(mono())
         .text_size(px(crate::theme::scaled_mono(11.5)))
         .child(icon(crate::icons::Glyph::Branch).size(px(11.)))
-        .child(div().min_w_0().truncate().child(text.into()))
+        .child(div().flex_1().min_w_0().truncate().child(text.into()))
 }
 /// One line of text that ends in an ellipsis when it runs out of room. GPUI's
 /// own truncation keeps whatever width the text was first measured at, which in
