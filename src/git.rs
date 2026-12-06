@@ -2,9 +2,17 @@
 //! Workflow reference: Zed's git_ui/{git_panel,staged_diff,unstaged_diff}.rs.
 use std::{
     ffi::{OsStr, OsString},
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
+
+/// Keep enough of a failing push's final output to explain it while still
+/// draining both pipes forever; progress redraws must not become unbounded RAM.
+const PUSH_OUTPUT_TAIL: usize = 64 * 1024;
+
+mod history;
+pub use history::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -79,6 +87,10 @@ pub struct Snapshot {
     pub worktrees: Vec<Worktree>,
     /// Changes put aside with `git stash`, newest first.
     pub stashes: Vec<Stash>,
+    /// Local branches, most recently committed to first.
+    pub local_branches: Vec<String>,
+    /// Remote-tracking branches (`origin/main`), by name.
+    pub remote_branches: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
@@ -186,9 +198,44 @@ pub enum Operation {
     StashApply(usize),
     /// Throw a stash away.
     StashDrop(usize),
+    /// Check out a local branch; uncommitted changes come along when they can.
+    Switch(String),
+    /// Check out a remote-tracking branch (`origin/feat`) as a new local
+    /// branch that tracks it.
+    SwitchRemote(String),
+    /// Start a new branch at `HEAD` and check it out.
+    CreateBranch(String),
 }
 
-fn command(root: &Path) -> Command {
+/// A single, user-visible phase reported by `git push --progress`.
+///
+/// Git rewrites these messages in place with carriage returns, so this is a
+/// snapshot rather than a log line. Counts and percentages are optional: Git
+/// does not report either while it waits for the remote to finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushProgress {
+    pub phase: String,
+    pub completed: Option<usize>,
+    pub total: Option<usize>,
+    pub percent: Option<u8>,
+}
+
+impl PushProgress {
+    pub fn waiting() -> Self {
+        Self { phase: "Waiting for Git…".into(), completed: None, total: None, percent: None }
+    }
+
+    pub fn text(&self) -> String {
+        match (self.completed, self.total, self.percent) {
+            (Some(done), Some(total), Some(percent)) => format!("{} {done}/{total} ({percent}%)", self.phase),
+            (Some(done), Some(total), None) => format!("{} {done}/{total}", self.phase),
+            (_, _, Some(percent)) => format!("{} {percent}%", self.phase),
+            _ => self.phase.clone(),
+        }
+    }
+}
+
+pub(super) fn command(root: &Path) -> Command {
     let mut cmd = stash_command(root);
     cmd.arg("--literal-pathspecs");
     cmd
@@ -207,7 +254,7 @@ fn stash_command(root: &Path) -> Command {
     }
     cmd
 }
-fn checked(output: std::io::Result<Output>) -> Result<Vec<u8>, String> {
+pub(super) fn checked(output: std::io::Result<Output>) -> Result<Vec<u8>, String> {
     let output = output.map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(output.stdout)
@@ -332,10 +379,44 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     });
     let worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let stashes = run(&root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"]).map(|out| parse_stashes(&out)).unwrap_or_default();
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes })
+    let (local_branches, remote_branches) = branch_lists(&root);
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, local_branches, remote_branches })
+}
+
+/// Local branches, most recently committed to first, then remote-tracking ones by name.
+fn branch_lists(root: &Path) -> (Vec<String>, Vec<String>) {
+    let refs = |args: &[&str], prefix: &str| -> Vec<String> {
+        run(root, args)
+            .map(|out| {
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .filter(|reference| !reference.ends_with("/HEAD"))
+                    .filter_map(|reference| reference.strip_prefix(prefix))
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (
+        refs(&["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads"], "refs/heads/"),
+        refs(&["for-each-ref", "--format=%(refname)", "refs/remotes"], "refs/remotes/"),
+    )
+}
+
+/// Whether `name` would make a valid new branch name, by `git check-ref-format`'s rules.
+pub fn valid_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "@"
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.chars().any(|character| character.is_control() || character.is_whitespace() || "~^:?*[\\".contains(character))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 /// `--numstat -z` records: counts and a path, or counts, nothing, and two paths for a rename.
-fn parse_numstat(bytes: &[u8]) -> Vec<(PathBuf, Option<(u32, u32)>)> {
+pub(super) fn parse_numstat(bytes: &[u8]) -> Vec<(PathBuf, Option<(u32, u32)>)> {
     let mut fields = bytes.split(|b| *b == 0);
     let mut out = Vec::new();
     while let Some(record) = fields.next() {
@@ -607,20 +688,7 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
             checked(command(root).arg("commit").arg("-m").arg(OsString::from(message)).output())?;
         }
         Operation::Push => {
-            // Never wait on a credential prompt nobody can see.
-            let push = || {
-                let mut cmd = command(root);
-                cmd.env("GIT_TERMINAL_PROMPT", "0").arg("push");
-                cmd
-            };
-            if run(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok() {
-                checked(push().output())?;
-            } else {
-                let remotes = run(root, &["remote"])?;
-                let remotes = String::from_utf8_lossy(&remotes);
-                let remote = if remotes.lines().any(|r| r == "origin") { "origin" } else { remotes.lines().next().ok_or("No remote to push to.")? };
-                checked(push().args(["-u", remote, "HEAD"]).output())?;
-            }
+            push(root, |_| {})?;
         }
         Operation::Stash { staged_only } => {
             let mode = if staged_only { "--staged" } else { "--include-untracked" };
@@ -636,6 +704,20 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         Operation::StashDrop(index) => {
             checked(stash_command(root).args(["stash", "drop", "-q"]).arg(format!("stash@{{{index}}}")).output())?;
         }
+        // `--end-of-options`, so a name cannot be read as a flag.
+        Operation::Switch(branch) => {
+            run(root, &["switch", "-q", "--end-of-options", &branch])?;
+        }
+        Operation::SwitchRemote(remote) => {
+            run(root, &["switch", "-q", "--track", "--end-of-options", &remote])?;
+        }
+        Operation::CreateBranch(name) => {
+            let name = name.trim();
+            if !valid_branch_name(name) {
+                return Err(format!("\"{name}\" isn't a valid branch name."));
+            }
+            run(root, &["switch", "-q", "-c", name])?;
+        }
         Operation::UndoCommit => {
             if run(root, &["rev-parse", "--verify", "-q", "HEAD~1"]).is_ok() {
                 run(root, &["reset", "--soft", "-q", "HEAD~1"])?;
@@ -646,6 +728,180 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Push while reporting Git's machine-readable-in-practice progress messages.
+/// Both pipes are consumed concurrently: hooks and remotes are allowed to
+/// write enough output to fill either pipe, so waiting for one before reading
+/// the other can deadlock a push.
+pub fn push(root: &Path, report: impl FnMut(PushProgress) + Send + 'static) -> Result<(), String> {
+    let mut command = command(root);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Progress text is parsed below; keep this subprocess' phase names stable.
+        .env("LC_ALL", "C")
+        .args(["push", "--progress"]);
+    if run(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_err() {
+        let remotes = run(root, &["remote"])?;
+        let remotes = String::from_utf8_lossy(&remotes);
+        let remote = if remotes.lines().any(|r| r == "origin") {
+            "origin"
+        } else {
+            remotes.lines().next().ok_or("No remote to push to.")?
+        };
+        command.args(["-u", remote, "HEAD"]);
+    }
+
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout_reader = std::thread::spawn(move || read_all(stdout));
+    let stderr_reader = std::thread::spawn(move || read_progress(stderr, report));
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_else(|_| "Git push progress reader stopped unexpectedly.".into());
+    if status.success() {
+        Ok(())
+    } else {
+        let message = [stderr.trim(), stdout.trim()].into_iter().find(|text| !text.is_empty()).map(str::to_owned);
+        Err(message.unwrap_or_else(|| format!("Git push failed ({status}).")))
+    }
+}
+
+fn read_all(mut reader: impl Read) -> String {
+    let mut bytes = [0; 4096];
+    let mut output = Vec::new();
+    loop {
+        match reader.read(&mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => append_push_tail(&mut output, &bytes[..read]),
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn read_progress(mut reader: impl Read, mut report: impl FnMut(PushProgress)) -> String {
+    let mut bytes = [0; 4096];
+    let mut line = Vec::new();
+    let mut output = Vec::new();
+    loop {
+        let read = match reader.read(&mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        for byte in &bytes[..read] {
+            if matches!(byte, b'\r' | b'\n') {
+                if !line.is_empty() {
+                    let completed_line = String::from_utf8_lossy(&line).into_owned();
+                    append_push_tail(&mut output, completed_line.as_bytes());
+                    append_push_tail(&mut output, b"\n");
+                    if let Some(progress) = parse_push_progress(&completed_line) {
+                        let done = progress.percent == Some(100)
+                            && matches!(progress.phase.as_str(), "Writing objects" | "Resolving deltas");
+                        report(progress);
+                        if done {
+                            report(PushProgress {
+                                phase: "Waiting for remote…".into(),
+                                completed: None,
+                                total: None,
+                                percent: None,
+                            });
+                        }
+                    }
+                    line.clear();
+                }
+            } else {
+                // A broken remote or hook can omit line terminators. Keep the
+                // parseable start, but never let one record grow without bound.
+                if line.len() < PUSH_OUTPUT_TAIL {
+                    line.push(*byte);
+                }
+            }
+        }
+    }
+    if !line.is_empty() {
+        let line = String::from_utf8_lossy(&line).into_owned();
+        append_push_tail(&mut output, line.as_bytes());
+        if let Some(progress) = parse_push_progress(&line) {
+            let done = progress.percent == Some(100)
+                && matches!(progress.phase.as_str(), "Writing objects" | "Resolving deltas");
+            report(progress);
+            if done {
+                report(PushProgress {
+                    phase: "Waiting for remote…".into(),
+                    completed: None,
+                    total: None,
+                    percent: None,
+                });
+            }
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn append_push_tail(output: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() >= PUSH_OUTPUT_TAIL {
+        output.clear();
+        output.extend_from_slice(&bytes[bytes.len() - PUSH_OUTPUT_TAIL..]);
+        return;
+    }
+    let overflow = output.len().saturating_add(bytes.len()).saturating_sub(PUSH_OUTPUT_TAIL);
+    if overflow > 0 {
+        output.drain(..overflow);
+    }
+    output.extend_from_slice(bytes);
+}
+
+fn parse_push_progress(line: &str) -> Option<PushProgress> {
+    let line = strip_ansi(line);
+    let remote = line.trim_start().starts_with("remote:");
+    let line = line.trim().trim_start_matches("remote: ").trim();
+    if line.eq_ignore_ascii_case("everything up-to-date") {
+        return Some(PushProgress { phase: "Everything up to date".into(), completed: None, total: None, percent: None });
+    }
+    let Some((phase, detail)) = line.split_once(':') else {
+        return remote.then(|| PushProgress {
+            phase: "Finalizing on remote…".into(),
+            completed: None,
+            total: None,
+            percent: None,
+        });
+    };
+    let phase = phase.trim();
+    if !matches!(phase, "Counting objects" | "Compressing objects" | "Writing objects" | "Receiving objects" | "Resolving deltas") {
+        return remote.then(|| PushProgress {
+            phase: "Finalizing on remote…".into(),
+            completed: None,
+            total: None,
+            percent: None,
+        });
+    }
+    let detail = detail.trim();
+    let percent = detail.split('%').next().and_then(|before| {
+        before.rsplit(|ch: char| !ch.is_ascii_digit()).next()?.parse().ok()
+    });
+    let (completed, total) = detail.split_once('(').and_then(|(_, after)| after.split_once(')')).and_then(|(fraction, _)| {
+        let (done, total) = fraction.split_once('/')?;
+        Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+    }).map_or((None, None), |(done, total)| (Some(done), Some(total)));
+    Some(PushProgress { phase: phase.into(), completed, total, percent })
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut clean = String::new();
+    let mut chars = text.chars();
+    while let Some(character) = chars.next() {
+        if character == '\x1b' && chars.next() == Some('[') {
+            for character in chars.by_ref() {
+                if character.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            clean.push(character);
+        }
+    }
+    clean
 }
 
 // ── Links to the remote ─────────────────────────────────────────────────────
@@ -805,6 +1061,110 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn branch_names() {
+        for valid in ["main", "feat/x", "fix-1.2", "a@b"] {
+            assert!(valid_branch_name(valid), "{valid}");
+        }
+        for invalid in [
+            "", "@", "-x", "a b", "a..b", "a~1", "a:b", "x.lock", "a/.b", "a//b", "a/", "/a", "a.",
+            "a@{1}",
+        ] {
+            assert!(!valid_branch_name(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn switches_and_creates_branches() {
+        let repository = Repo::new();
+        repository.write("a", "one\n");
+        repository.stage("a");
+        repository.commit();
+
+        let first = snapshot(&repository.0).unwrap().branch;
+        operate(&repository.0, Operation::CreateBranch("feat/new".into())).unwrap();
+        let branch_snapshot = snapshot(&repository.0).unwrap();
+        assert_eq!(branch_snapshot.branch, "feat/new");
+        assert!(branch_snapshot.local_branches.contains(&first));
+        assert!(branch_snapshot.local_branches.contains(&"feat/new".to_string()));
+        assert!(operate(&repository.0, Operation::CreateBranch("feat/new".into())).is_err());
+        assert!(operate(&repository.0, Operation::CreateBranch("bad name".into())).is_err());
+
+        // Uncommitted changes come along only when Git can safely carry them.
+        repository.write("a", "two\n");
+        operate(&repository.0, Operation::Switch(first.clone())).unwrap();
+        let updated = snapshot(&repository.0).unwrap();
+        assert_eq!(updated.branch, first);
+        assert_eq!(updated.entries.len(), 1);
+        assert!(operate(&repository.0, Operation::Switch("--orphan".into())).is_err());
+    }
+
+    #[test]
+    fn parses_push_progress_across_carriage_returns_and_reads_remote_states() {
+        let mut updates = Vec::new();
+        read_progress(
+            std::io::Cursor::new(
+                b"Counting objects:  12% (3/25)\rCompressing objects: 100% (25/25), done.\nWriting objects: 100% (16/16), 1.2 MiB | 1.2 MiB/s\rremote: processing updates\n"
+                    .as_slice(),
+            ),
+            |update| updates.push(update),
+        );
+        assert!(updates.iter().any(|update| update.text() == "Counting objects 3/25 (12%)"));
+        assert!(updates.iter().any(|update| update.text() == "Compressing objects 25/25 (100%)"));
+        assert!(updates.iter().any(|update| update.text() == "Waiting for remote…"));
+        assert!(updates.iter().any(|update| update.text() == "Writing objects 16/16 (100%)"));
+        assert!(updates.iter().any(|update| update.text() == "Finalizing on remote…"));
+        assert_eq!(parse_push_progress("Everything up-to-date").unwrap().text(), "Everything up to date");
+    }
+    #[test]
+    fn push_output_keeps_a_bounded_tail() {
+        let mut tail = b"first\n".to_vec();
+        let mut repeated = vec![b'x'; PUSH_OUTPUT_TAIL + 32];
+        repeated.extend_from_slice(b"final failure");
+        append_push_tail(&mut tail, &repeated);
+        assert_eq!(tail.len(), PUSH_OUTPUT_TAIL);
+        assert!(String::from_utf8_lossy(&tail).ends_with("final failure"));
+    }
+    #[test]
+    fn unterminated_push_output_is_bounded() {
+        let output = read_progress(std::io::Cursor::new(vec![b'x'; PUSH_OUTPUT_TAIL + 1]), |_| {});
+        assert_eq!(output.len(), PUSH_OUTPUT_TAIL);
+    }
+    #[test]
+    fn push_streams_local_bare_remote_success_noop_and_rejection() {
+        let r = Repo::new();
+        let remote = r.0.join("remote.git");
+        checked(Command::new("git").args(["init", "--bare", "-q"]).arg(&remote).output()).unwrap();
+        run(&r.0, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        r.write("a", "one\n");
+        r.stage("a");
+        r.commit();
+
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = updates.clone();
+        push(&r.0, move |update| seen.lock().unwrap().push(update)).unwrap();
+        assert!(run(&r.0, &["rev-parse", "--abbrev-ref", "@{u}"]).is_ok(), "first push sets the upstream");
+
+        let seen = updates.clone();
+        push(&r.0, move |update| seen.lock().unwrap().push(update)).unwrap();
+        assert!(updates.lock().unwrap().iter().any(|update| update.phase == "Everything up to date"));
+
+        let other = r.0.join("other");
+        checked(Command::new("git").args(["clone", "-q"]).arg(&remote).arg(&other).output()).unwrap();
+        run(&other, &["config", "user.name", "Test"]).unwrap();
+        run(&other, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(other.join("from-other"), "two\n").unwrap();
+        run(&other, &["add", "from-other"]).unwrap();
+        run(&other, &["commit", "-qm", "other"]).unwrap();
+        run(&other, &["push", "-q"]).unwrap();
+
+        r.write("from-first", "three\n");
+        r.stage("from-first");
+        r.commit();
+        let error = push(&r.0, |_| {}).unwrap_err();
+        assert!(error.contains("rejected") || error.contains("fetch first"), "{error}");
     }
     #[test]
     fn partial_staging_and_commit_preserve_worktree() {
