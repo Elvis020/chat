@@ -8,6 +8,9 @@ pub enum Glyph {
     Message,
     Compose,
     Branch,
+    /// The commit graph.
+    Graph,
+    Tag,
     /// A checkout of a repository besides its main one.
     Worktree,
     Terminal,
@@ -66,10 +69,12 @@ const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 48] = [
+    pub const ALL: [Glyph; 50] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
+        Self::Graph,
+        Self::Tag,
         Self::Worktree,
         Self::Terminal,
         Self::FileDiff,
@@ -121,6 +126,8 @@ impl Glyph {
             Self::Message => "message.svg",
             Self::Compose => "square-pen.svg",
             Self::Branch => "git-branch.svg",
+            Self::Graph => "git-graph.svg",
+            Self::Tag => "tag.svg",
             Self::Worktree => "git-fork.svg",
             Self::Terminal => "terminal.svg",
             Self::FileDiff => "file-diff.svg",
@@ -185,6 +192,8 @@ fn svg(file: &str) -> Option<&'static str> {
         "git-branch.svg" => {
             r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#
         }
+        "git-graph.svg" => r#"<circle cx="5" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><circle cx="12" cy="12" r="2"/><path d="M7 6h2a3 3 0 0 1 3 3v1"/><path d="M14 13v1a3 3 0 0 0 3 3h0"/><path d="M7 18h2a3 3 0 0 0 3-3v-1"/>"#,
+        "tag.svg" => r#"<path d="M12.6 2.6H5a2 2 0 0 0-2 2v7.6a2 2 0 0 0 .6 1.4l7 7a2 2 0 0 0 2.8 0l7.2-7.2a2 2 0 0 0 0-2.8l-6.6-6.6a2 2 0 0 0-1.4-.6Z"/><circle cx="7.5" cy="7.5" r="1.2"/>"#,
         "git-fork.svg" => {
             r#"<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/>"#
         }
