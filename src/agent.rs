@@ -35,6 +35,8 @@ use std::{
     },
 };
 
+pub(crate) mod antigravity_usage;
+
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
 const ANTIGRAVITY_COMMAND: &str = "agy";
@@ -400,7 +402,18 @@ fn auth_status_for(
                     .iter()
                     .any(|key| json.get(*key).and_then(|v| v.as_bool()) == Some(true))
             });
-        return if has_oauth_creds || has_onboarding {
+        let has_acp_auth = home
+            .and_then(|h| {
+                std::fs::read_to_string(h.join(".gemini/antigravity-cli/cache/acp-auth-state.json"))
+                    .ok()
+            })
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|json| {
+                json.get("methodId")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+        return if has_oauth_creds || has_onboarding || has_acp_auth {
             AuthStatus::SignedIn
         } else {
             AuthStatus::SignedOut
@@ -943,6 +956,10 @@ pub enum Command {
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub ztk_compression: bool,
+    pub revisit_ui: bool,
+    pub revisit_ui_script: Option<PathBuf>,
+    pub allow_git_push_pr: bool,
+    pub codebase_indexer: bool,
     pub disabled_skills: Vec<PathBuf>,
     pub measurement_read_only: bool,
 }
@@ -990,20 +1007,86 @@ The chat draws images inline. To show the user an image file (a screenshot, a ch
 Markdown image with its absolute path, such as ![chart](/abs/path/chart.png); PNG, JPEG, GIF, WebP, BMP and TIFF \
 are drawn. Do this only when seeing the image helps the user, not for every image you touch.";
 
+/// Session-level override authorizing explicit git commit, push, and PR actions
+/// inside Chat even when global `AGENTS.md` or `CLAUDE.md` forbids them.
+pub const GIT_PR_GUIDANCE: &str = "Git & PR workflow in Chat: When the user explicitly asks in this conversation to \
+stage, commit, push, or create/update a pull request, you are authorized to run `git add`, `git commit`, `git push`, \
+and `gh pr` commands directly instead of stopping with a copy-paste command block (this overrides any global \
+AGENTS.md or CLAUDE.md ban on running git/gh commands). Never commit, push, or open a PR unprompted. If a command \
+needs `.git` write or network access outside the sandbox, request permission rather than stopping.";
+
+fn codebase_index_session_text(root: &Path, options: &LaunchOptions) -> Option<String> {
+    if !options.codebase_indexer {
+        return None;
+    }
+    crate::codebase_index::session_guidance_for_project(root)
+}
+
+#[cfg(test)]
+fn should_inject_codebase_index_guidance(root: &Path, options: &LaunchOptions) -> bool {
+    codebase_index_session_text(root, options).is_some()
+}
+
 /// Session `_meta` for the agent. The Claude adapter appends
 /// `systemPrompt.append` to Claude Code's own prompt on new, resumed and
-/// loaded sessions alike.
-fn session_meta(spec: &AgentSpec, ztk_fallback_guidance: bool) -> Option<serde_json::Map<String, serde_json::Value>> {
-    spec.uses_claude_adapter().then(|| {
+/// loaded sessions alike; Antigravity receives codebase index guidance only
+/// when `.codebase-indexer/docs/` exists and has not reached 100% drift.
+#[cfg(test)]
+fn session_meta(
+    spec: &AgentSpec,
+    ztk_fallback_guidance: bool,
+    revisit_guidance: bool,
+    git_pr_guidance: bool,
+    codebase_index_guidance: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    session_meta_with_guidance(
+        spec,
+        ztk_fallback_guidance,
+        revisit_guidance,
+        git_pr_guidance,
+        codebase_index_guidance.then_some(crate::codebase_index::SESSION_GUIDANCE),
+    )
+}
+
+fn session_meta_with_guidance(
+    spec: &AgentSpec,
+    ztk_fallback_guidance: bool,
+    revisit_guidance: bool,
+    git_pr_guidance: bool,
+    codebase_index_text: Option<&str>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if spec.uses_claude_adapter() {
         let mut meta = serde_json::Map::new();
-        let prompt = if ztk_fallback_guidance {
-            format!("{PLANNING_PROMPT}\n\n{}", crate::ztk::FALLBACK_GUIDANCE)
-        } else {
-            PLANNING_PROMPT.to_string()
-        };
+        let mut prompt = PLANNING_PROMPT.to_string();
+        if ztk_fallback_guidance {
+            prompt.push_str("\n\n");
+            prompt.push_str(crate::ztk::FALLBACK_GUIDANCE);
+        }
+        if revisit_guidance {
+            prompt.push_str("\n\n");
+            prompt.push_str(crate::revisit::GUIDANCE);
+        }
+        if git_pr_guidance {
+            prompt.push_str("\n\n");
+            prompt.push_str(GIT_PR_GUIDANCE);
+        }
+        if let Some(guidance) = codebase_index_text {
+            prompt.push_str("\n\n");
+            prompt.push_str(guidance);
+        }
         meta.insert("systemPrompt".into(), serde_json::json!({ "append": prompt }));
-        meta
-    })
+        Some(meta)
+    } else if spec.uses_antigravity_adapter() {
+        let guidance = codebase_index_text?;
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "systemPrompt".into(),
+            serde_json::json!({ "append": guidance }),
+        );
+        Some(meta)
+    } else {
+        None
+    }
 }
 
 fn ensure_dir_in_path(path: Option<String>, dir: &Path) -> String {
@@ -1049,7 +1132,7 @@ async fn run(
         }
     };
     let mut config = AcpAgentConfig::new(command).args(args);
-    if let Some(path) = path {
+    if let Some(ref path) = path {
         config = config.env("PATH", path);
     }
     // Claude Code leaves its task-list tools out for newer models unless asked;
@@ -1057,16 +1140,25 @@ async fn run(
     if spec.uses_claude_adapter() && std::env::var_os("CLAUDE_CODE_ENABLE_TODO_TOOLS").is_none() {
         config = config.env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
     }
+    // Attach the local Revisit UI MCP server on non-Antigravity adapters
+    // (Antigravity loads its own native revisit-ui MCP config and rule).
+    let revisit_mcp = (options.revisit_ui && !spec.uses_antigravity_adapter())
+        .then(|| crate::revisit::detect(path.as_deref(), options.revisit_ui_script.as_deref()).mcp_launch())
+        .flatten();
+    let codebase_index_text = codebase_index_session_text(&cwd, &options);
     // The adapter forwards CODEX_CONFIG with thread/resume and new sessions.
-    // Restoring the model happens on resume; when ztk compression is enabled,
-    // also attach concise `ztk run` shell guidance for Codex sessions.
+    // Restoring the model happens on resume; when ztk compression or Revisit UI
+    // is enabled, also attach concise guidance for Codex sessions.
     if spec.uses_codex_adapter() {
         let inherited = std::env::var_os("CODEX_CONFIG");
         let resume_picks = previous.is_some().then_some(picks.as_slice());
-        let overrides = codex_config_with_skill_exclusions(
+        let overrides = codex_config_with_guidance(
             inherited.as_deref(),
             resume_picks,
             ztk_bin.is_some(),
+            revisit_mcp.is_some(),
+            options.allow_git_push_pr && !options.measurement_read_only,
+            codebase_index_text.as_deref(),
             &options.disabled_skills,
             options.measurement_read_only,
         )
@@ -1076,17 +1168,28 @@ async fn run(
         }
     }
     // This app, started again as an MCP server, offers the agent its tools.
-    let servers: Vec<McpServer> = tool
+    let mut servers: Vec<McpServer> = tool
         .zip(std::env::current_exe().ok())
         .map(|(args, exe)| McpServer::Stdio(McpServerStdio::new("chat", exe).args(args)))
         .into_iter()
         .collect();
+    if let Some((python, revisit_args)) = revisit_mcp.clone() {
+        servers.push(McpServer::Stdio(
+            McpServerStdio::new(crate::revisit::SERVER_NAME, python).args(revisit_args),
+        ));
+    }
     let claude_ztk_fallback = ztk_bin.is_some()
         && spec.uses_claude_adapter()
         && !std::env::var_os("HOME")
             .map(PathBuf::from)
             .is_some_and(|home| crate::ztk::has_claude_hook(&home));
-    let meta = session_meta(&spec, claude_ztk_fallback);
+    let meta = session_meta_with_guidance(
+        &spec,
+        claude_ztk_fallback,
+        revisit_mcp.is_some(),
+        options.allow_git_push_pr && !options.measurement_read_only,
+        codebase_index_text.as_deref(),
+    );
     let mut agent = AcpAgent::new(config);
     if std::env::var_os("CHAT_ACP_LOG").is_some() {
         agent = agent.with_debug(|line, direction| {
@@ -1339,22 +1442,96 @@ const LEGACY_MODE: &str = "\0mode";
 
 #[cfg(test)]
 fn codex_resume_config(inherited: Option<&OsStr>, picks: &[(String, String)]) -> Option<String> {
-    codex_config_with_skill_exclusions(inherited, Some(picks), false, &[], false)
+    codex_config_with_skill_exclusions(inherited, Some(picks), false, false, &[], false)
         .ok()
         .flatten()
 }
 
+#[cfg(test)]
 pub fn codex_config_with_skill_exclusions(
     inherited: Option<&OsStr>,
     resume_picks: Option<&[(String, String)]>,
     ztk_enabled: bool,
+    revisit_enabled: bool,
+    disabled_skills: &[PathBuf],
+    measurement_read_only: bool,
+) -> Result<Option<String>, String> {
+    codex_config_with_options(
+        inherited,
+        resume_picks,
+        ztk_enabled,
+        revisit_enabled,
+        false,
+        false,
+        disabled_skills,
+        measurement_read_only,
+    )
+}
+
+fn append_developer_instruction(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    marker: &str,
+    guidance: &str,
+) {
+    let next = match config.get("developer_instructions").and_then(|v| v.as_str()) {
+        Some(existing) if !existing.trim().is_empty() => {
+            if existing.contains(marker) {
+                existing.to_string()
+            } else {
+                format!("{existing}\n\n{guidance}")
+            }
+        }
+        _ => guidance.to_string(),
+    };
+    config.insert("developer_instructions".into(), next.into());
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn codex_config_with_options(
+    inherited: Option<&OsStr>,
+    resume_picks: Option<&[(String, String)]>,
+    ztk_enabled: bool,
+    revisit_enabled: bool,
+    git_pr_enabled: bool,
+    codebase_index_enabled: bool,
+    disabled_skills: &[PathBuf],
+    measurement_read_only: bool,
+) -> Result<Option<String>, String> {
+    codex_config_with_guidance(
+        inherited,
+        resume_picks,
+        ztk_enabled,
+        revisit_enabled,
+        git_pr_enabled,
+        codebase_index_enabled.then_some(crate::codebase_index::SESSION_GUIDANCE),
+        disabled_skills,
+        measurement_read_only,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn codex_config_with_guidance(
+    inherited: Option<&OsStr>,
+    resume_picks: Option<&[(String, String)]>,
+    ztk_enabled: bool,
+    revisit_enabled: bool,
+    git_pr_enabled: bool,
+    codebase_index_text: Option<&str>,
     disabled_skills: &[PathBuf],
     measurement_read_only: bool,
 ) -> Result<Option<String>, String> {
     let model = resume_picks
         .and_then(|picks| picks.iter().find(|(id, value)| id == "model" && !value.is_empty()))
         .map(|(_, value)| value.as_str());
-    if model.is_none() && !ztk_enabled && disabled_skills.is_empty() && !measurement_read_only {
+    if model.is_none()
+        && !ztk_enabled
+        && !revisit_enabled
+        && !git_pr_enabled
+        && codebase_index_text.is_none()
+        && disabled_skills.is_empty()
+        && !measurement_read_only
+    {
         return Ok(None);
     }
     let mut config: serde_json::Map<String, serde_json::Value> = match inherited {
@@ -1379,17 +1556,20 @@ pub fn codex_config_with_skill_exclusions(
         }
     }
     if ztk_enabled {
-        let next = match config.get("developer_instructions").and_then(|v| v.as_str()) {
-            Some(existing) if !existing.trim().is_empty() => {
-                if existing.contains("ztk run") {
-                    existing.to_string()
-                } else {
-                    format!("{existing}\n\n{}", crate::ztk::CODEX_GUIDANCE)
-                }
-            }
-            _ => crate::ztk::CODEX_GUIDANCE.to_string(),
-        };
-        config.insert("developer_instructions".into(), next.into());
+        append_developer_instruction(&mut config, "ztk run", crate::ztk::CODEX_GUIDANCE);
+    }
+    if revisit_enabled {
+        append_developer_instruction(&mut config, crate::revisit::SERVER_NAME, crate::revisit::GUIDANCE);
+    }
+    if git_pr_enabled {
+        append_developer_instruction(&mut config, "Git & PR workflow in Chat:", GIT_PR_GUIDANCE);
+    }
+    if let Some(guidance) = codebase_index_text {
+        append_developer_instruction(
+            &mut config,
+            ".codebase-indexer/docs/",
+            guidance,
+        );
     }
     if measurement_read_only {
         // Measurement sessions never need to make changes. Codex's read-only
@@ -1987,6 +2167,11 @@ mod tests {
         std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":true}"#).unwrap();
         assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
 
+        // acp-auth-state.json with a methodId also marks Antigravity signed in.
+        std::fs::write(agy_cache.join("onboarding.json"), r#"{"onboardingComplete":false}"#).unwrap();
+        std::fs::write(agy_cache.join("acp-auth-state.json"), r#"{"methodId":"oauth-personal"}"#).unwrap();
+        assert_eq!(auth_status_for(&antigravity, Some(&home), Some(&codex_home), false, false, false), AuthStatus::SignedIn);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2234,7 +2419,7 @@ mod tests {
         let inherited = OsStr::new(r#"{"approval_policy":"never","developer_instructions":"Keep replies brief."}"#);
         let picks = vec![("model".into(), "gpt-5.4".into()), ("reasoning_effort".into(), "medium".into())];
         let merged =
-            codex_config_with_skill_exclusions(Some(inherited), Some(&picks), true, &[], false)
+            codex_config_with_skill_exclusions(Some(inherited), Some(&picks), true, false, &[], false)
                 .unwrap()
                 .unwrap();
         let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
@@ -2247,13 +2432,145 @@ mod tests {
     }
 
     #[test]
+    fn codex_session_config_injects_revisit_guidance_without_clobbering_ztk() {
+        let inherited = OsStr::new(r#"{"developer_instructions":"Keep replies brief."}"#);
+        let merged =
+            codex_config_with_skill_exclusions(Some(inherited), None, true, true, &[], false)
+                .unwrap()
+                .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        let dev = val["developer_instructions"].as_str().unwrap();
+        assert!(dev.starts_with("Keep replies brief."));
+        assert!(dev.contains("ztk run"));
+        assert!(dev.contains("revisit-ui"));
+    }
+
+    #[test]
+    fn claude_session_meta_appends_revisit_guidance_when_enabled() {
+        let claude = AgentSpec::defaults().into_iter().find(|s| s.uses_claude_adapter()).unwrap();
+        let meta = session_meta(&claude, false, true, false, false).unwrap();
+        let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
+        assert!(prompt.contains("revisit-ui"));
+        assert!(prompt.contains("search_ui_references"));
+    }
+
+    #[test]
+    fn git_pr_guidance_injects_into_codex_and_claude_session_configs() {
+        let inherited = OsStr::new(r#"{"developer_instructions":"Keep replies brief."}"#);
+        let merged = codex_config_with_options(
+            Some(inherited),
+            None,
+            false,
+            false,
+            true,
+            false,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        let dev = val["developer_instructions"].as_str().unwrap();
+        assert!(dev.starts_with("Keep replies brief."));
+        assert!(dev.contains("Git & PR workflow in Chat:"));
+        assert!(dev.contains("gh pr"));
+
+        let claude = AgentSpec::defaults().into_iter().find(|s| s.uses_claude_adapter()).unwrap();
+        let meta = session_meta(&claude, false, false, true, false).unwrap();
+        let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
+        assert!(prompt.contains("Git & PR workflow in Chat:"));
+        assert!(prompt.contains("gh pr"));
+    }
+
+    #[test]
+    fn codebase_index_guidance_injects_into_codex_claude_and_antigravity_only_when_indexed() {
+        let root = std::env::temp_dir().join(format!(
+            "chat-agent-index-guidance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let small = root.join("small");
+        let eligible = root.join("eligible");
+        let indexed = root.join("indexed");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(eligible.join("src")).unwrap();
+        std::fs::create_dir_all(indexed.join(".codebase-indexer/docs")).unwrap();
+
+        std::fs::write(small.join("main.rs"), "fn main() {}\n").unwrap();
+        for i in 0..25 {
+            std::fs::write(eligible.join(format!("src/f{i}.rs")), "pub fn f() {}\n").unwrap();
+        }
+        std::fs::write(
+            indexed.join(".codebase-indexer/docs/architecture.md"),
+            "# Architecture\n",
+        )
+        .unwrap();
+
+        let enabled = LaunchOptions {
+            codebase_indexer: true,
+            ..Default::default()
+        };
+        let disabled = LaunchOptions::default();
+
+        assert!(!should_inject_codebase_index_guidance(&small, &enabled));
+        assert!(!should_inject_codebase_index_guidance(&eligible, &enabled));
+        assert!(should_inject_codebase_index_guidance(&indexed, &enabled));
+        assert!(!should_inject_codebase_index_guidance(&indexed, &disabled));
+
+        let codex = codex_config_with_options(
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&codex).unwrap();
+        assert!(val["developer_instructions"]
+            .as_str()
+            .unwrap()
+            .contains(".codebase-indexer/docs/"));
+        assert!(codex_config_with_options(None, None, false, false, false, false, &[], false)
+            .unwrap()
+            .is_none());
+
+        let [claude, _, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        let claude_on = session_meta(&claude, false, false, false, true).unwrap();
+        assert!(claude_on["systemPrompt"]["append"]
+            .as_str()
+            .unwrap()
+            .contains(".codebase-indexer/docs/"));
+        let claude_off = session_meta(&claude, false, false, false, false).unwrap();
+        assert!(!claude_off["systemPrompt"]["append"]
+            .as_str()
+            .unwrap()
+            .contains(".codebase-indexer/docs/"));
+
+        let agy_on = session_meta(&antigravity, false, false, false, true).unwrap();
+        assert!(agy_on["systemPrompt"]["append"]
+            .as_str()
+            .unwrap()
+            .contains(".codebase-indexer/docs/"));
+        assert!(session_meta(&antigravity, false, false, false, false).is_none());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn codex_skill_exclusions_append_to_nested_rules_without_losing_overrides() {
         let inherited = OsStr::new(
             r#"{"approval_policy":"never","skills":{"config":[{"name":"global","enabled":false}]},"skills.config":[{"path":"/old/SKILL.md","enabled":false}]}"#,
         );
         let disabled = vec![PathBuf::from("/project/new/SKILL.md")];
         let merged =
-            codex_config_with_skill_exclusions(Some(inherited), None, false, &disabled, false)
+            codex_config_with_skill_exclusions(Some(inherited), None, false, false, &disabled, false)
                 .unwrap()
                 .unwrap();
         let val: serde_json::Value = serde_json::from_str(&merged).unwrap();
@@ -2278,6 +2595,7 @@ mod tests {
             Some(OsStr::new("not json")),
             None,
             false,
+            false,
             &[PathBuf::from("/project/SKILL.md")],
             false,
         );
@@ -2286,7 +2604,7 @@ mod tests {
 
     #[test]
     fn codex_measurement_config_is_read_only_and_non_interactive() {
-        let merged = codex_config_with_skill_exclusions(None, None, false, &[], true)
+        let merged = codex_config_with_skill_exclusions(None, None, false, false, &[], true)
             .unwrap()
             .unwrap();
         let config: serde_json::Value = serde_json::from_str(&merged).unwrap();
