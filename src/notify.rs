@@ -21,8 +21,32 @@ pub fn init() -> Option<UnboundedReceiver<usize>> {
 pub fn post(thread: usize, title: &str, subtitle: &str, body: &str) {
     #[cfg(all(target_os = "macos", not(test)))]
     mac::post(thread, title, subtitle, body);
-    #[cfg(any(not(target_os = "macos"), test))]
+    #[cfg(test)]
+    test_log::record(thread, title, subtitle, body);
+    #[cfg(all(not(target_os = "macos"), not(test)))]
     let _ = (thread, title, subtitle, body);
+}
+
+#[cfg(test)]
+pub fn take_posted_for_test() -> Vec<(usize, String, String, String)> {
+    test_log::take()
+}
+
+#[cfg(test)]
+mod test_log {
+    use std::sync::Mutex;
+
+    static POSTED: Mutex<Vec<(usize, String, String, String)>> = Mutex::new(Vec::new());
+
+    pub fn record(thread: usize, title: &str, subtitle: &str, body: &str) {
+        if let Ok(mut log) = POSTED.lock() {
+            log.push((thread, title.to_string(), subtitle.to_string(), body.to_string()));
+        }
+    }
+
+    pub fn take() -> Vec<(usize, String, String, String)> {
+        POSTED.lock().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default()
+    }
 }
 
 /// Take down `thread`'s notification, once it has been seen.
@@ -142,7 +166,7 @@ mod mac {
         decl.register()
     }
 
-    /// Chat in front still shows them: one is only posted for a thread out of sight.
+    /// Chat in front still shows them, including for the active thread.
     extern "C" fn will_present(_: &Object, _: Sel, _center: id, _notification: id, handler: id) {
         // SAFETY: the system passes a `void (^)(UNNotificationPresentationOptions)`.
         unsafe { (*(handler as *mut Block<(usize,), ()>)).call((BANNER | LIST | SOUND,)) };
