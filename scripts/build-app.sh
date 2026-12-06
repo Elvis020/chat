@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-mode="${CHAT_BUILD_MODE:-release}"
+mode="${CHAT_BUILD_MODE:-local}"
 shader_features=""
 # GPUI normally compiles Metal shaders during the build. A cached Cargo tree can
 # still make a usable local build without an installed Metal SDK by stitching
@@ -11,11 +11,14 @@ if ! xcrun --sdk macosx metal -v >/dev/null 2>&1; then
   shader_features="--features gpui/runtime_shaders"
   printf 'Metal SDK unavailable; using GPUI runtime shaders.\n' >&2
 fi
+printf '%s\n' 'CHAT_BUILD_STAGE Compile'
 case "$mode" in
   debug) cargo build --locked $shader_features ;;
+  local) cargo build --profile local --locked $shader_features ;;
   release) cargo build --release --locked $shader_features ;;
   *) printf "Unknown build mode: %s\n" "$mode" >&2; exit 1 ;;
 esac
+printf '%s\n' 'CHAT_BUILD_STAGE Bundle'
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 app="build/Chat.app"
 rm -rf "$app"
@@ -48,6 +51,7 @@ PLIST
 # grants across builds. In order: CHAT_SIGN_IDENTITY if set, else the identity
 # saved by `install-app.sh --choose-identity` (if still in the keychain), else
 # the first Developer ID or Apple Development certificate.
+printf '%s\n' 'CHAT_BUILD_STAGE Sign'
 saved_identity_file=".signing-identity"
 identity="${CHAT_SIGN_IDENTITY:-}"
 identities=$(security find-identity -v -p codesigning 2>/dev/null || true)

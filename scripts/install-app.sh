@@ -87,6 +87,7 @@ if $choose_identity; then
   pick_identity
 fi
 
+printf '%s\n' 'CHAT_BUILD_STAGE Check'
 # Do not replace a verified signed installation with an ad-hoc build: doing so
 # changes its identity and discards macOS privacy grants. Preserve its signer
 # when that certificate is still available, otherwise fail before overwrite.
@@ -110,6 +111,7 @@ fi
 "$repo_root/scripts/build-app.sh"
 codesign --verify --deep --strict "$source_app"
 
+printf '%s\n' 'CHAT_BUILD_STAGE Install'
 if [ ! -d "$install_dir" ]; then
   if ! mkdir -p "$install_dir" 2>/dev/null; then
     printf 'Creating %s requires administrator access.\n' "$install_dir"
@@ -124,5 +126,6 @@ else
   sudo ditto "$source_app" "$destination"
 fi
 
+printf '%s\n' 'CHAT_BUILD_STAGE Verify'
 codesign --verify --deep --strict "$destination"
 printf 'Installed %s\n' "$destination"
