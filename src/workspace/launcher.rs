@@ -2,7 +2,7 @@
 //! any of the app's commands. With nothing typed it offers the open tabs, the
 //! threads touched last and every command; typing ranks them all together.
 use super::{ui::*, *};
-use crate::icons::Glyph;
+use crate::{icons::Glyph, pstack::PStackPhase};
 use gpui_component::{
     Icon, IconName,
     input::{Input, InputState},
@@ -48,6 +48,14 @@ impl Launcher {
 
 enum Target {
     Command(Box<dyn Action>),
+    /// Run a built-in P-Stack workflow phase prompt in the active thread.
+    PStack(PStackPhase),
+    /// Start a fresh thread seeded with a compact digest of the current thread.
+    CompactAndContinue,
+    /// Start a fresh thread to generate initial `.codebase-indexer/docs/` files.
+    IndexCodebase,
+    /// Start a fresh thread to incrementally update `.codebase-indexer/docs/`.
+    UpdateCodebaseIndex,
     /// A tab of the current project, by its id.
     Tab(usize),
     /// A thread by its project's index and its own id.
@@ -64,8 +72,7 @@ struct Item {
     section: &'static str,
 }
 
-/// The app's commands as the panel names them.
-fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
+fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
     vec![
         ("New Thread", Glyph::Compose.into(), Box::new(NewThread)),
         (
@@ -123,7 +130,68 @@ fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             Glyph::Sparkle.into(),
             Box::new(OpenPrototypes),
         ),
+        (
+            "Toggle Snow",
+            Glyph::Sparkle.into(),
+            Box::new(ToggleSnow),
+        ),
     ]
+}
+
+fn pstack_icon(phase: PStackPhase) -> Icon {
+    match phase {
+        PStackPhase::Plan => Glyph::Brain.into(),
+        PStackPhase::Patch => Glyph::Pencil.into(),
+        PStackPhase::Prove => Glyph::ShieldCheck.into(),
+        PStackPhase::Polish => Glyph::Sparkle.into(),
+    }
+}
+
+/// The app's commands as the panel names them.
+fn commands() -> Vec<Item> {
+    let mut actions = action_commands().into_iter().map(|(name, icon, action)| Item {
+        icon,
+        name: name.into(),
+        detail: String::new(),
+        target: Target::Command(action),
+        section: "Commands",
+    });
+    let mut items = Vec::new();
+    if let Some(new_thread) = actions.next() {
+        items.push(new_thread);
+    }
+    items.push(Item {
+        icon: Glyph::Archive.into(),
+        name: "Compact & Continue".into(),
+        detail: "Start a fresh thread with a compact digest of the current thread".into(),
+        target: Target::CompactAndContinue,
+        section: "Commands",
+    });
+    items.push(Item {
+        icon: Glyph::FileCode.into(),
+        name: "Index Codebase".into(),
+        detail: "Generate lean codebase index docs for the current project".into(),
+        target: Target::IndexCodebase,
+        section: "Commands",
+    });
+    items.push(Item {
+        icon: Glyph::RotateCcw.into(),
+        name: "Update Codebase Index".into(),
+        detail: "Incrementally update codebase index docs for recent changes".into(),
+        target: Target::UpdateCodebaseIndex,
+        section: "Commands",
+    });
+    for phase in PStackPhase::ALL {
+        items.push(Item {
+            icon: pstack_icon(phase),
+            name: phase.title().into(),
+            detail: phase.subtitle().into(),
+            target: Target::PStack(phase),
+            section: "Commands",
+        });
+    }
+    items.extend(actions);
+    items
 }
 
 /// How well `query` (lowercase, no spaces) fits `text`: its characters in
@@ -245,15 +313,7 @@ impl Workspace {
                 section: "Recent threads",
             });
         }
-        for (name, icon, action) in commands() {
-            items.push(Item {
-                icon,
-                name: name.into(),
-                detail: String::new(),
-                target: Target::Command(action),
-                section: "Commands",
-            });
-        }
+        items.extend(commands());
         if !query.is_empty() {
             for (i, project) in self
                 .projects
@@ -310,6 +370,10 @@ impl Workspace {
         self.close_launcher(window, cx);
         match item.target {
             Target::Command(action) => window.dispatch_action(action, cx),
+            Target::PStack(phase) => self.start_pstack_phase(phase, window, cx),
+            Target::CompactAndContinue => self.compact_and_continue(window, cx),
+            Target::IndexCodebase => self.index_codebase(window, cx),
+            Target::UpdateCodebaseIndex => self.update_codebase_index(window, cx),
             Target::Tab(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.active = i;
@@ -475,5 +539,74 @@ mod tests {
             score(&q("new"), "New Thread").unwrap()
                 > score(&q("new"), "Go to File: renew").unwrap_or(i32::MIN)
         );
+    }
+
+    #[test]
+    fn includes_pstack_and_compact_commands() {
+        let items = super::commands();
+        for phase in crate::pstack::PStackPhase::ALL {
+            let item = items
+                .iter()
+                .find(|item| matches!(item.target, super::Target::PStack(p) if p == phase))
+                .unwrap_or_else(|| panic!("missing launcher item for {phase:?}"));
+            assert_eq!(item.name, phase.title());
+            assert_eq!(item.detail, phase.subtitle());
+            assert_eq!(item.section, "Commands");
+        }
+
+        let compact = items
+            .iter()
+            .find(|item| matches!(item.target, super::Target::CompactAndContinue))
+            .expect("missing Compact & Continue launcher item");
+        assert_eq!(compact.name, "Compact & Continue");
+        assert_eq!(
+            compact.detail,
+            "Start a fresh thread with a compact digest of the current thread"
+        );
+        assert_eq!(compact.section, "Commands");
+    }
+
+    #[test]
+    fn ranks_pstack_and_compact_queries() {
+        assert!(score(&q("pstack"), "P-Stack: Plan").is_some());
+        assert!(score(&q("plan"), "P-Stack: Plan").is_some());
+        assert!(score(&q("patch"), "P-Stack: Patch").is_some());
+        assert!(score(&q("prove"), "P-Stack: Prove").is_some());
+        assert!(score(&q("polish"), "P-Stack: Polish").is_some());
+        assert!(score(&q("compact"), "Compact & Continue").is_some());
+        assert!(score(&q("prototypes"), "P-Stack: Prove").is_none());
+        assert!(score(&q("prototypes"), "Compact & Continue").is_none());
+    }
+
+    #[test]
+    fn includes_and_ranks_codebase_index_commands() {
+        let items = super::commands();
+        let index = items
+            .iter()
+            .find(|item| matches!(item.target, super::Target::IndexCodebase))
+            .expect("missing Index Codebase launcher item");
+        assert_eq!(index.name, "Index Codebase");
+        assert!(!index.detail.is_empty());
+        assert_eq!(index.section, "Commands");
+
+        let update = items
+            .iter()
+            .find(|item| matches!(item.target, super::Target::UpdateCodebaseIndex))
+            .expect("missing Update Codebase Index launcher item");
+        assert_eq!(update.name, "Update Codebase Index");
+        assert!(!update.detail.is_empty());
+        assert_eq!(update.section, "Commands");
+
+        let index_q: Vec<char> = "index".chars().collect();
+        let index_score = score(&index_q, &index.name).unwrap();
+        let update_for_index_score = score(&index_q, &update.name).unwrap();
+        assert!(index_score > update_for_index_score);
+
+        let update_q: Vec<char> = "update index"
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(score(&update_q, &update.name).is_some());
+        assert!(score(&update_q, &index.name).is_none());
     }
 }
