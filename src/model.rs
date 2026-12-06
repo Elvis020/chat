@@ -321,6 +321,20 @@ pub enum Block {
         to: String,
         at: i64,
         brief: String,
+        /// The session `from` left behind. Switching back to `from` resumes it,
+        /// and Undo restores it.
+        #[serde(default)]
+        session: Option<String>,
+        /// The setting choices `from` had when it left.
+        #[serde(default)]
+        picks: Vec<(String, String)>,
+        /// `to` resumes its own earlier session, so `brief` covers only what
+        /// happened since it last had the thread.
+        #[serde(default)]
+        delta: bool,
+        /// `brief` is a note `from` wrote for `to`, not the automatic digest.
+        #[serde(default)]
+        note: bool,
     },
 }
 
@@ -391,6 +405,9 @@ pub struct Thread {
     /// One steer awaits a reply before the next follow-up can be dispatched.
     pending_steer: Option<(usize, QueuedMessage)>,
     pub queued: VecDeque<QueuedMessage>,
+    /// A switch to another agent waiting for the current turn or note to end.
+    /// Follow-ups stay queued meanwhile, and go to the next agent.
+    pub switch: Option<PendingSwitch>,
     /// What the running turn has spent so far, as the agent reports it.
     turn_spent: Option<TurnUsage>,
     turn_cost: f64,
@@ -408,10 +425,43 @@ pub struct Thread {
     transcript_revision: Cell<u64>,
 }
 
+/// A switch to another agent that waits on the running turn, or on the note
+/// the current agent writes for the next one. Not saved: a restart drops it.
+pub struct PendingSwitch {
+    pub agent: usize,
+    pub to: String,
+    pub note: NoteStage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteStage {
+    /// Hand off with the automatic digest.
+    None,
+    /// Ask the current agent for a note once its turn ends.
+    Wanted,
+    /// The current agent is writing the note; its turn starts at this block.
+    Writing(usize),
+}
+
+/// Gives each queued message an id that survives the queue moving under it.
+static NEXT_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct QueuedMessage {
+    /// Stable while the message waits, so edits and moves find it even after
+    /// messages ahead of it were sent.
+    pub id: u64,
     pub shown: SharedString,
     prompt: String,
     steer: bool,
+    /// Held back while the user edits it, so it isn't sent half changed.
+    pub editing: bool,
+}
+
+impl QueuedMessage {
+    fn new(shown: SharedString, prompt: String, steer: bool) -> Self {
+        let id = NEXT_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { id, shown, prompt, steer, editing: false }
+    }
 }
 
 /// A file's net change across a thread: its text before the first edit and after the last.
@@ -465,6 +515,7 @@ impl Thread {
             saved: Vec::new(),
             pending_steer: None,
             queued: VecDeque::new(),
+            switch: None,
             turn_spent: None,
             turn_cost: 0.,
             finished: Vec::new(),
@@ -519,18 +570,68 @@ impl Thread {
         self.state.busy() || self.pending_steer.is_some()
     }
 
-    /// A handoff must leave the current provider with no outstanding work. The
+    /// A handoff must leave the current provider with no running work. Queued
+    /// follow-ups are fine: they go to the next agent after the digest. The
     /// transcript must already be loaded, because its digest is built from the
     /// in-memory blocks rather than a partial saved summary.
     pub fn can_hand_off(&self) -> bool {
-        !self.unloaded && !self.blocks.is_empty() && !self.is_active() && self.queued.is_empty()
+        !self.unloaded && !self.blocks.is_empty() && !self.is_active()
     }
 
-    /// Move an inactive, loaded thread to another agent. The provider session
-    /// does not travel: the next agent opens a fresh session and receives one
-    /// bounded digest with its first successful prompt.
+    /// A pending switch whose running turn has ended: the next step, a note
+    /// request or the handoff itself, can go ahead.
+    pub fn switch_due(&self) -> bool {
+        self.switch.is_some() && self.can_hand_off()
+    }
+
+    /// Ask the current agent for a note to the next one. Its reply is the
+    /// note. Returns the block the note turn starts at.
+    pub fn request_note(&mut self, to: &str) -> usize {
+        let start = self.blocks.len();
+        let to = clip(to, 100);
+        self.prompt(
+            format!("Write a handoff note for {to}"),
+            format!(
+                "{to} takes over this thread next and hasn't seen any of it. Write a handoff note for it. \
+                 Cover what the user wants, what you did and why, the current state (what works, what is \
+                 broken, what you verified and how), decisions and constraints the user gave, anything \
+                 still undecided, and the next concrete steps. Name files, functions, and commands. Keep it \
+                 under 600 words. Don't use tools or change anything; reply with the note only."
+            ),
+        );
+        start
+    }
+
+    /// The note the turn from `start` wrote, if it finished with one.
+    pub fn take_note(&self, start: usize) -> Option<String> {
+        if self.state != ThreadState::Done || self.interrupted() {
+            return None;
+        }
+        let note = self
+            .blocks
+            .get(start..)?
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text(text) => Some(text.trim()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (!note.is_empty()).then_some(note)
+    }
+
+    /// Move an inactive, loaded thread to another agent. The live session does
+    /// not travel. If `to` had this thread before, it resumes the session it
+    /// left and gets a digest of only what happened since. Otherwise it opens
+    /// a fresh session and gets one bounded digest of the whole thread. The
+    /// digest goes with its first successful prompt.
+    ///
+    /// `picks` are the setting choices to open a fresh session with. A resumed
+    /// session gets the choices it had when it left instead.
     ///
     /// Returns `false` without mutation if the thread still has work pending.
+    #[cfg(test)]
     pub fn hand_off(
         &mut self,
         agent: usize,
@@ -538,22 +639,59 @@ impl Thread {
         to: &str,
         picks: Vec<(String, String)>,
     ) -> bool {
+        self.hand_off_with(agent, from, to, picks, None)
+    }
+
+    /// `hand_off`, with a note `from` wrote for `to` in place of the digest.
+    pub fn hand_off_with(
+        &mut self,
+        agent: usize,
+        from: &str,
+        to: &str,
+        picks: Vec<(String, String)>,
+        note: Option<String>,
+    ) -> bool {
         if !self.can_hand_off() {
             return false;
         }
+        self.switch = None;
 
-        let brief = brief(&self.blocks, &self.plan, from, to);
+        let resume = self.blocks.iter().enumerate().rev().find_map(|(i, block)| match block {
+            Block::Handoff { from: left, session: Some(session), picks, .. } if left == to => {
+                Some((i, session.clone(), picks.clone()))
+            }
+            _ => None,
+        });
+        let brief = match (&note, &resume) {
+            (Some(note), _) => note_brief(note, from, to, resume.is_some()),
+            (None, Some((i, ..))) => delta_brief(&self.blocks[i + 1..], &self.plan, from, to),
+            (None, None) => brief(&self.blocks, &self.plan, from, to),
+        };
+        let leaving_picks = self.current_picks();
         self.blocks.push(Block::Handoff {
             from: from.into(),
             to: to.into(),
             at: now_ms(),
             brief,
+            session: self.session_id.take(),
+            picks: leaving_picks,
+            delta: resume.is_some(),
+            note: note.is_some(),
         });
+        let (session_id, picks) = match resume {
+            Some((_, session, kept)) => (Some(session), if kept.is_empty() { picks } else { kept }),
+            None => (None, picks),
+        };
         self.agent = agent;
-        // Drop the live transport as well as provider-specific metadata. A
-        // later connect must start the target provider from its own defaults.
+        self.reset_provider(session_id, picks);
+        true
+    }
+
+    /// Drop the live transport and provider-specific metadata, so the next
+    /// connect starts from `session_id` and `picks` alone.
+    fn reset_provider(&mut self, session_id: Option<String>, picks: Vec<(String, String)>) {
         self.session = None;
-        self.session_id = None;
+        self.session_id = session_id;
         self.ready = false;
         self.supports_steering = false;
         self.settings.clear();
@@ -569,19 +707,68 @@ impl Thread {
         self.turn_spent = None;
         self.turn_cost = 0.;
         self.invalidate_context_audit();
+    }
+
+    /// The agent the latest handoff came from, while it can still be undone:
+    /// nothing has been said since and no work is pending.
+    pub fn undoable_hand_off(&self) -> Option<&str> {
+        if self.is_active() || !self.queued.is_empty() {
+            return None;
+        }
+        self.pending_handoff().map(|(i, _)| match &self.blocks[i] {
+            Block::Handoff { from, .. } => from.as_str(),
+            _ => unreachable!(),
+        })
+    }
+
+    /// Take back the latest handoff: give the thread back to `agent`, which
+    /// must be the one it came from, with the session and choices it left.
+    /// What the new agent said since, such as a sign-in prompt, goes too.
+    pub fn undo_hand_off(&mut self, agent: usize) -> bool {
+        if self.undoable_hand_off().is_none() {
+            return false;
+        }
+        let Some((i, _)) = self.pending_handoff() else { return false };
+        let Some(Block::Handoff { session, picks, .. }) = self.blocks.drain(i..).next() else {
+            return false;
+        };
+        self.agent = agent;
+        self.reset_provider(session, picks);
         true
     }
 
-    /// The digest of the latest handoff, while nothing has been said since.
-    fn pending_brief(&self) -> Option<&str> {
-        for block in self.blocks.iter().rev() {
+    /// The latest handoff and its digest, while nothing has been said since.
+    fn pending_handoff(&self) -> Option<(usize, &str)> {
+        for (i, block) in self.blocks.iter().enumerate().rev() {
             match block {
                 Block::User(_) => return None,
-                Block::Handoff { brief, .. } => return Some(brief),
+                Block::Handoff { brief, .. } => return Some((i, brief)),
                 _ => {}
             }
         }
         None
+    }
+
+    /// The digest of the latest handoff, while nothing has been said since.
+    fn pending_brief(&self) -> Option<&str> {
+        self.pending_handoff().map(|(_, brief)| brief)
+    }
+
+    /// A handoff meant to resume an earlier session found it gone: swap its
+    /// digest of recent turns for one of the whole thread. Returns whether
+    /// there was such a digest to widen.
+    fn widen_delta_brief(&mut self) -> bool {
+        let Some((i, _)) = self.pending_handoff() else { return false };
+        let (from, to) = match &self.blocks[i] {
+            Block::Handoff { from, to, delta: true, note: false, .. } => (from.clone(), to.clone()),
+            _ => return false,
+        };
+        let full = brief(&self.blocks[..i], &self.plan, &from, &to);
+        if let Block::Handoff { brief, delta, .. } = &mut self.blocks[i] {
+            *brief = full;
+            *delta = false;
+        }
+        true
     }
 
     /// The first block in the currently running turn. `None` means every
@@ -604,9 +791,81 @@ impl Thread {
                 .is_some_and(|b| matches!(b, Block::Notice(n) if n == STOPPED || n == INTERRUPTED))
     }
 
+    /// Send what was held back while a switch was pending.
+    pub fn submit_queued(&mut self) {
+        self.advance_follow_ups();
+    }
+
+    fn queued_index(&self, id: u64) -> Option<usize> {
+        self.queued.iter().position(|message| message.id == id)
+    }
+
+    /// Take a message out of the queue unsent.
+    pub fn remove_queued(&mut self, id: u64) -> bool {
+        let Some(i) = self.queued_index(id) else { return false };
+        self.queued.remove(i);
+        self.invalidate_transcript();
+        self.advance_follow_ups();
+        true
+    }
+
+    /// Move a queued message to position `to`, counted in the queue as it is
+    /// before the move. Moving to the front makes it the next one sent.
+    pub fn move_queued(&mut self, id: u64, to: usize) -> bool {
+        let Some(from) = self.queued_index(id) else { return false };
+        let Some(message) = self.queued.remove(from) else { return false };
+        let to = if to > from { to - 1 } else { to }.min(self.queued.len());
+        self.queued.insert(to, message);
+        self.invalidate_transcript();
+        true
+    }
+
+    /// Hold a queued message for editing and return its text.
+    pub fn begin_edit_queued(&mut self, id: u64) -> Option<String> {
+        let i = self.queued_index(id)?;
+        let message = &mut self.queued[i];
+        message.editing = true;
+        Some(message.prompt.clone())
+    }
+
+    /// Finish editing a queued message: `Some` replaces its text, and empty
+    /// text removes it; `None` keeps it as it was. Either way it can be sent.
+    pub fn finish_edit_queued(&mut self, id: u64, text: Option<String>) {
+        let Some(i) = self.queued_index(id) else { return };
+        match text.map(|text| text.trim().to_string()) {
+            Some(text) if text.is_empty() => {
+                self.queued.remove(i);
+            }
+            Some(text) => {
+                let message = &mut self.queued[i];
+                message.shown = text.clone().into();
+                message.prompt = text;
+                message.editing = false;
+            }
+            None => self.queued[i].editing = false,
+        }
+        self.invalidate_transcript();
+        self.advance_follow_ups();
+    }
+
+    /// Send a queued message into the running turn now. Returns false, and
+    /// leaves it queued, when the agent can't take a steer at the moment.
+    pub fn steer_queued(&mut self, id: u64) -> bool {
+        if !self.can_steer_now() {
+            return false;
+        }
+        let Some(i) = self.queued_index(id) else { return false };
+        let Some(mut message) = self.queued.remove(i) else { return false };
+        message.steer = true;
+        message.editing = false;
+        self.invalidate_context_audit();
+        self.dispatch_steer(message);
+        true
+    }
+
     pub fn submit(&mut self, shown: impl Into<SharedString>, prompt: String, steer: bool) {
         self.invalidate_context_audit();
-        self.queued.push_back(QueuedMessage { shown: shown.into(), prompt, steer });
+        self.queued.push_back(QueuedMessage::new(shown.into(), prompt, steer));
         self.advance_follow_ups();
     }
 
@@ -625,11 +884,7 @@ impl Thread {
             return false;
         }
         self.invalidate_context_audit();
-        self.dispatch_steer(QueuedMessage {
-            shown: shown.into(),
-            prompt,
-            steer: true,
-        });
+        self.dispatch_steer(QueuedMessage::new(shown.into(), prompt, true));
         true
     }
 
@@ -646,7 +901,13 @@ impl Thread {
         // Keep the first handoff prompt queued until the replacement agent
         // has opened its session. A startup failure must leave the brief
         // available on retry.
-        if self.pending_steer.is_some() || (!self.ready && self.pending_brief().is_some()) {
+        if self.pending_steer.is_some()
+            || self.switch.is_some()
+            || (!self.ready && self.pending_brief().is_some())
+        {
+            return;
+        }
+        if self.queued.front().is_some_and(|message| message.editing) {
             return;
         }
         let busy = self.state.busy();
@@ -784,7 +1045,7 @@ impl Thread {
                 self.defaults = settings.iter().map(|s| (s.id.clone(), s.current.clone())).collect();
                 self.settings = settings;
                 self.session_id = Some(session);
-                if history == History::Lost && !self.blocks.is_empty() {
+                if history == History::Lost && !self.blocks.is_empty() && !self.widen_delta_brief() {
                     self.notice("The agent couldn't reopen this thread's earlier session, so it doesn't remember the turns above.");
                 }
                 // Put back what the thread was switched to before it was closed.
@@ -1620,6 +1881,9 @@ pub struct ContextAudit {
     pub insights: Vec<String>,
     pub raw_shell_commands: usize,
     pub ztk_shell_commands: usize,
+    pub large_edit_count: usize,
+    pub image_read_tokens: u64,
+    pub tokens_per_turn: u64,
 }
 
 impl ContextAudit {
@@ -1711,6 +1975,33 @@ impl ContextAudit {
                 out.push_str(&format!("| {name} | ~{} | {:.1}% |\n", fmt_audit_tokens(val), val as f64 / denom * 100.0));
             }
         }
+
+        out.push_str("\n## Token Efficiency & Waste\n\n");
+        out.push_str(&format!(
+            "- **Tokens per turn:** {}\n",
+            if self.tokens_per_turn > 0 {
+                format!("~{}", fmt_audit_tokens(self.tokens_per_turn))
+            } else {
+                "0".into()
+            }
+        ));
+        out.push_str(&format!("- **Large-file edits (>10K):** {}\n", self.large_edit_count));
+        out.push_str(&format!(
+            "- **Image read tokens:** {}\n",
+            if self.image_read_tokens > 0 {
+                format!("~{}", fmt_audit_tokens(self.image_read_tokens))
+            } else {
+                "0".into()
+            }
+        ));
+        let total_shell = self.raw_shell_commands + self.ztk_shell_commands;
+        let shell_ratio = if total_shell > 0 {
+            let ztk_pct = (self.ztk_shell_commands as f64 / total_shell as f64) * 100.0;
+            format!("{} raw / {} ztk ({ztk_pct:.0}% ztk)", self.raw_shell_commands, self.ztk_shell_commands)
+        } else {
+            "0 raw / 0 ztk".into()
+        };
+        out.push_str(&format!("- **Shell command ratio (raw vs ztk):** {shell_ratio}\n"));
 
         out.push_str("\n## Skills\n\n");
         if self.loaded_skills.is_empty() {
@@ -1919,6 +2210,27 @@ fn command_paths(title: &str) -> Vec<PathBuf> {
     out
 }
 
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "tiff"
+            )
+        })
+}
+
+fn title_targets_image(title: &str) -> bool {
+    title
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '\'' | '"' | '`')
+        })
+        .filter(|s| !s.is_empty())
+        .any(|part| is_image_path(Path::new(part)))
+}
+
 /// Hash only the external data that shapes an audit. The thread-owned cache is
 /// explicitly invalidated for transcript changes, avoiding an O(transcript)
 /// fingerprint during ordinary UI renders.
@@ -2007,6 +2319,8 @@ impl Thread {
         let mut conversation_tokens: u64 = 0;
         let mut raw_shell_commands: usize = 0;
         let mut ztk_shell_commands: usize = 0;
+        let mut large_edit_count: usize = 0;
+        let mut image_read_tokens: u64 = 0;
 
         // Aggregate tool drains by (kind, label) so repeated reads/runs combine cleanly.
         let mut tool_drains: std::collections::HashMap<(u8, String), DepletionItem> = Default::default();
@@ -2127,18 +2441,38 @@ impl Thread {
                         .sum();
                     let title_tok = est_tokens_str(&t.title);
                     let (kind, kind_key, tok) = if !t.diffs.is_empty() || t.kind == Kind::Edit {
-                        (DepletionKind::ToolEdit, 2u8, (out_tok + diff_tok).max(title_tok))
+                        let tok = (out_tok + diff_tok).max(title_tok);
+                        if tok > 10_000 {
+                            large_edit_count += 1;
+                        }
+                        (DepletionKind::ToolEdit, 2u8, tok)
                     } else if t.kind == Kind::Read {
-                        let disk_tok = if out_tok == 0 {
-                            t.locations
-                                .iter()
-                                .filter(|p| seen_disk_reads.insert((*p).clone()))
-                                .filter_map(|p| std::fs::metadata(p).ok().map(|m| est_tokens_bytes(m.len()).min(32_000)))
-                                .sum()
-                        } else {
-                            0
-                        };
-                        (DepletionKind::ToolRead, 0u8, out_tok.max(disk_tok).max(title_tok))
+                        let mut disk_tok = 0u64;
+                        let mut img_disk_tok = 0u64;
+                        if out_tok == 0 {
+                            for p in &t.locations {
+                                if seen_disk_reads.insert(p.clone())
+                                    && let Ok(m) = std::fs::metadata(p)
+                                {
+                                    let est = est_tokens_bytes(m.len()).min(32_000);
+                                    disk_tok += est;
+                                    if is_image_path(p) {
+                                        img_disk_tok += est;
+                                    }
+                                }
+                            }
+                        }
+                        let tok = out_tok.max(disk_tok).max(title_tok);
+                        let targets_image = t.locations.iter().any(|p| is_image_path(p))
+                            || (t.locations.is_empty() && title_targets_image(&t.title));
+                        if targets_image {
+                            image_read_tokens += if out_tok == 0 && t.locations.len() > 1 {
+                                img_disk_tok
+                            } else {
+                                tok
+                            };
+                        }
+                        (DepletionKind::ToolRead, 0u8, tok)
                     } else if t.kind == Kind::Execute {
                         if crate::ztk::is_ztk_command(&t.title) {
                             ztk_shell_commands += 1;
@@ -2202,6 +2536,7 @@ impl Thread {
                 let remaining = used_tokens.saturating_sub(static_sum.min(used_tokens));
                 dynamic_scale = remaining as f64 / dynamic_sum as f64;
                 tool_read_tokens = ((tool_read_tokens as f64) * dynamic_scale).round() as u64;
+                image_read_tokens = ((image_read_tokens as f64) * dynamic_scale).round() as u64;
                 tool_run_tokens = ((tool_run_tokens as f64) * dynamic_scale).round() as u64;
                 tool_edit_tokens = ((tool_edit_tokens as f64) * dynamic_scale).round() as u64;
                 tool_search_tokens = ((tool_search_tokens as f64) * dynamic_scale).round() as u64;
@@ -2278,23 +2613,54 @@ impl Thread {
         contributors.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens).then_with(|| a.label.cmp(&b.label)));
         contributors.truncate(8);
 
+        let completed_turns = (turn_num - 1) as u64;
+        let tokens_per_turn = used_tokens.checked_div(completed_turns).unwrap_or(0);
+
         // Build concise, data-driven workflow observations.
         let mut insights = Vec::new();
         let analytics = self.analytics();
+        if window_size > 0 && used_tokens.saturating_mul(2) >= window_size {
+            let pct = (used_tokens as f64 / window_size as f64) * 100.0;
+            insights.push(format!(
+                "Context window is {pct:.0}% full ({} / {}) — use Compact & Continue handoff to reset prompt overhead.",
+                fmt_audit_tokens(used_tokens),
+                fmt_audit_tokens(window_size),
+            ));
+        }
+        if large_edit_count > 0 {
+            insights.push(format!(
+                "{} large single-file {} (>10K tokens) — use targeted patches or append-only edits to avoid resending full files.",
+                large_edit_count,
+                if large_edit_count == 1 { "edit" } else { "edits" },
+            ));
+        }
+        if image_read_tokens > 15_000 {
+            insights.push(format!(
+                "Heavy raw image reads added ~{} tokens — use downscaled attachments instead of reading full-size images.",
+                fmt_audit_tokens(image_read_tokens),
+            ));
+        }
+        if available_skills.len() > 15 {
+            insights.push(format!(
+                "{} available skills add ~{} frontmatter tokens every session (only {} loaded here) — apply a per-project Skill Profile preset to trim session frontmatter overhead.",
+                available_skills.len(),
+                fmt_audit_tokens(skills_frontmatter_tokens),
+                loaded_skills.len(),
+            ));
+        } else if available_skills.len() == 15 && skills_frontmatter_tokens >= 1_200 {
+            insights.push(format!(
+                "{} available skills add ~{} frontmatter tokens every session (only {} loaded here).",
+                available_skills.len(),
+                fmt_audit_tokens(skills_frontmatter_tokens),
+                loaded_skills.len(),
+            ));
+        }
         if let Some(heavy) = analytics.timeline.iter().filter(|p| p.tools >= 10).max_by_key(|p| p.total) {
             insights.push(format!(
                 "Turn #{} ran {} tool calls ({} billed prompt tokens) — splitting big tasks lowers repeat context billing.",
                 heavy.turn,
                 heavy.tools,
                 fmt_audit_tokens(heavy.total),
-            ));
-        }
-        if available_skills.len() >= 15 && skills_frontmatter_tokens >= 1_200 {
-            insights.push(format!(
-                "{} available skills add ~{} frontmatter tokens every session (only {} loaded here).",
-                available_skills.len(),
-                fmt_audit_tokens(skills_frontmatter_tokens),
-                loaded_skills.len(),
             ));
         }
         let denom = (instructions_tokens + skills_loaded_tokens + skills_frontmatter_tokens + tool_read_tokens + tool_run_tokens + tool_edit_tokens + tool_search_tokens + conversation_tokens + system_residual_tokens).max(1);
@@ -2333,7 +2699,7 @@ impl Thread {
                 system_residual_tokens as f64 / used_tokens as f64 * 100.0,
             ));
         }
-        insights.truncate(4);
+        insights.truncate(6);
 
         ContextAudit {
             used_tokens,
@@ -2354,6 +2720,9 @@ impl Thread {
             insights,
             raw_shell_commands,
             ztk_shell_commands,
+            large_edit_count,
+            image_read_tokens,
+            tokens_per_turn,
         }
     }
 }
@@ -2429,9 +2798,13 @@ pub fn tilde(path: &Path) -> String {
 /// How much of the earlier conversation a handoff carries, in characters.
 const BRIEF_BUDGET: usize = 60_000;
 const BRIEF_MESSAGE: usize = 4_000;
+/// The latest messages matter most to picking up, so they keep more.
+const BRIEF_RECENT_MESSAGE: usize = 12_000;
+const BRIEF_RECENT_COUNT: usize = 2;
 const BRIEF_TOOLS: usize = 12;
 const BRIEF_PLAN: usize = 6_000;
 const BRIEF_FILES: usize = 10_000;
+const BRIEF_FAILURE: usize = 2_000;
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -2441,36 +2814,141 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// Avoid forwarding common credential-bearing lines to a different provider.
-/// The complete original remains in the local transcript for the user.
-fn handoff_text(text: &str, max: usize) -> String {
-    let redacted = text
-        .lines()
-        .map(|line| {
-            let lower = line.to_ascii_lowercase();
-            let sensitive = [
-                "api_key",
-                "api-key",
-                "password",
-                "secret",
-                "authorization",
-                "bearer ",
-                "token=",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-                || line.trim_start().starts_with("sk-")
-                || line.trim_start().starts_with("ghp_")
-                || line.trim_start().starts_with("AKIA");
-            if sensitive {
-                "[redacted sensitive content]"
-            } else {
-                line
+/// The last `max` characters of `text`, where errors usually are.
+fn clip_tail(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let start = text.char_indices().nth(count - max).map_or(0, |(i, _)| i);
+    format!("[cut] …{}", &text[start..])
+}
+
+const REDACTED: &str = "[redacted]";
+/// Prefixes of well-known credential formats.
+const TOKEN_PREFIXES: &[&str] = &[
+    "sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "AKIA", "ASIA", "AIza",
+];
+/// Names whose assigned value is a credential.
+const SECRET_KEYS: &[&str] = &[
+    "api_key", "apikey", "api-key", "password", "passwd", "secret", "token", "authorization",
+    "access_key", "private_key", "credential",
+];
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Byte ranges of `line` that hold credentials: well-known token formats,
+/// values assigned to secret-sounding names, and bearer tokens.
+fn secret_ranges(line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let lower = line.to_ascii_lowercase();
+    let mut ranges = Vec::new();
+    // A run of token characters from `start`.
+    let run = |start: usize| start + bytes[start..].iter().take_while(|b| is_token_byte(**b)).count();
+    for start in 0..bytes.len() {
+        if start > 0 && is_token_byte(bytes[start - 1]) {
+            continue;
+        }
+        if let Some(prefix) = TOKEN_PREFIXES.iter().find(|p| bytes[start..].starts_with(p.as_bytes())) {
+            let end = run(start);
+            if end - start >= prefix.len() + 12 {
+                ranges.push((start, end));
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    clip(&redacted, max)
+        }
+        for scheme in [&b"bearer "[..], &b"basic "[..]] {
+            if lower.as_bytes()[start..].starts_with(scheme) {
+                let from = start + scheme.len();
+                let end = from + bytes[from..].iter().take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b'`')).count();
+                if end - from >= 8 {
+                    ranges.push((from, end));
+                }
+            }
+        }
+    }
+    for key in SECRET_KEYS {
+        let mut at = 0;
+        while let Some(found) = lower[at..].find(key) {
+            let mut i = at + found + key.len();
+            at = i;
+            // The rest of the name, a closing quote, then `=` or `:`.
+            while i < bytes.len() && is_token_byte(bytes[i]) {
+                i += 1;
+            }
+            while i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b' ' | b'\t') {
+                i += 1;
+            }
+            if i >= bytes.len() || !matches!(bytes[i], b'=' | b':') {
+                continue;
+            }
+            while i < bytes.len() && matches!(bytes[i], b'=' | b':' | b'>' | b' ' | b'\t' | b'"' | b'\'') {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'`')
+            {
+                i += 1;
+            }
+            let value = &line[start..i];
+            // `Authorization: Bearer …` is masked by the scheme rule above.
+            if value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic") {
+                continue;
+            }
+            // References like `${API_KEY}` or `process.env.TOKEN` aren't secrets,
+            // nor are counts like `tokens: 12000`.
+            let reference = value.starts_with(['$', '{', '<', '[', '('])
+                || value.to_ascii_lowercase().contains("env")
+                || value.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            if value.len() >= 6 && !reference {
+                ranges.push((start, i));
+            }
+        }
+    }
+    ranges.sort();
+    ranges
+}
+
+/// Replace credentials in `text` before it goes to a different provider.
+/// Only the values are masked, so the line around them still reads. The
+/// complete original remains in the local transcript for the user.
+fn redact(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_key = false;
+    for line in text.lines() {
+        if !in_key && line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_key = true;
+            out.push(format!("{REDACTED} private key"));
+        }
+        if in_key {
+            if line.contains("-----END") {
+                in_key = false;
+            }
+            continue;
+        }
+        let mut masked = String::with_capacity(line.len());
+        let mut last = 0;
+        for (start, end) in secret_ranges(line) {
+            if start < last {
+                last = last.max(end);
+                continue;
+            }
+            masked.push_str(&line[last..start]);
+            masked.push_str(REDACTED);
+            last = end;
+        }
+        masked.push_str(&line[last.min(line.len())..]);
+        out.push(masked);
+    }
+    out.join("\n")
+}
+
+fn handoff_text(text: &str, max: usize) -> String {
+    clip(&redact(text), max)
 }
 
 fn brief_section(
@@ -2501,9 +2979,87 @@ fn brief_section(
     }
 }
 
-/// Build a bounded handoff digest. Raw tool output, thoughts, permissions,
-/// notices, and sign-in details are intentionally excluded.
+/// Build a bounded handoff digest of the whole thread for an agent that
+/// hasn't seen it. Thoughts, permissions, notices, sign-in details, and tool
+/// output are left out, except the output of a tool that failed in the last
+/// turn.
 pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) -> String {
+    let (from_name, to_name) = (clip(from, 100), clip(to, 100));
+    let intro = format!(
+        "<handoff>\nThis thread was being worked on by {from_name} and has been handed to you ({to_name}). \
+         You didn't see the turns before this, so below is a digest of them. The files on disk \
+         are as {from_name} left them; read them again rather than trusting the digest for their contents. \
+         Pick up from here; the user's new message follows the digest.\n\n## Conversation\n\n"
+    );
+    digest(blocks, plan, from, intro, "Files changed in this thread")
+}
+
+/// Build a bounded handoff digest for an agent that resumes its own earlier
+/// session. `blocks` are only the ones since it left.
+pub fn delta_brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) -> String {
+    let (from_name, to_name) = (clip(from, 100), clip(to, 100));
+    let intro = format!(
+        "<handoff>\nYou ({to_name}) worked on this thread earlier, and your session has been resumed, \
+         so you remember your own turns. Other agents took over after you left; {from_name} hands it \
+         back to you now. Below is a digest of what happened since you left. The files on disk are \
+         as {from_name} left them; read them again rather than trusting the digest or your memory \
+         for their contents. Pick up from here; the user's new message follows the digest.\n\n\
+         ## Since you left\n\n"
+    );
+    digest(blocks, plan, from, intro, "Files changed since you left")
+}
+
+/// Wrap a note `from` wrote for `to` as the handoff it sends.
+pub fn note_brief(note: &str, from: &str, to: &str, resumed: bool) -> String {
+    let (from_name, to_name) = (clip(from, 100), clip(to, 100));
+    let lead = if resumed {
+        format!(
+            "You ({to_name}) worked on this thread earlier, and your session has been resumed, so you \
+             remember your own turns. {from_name} has had it since and hands it back to you now."
+        )
+    } else {
+        format!("This thread was being worked on by {from_name} and has been handed to you ({to_name}).")
+    };
+    format!(
+        "<handoff>\n{lead} Below is the note {from_name} wrote for you before leaving. The files on disk \
+         are as {from_name} left them; read them again rather than trusting the note for their contents. \
+         Pick up from here; the user's new message follows the note.\n\n## Note from {from_name}\n\n{}\n</handoff>",
+        handoff_text(note, BRIEF_BUDGET - 1_000)
+    )
+}
+
+impl Thread {
+    /// Effective token limit for the context kill switch on this thread, if
+    /// context usage has been reported.
+    pub fn context_handoff_limit(&self, token_cap: u64) -> Option<(u64, u64, u64)> {
+        let (used, window) = self.usage?;
+        if used == 0 {
+            return None;
+        }
+        let limit = crate::settings::Settings::context_handoff_limit(token_cap, window);
+        Some((used, window, limit))
+    }
+
+    /// Whether this thread has reached its context handoff threshold.
+    pub fn context_handoff_due(&self, token_cap: u64) -> bool {
+        self.context_handoff_limit(token_cap)
+            .is_some_and(|(used, _, limit)| used >= limit)
+    }
+
+    /// Compact digest of this thread's conversation and touched files for
+    /// carrying work cleanly into a fresh thread.
+    pub fn compact_digest(&self, agent_name: &str) -> String {
+        digest(
+            &self.blocks,
+            &self.plan,
+            agent_name,
+            format!("Continuing from thread \"{}\".\n", self.title),
+            "Files touched",
+        )
+    }
+}
+
+fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String, files_heading: &str) -> String {
     let mut by: Vec<&str> = vec![from; blocks.len()];
     let mut current = from;
     for (i, block) in blocks.iter().enumerate().rev() {
@@ -2512,6 +3068,20 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
         }
         by[i] = current;
     }
+    // The last few messages keep more of their text.
+    let recent: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, block)| match block {
+            Block::User(_) => true,
+            Block::Text(text) => !text.trim().is_empty(),
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .take(BRIEF_RECENT_COUNT)
+        .collect();
+    let limit = |i: usize| if recent.contains(&i) { BRIEF_RECENT_MESSAGE } else { BRIEF_MESSAGE };
     let mut entries: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
     let mut more_tools = 0;
@@ -2555,12 +3125,12 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
         match block {
             Block::User(m) => entries.push(format!(
                 "**User:** {}",
-                handoff_text(&m.text, BRIEF_MESSAGE)
+                handoff_text(&m.text, limit(i))
             )),
             Block::Text(text) if !text.trim().is_empty() => entries.push(format!(
                 "**{}:** {}",
                 clip(by[i], 100),
-                handoff_text(text, BRIEF_MESSAGE)
+                handoff_text(text, limit(i))
             )),
             Block::Ask(ask) => {
                 let answer = match &ask.outcome {
@@ -2588,15 +3158,10 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
         }
     }
     flush(&mut entries, &mut tools, &mut more_tools);
-    let from = clip(from, 100);
-    let to = clip(to, 100);
-    let mut out = format!(
-        "<handoff>\nThis thread was being worked on by {from} and has been handed to you ({to}). \
-         You didn't see the turns before this, so below is a digest of them. The files on disk \
-         are as {from} left them; read them again rather than trusting the digest for their contents. \
-         Pick up from here; the user's new message follows the digest.\n\n## Conversation\n\n"
-    );
-    let conversation_budget = BRIEF_BUDGET - BRIEF_PLAN - BRIEF_FILES - out.len() - 256;
+    if entries.is_empty() {
+        entries.push("Nothing new was said.".into());
+    }
+    let conversation_budget = BRIEF_BUDGET - BRIEF_PLAN - BRIEF_FILES - BRIEF_FAILURE - out.len() - 256;
     let mut total: usize = entries.iter().map(|entry| entry.len() + 2).sum();
     let mut dropped = 0;
     while total > conversation_budget && dropped + 2 < entries.len() {
@@ -2610,6 +3175,23 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
         );
     }
     out.push_str(&entries.join("\n\n"));
+
+    // Why the last turn stopped short is the first thing the next agent needs.
+    let last_turn = blocks.iter().rposition(|b| matches!(b, Block::User(_))).unwrap_or(0);
+    let failure = blocks[last_turn..].iter().rev().find_map(|b| match b {
+        Block::Tool(t) if t.status == Status::Failed && !t.output.trim().is_empty() => Some(t),
+        _ => None,
+    });
+    if let Some(tool) = failure {
+        let title = handoff_text(&tool.title, 200);
+        let output = clip_tail(&redact(&tool.output), BRIEF_FAILURE - title.len().min(400) - 64);
+        out.push_str(&format!(
+            "\n\n## Last failed tool\n\n- {}: {title}\n```\n{}\n```",
+            kind_name(tool.kind),
+            output.replace("```", "'''")
+        ));
+    }
+
     let plan_lines = plan.iter().map(|(step, text)| {
         let mark = match step {
             Step::Done => "[x]",
@@ -2634,13 +3216,7 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
             change.dels
         )
     });
-    brief_section(
-        &mut out,
-        "Files changed in this thread",
-        changes.len(),
-        files,
-        BRIEF_FILES,
-    );
+    brief_section(&mut out, files_heading, changes.len(), files, BRIEF_FILES);
     out.push_str("\n</handoff>");
     out
 }
@@ -2728,14 +3304,10 @@ mod tests {
         t.apply(Event::Text("Made it louder.".into()));
         t.apply(Event::TurnEnded(Ok(Stop::Finished)));
         t.session_id = Some("old-provider-session".into());
-        t.queued.push_back(QueuedMessage {
-            shown: "queued".into(),
-            prompt: "queued".into(),
-            steer: false,
-        });
+        t.state = ThreadState::Running;
         assert!(!t.hand_off(1, "Claude Code", "Codex", Vec::new()));
         assert_eq!(t.agent, 0);
-        t.queued.clear();
+        t.state = ThreadState::Done;
 
         assert!(t.hand_off(
             1,
@@ -2784,12 +3356,270 @@ mod tests {
             to: "Codex".into(),
             at: 42,
             brief: "bounded digest".into(),
+            session: Some("s-1".into()),
+            picks: vec![("model".into(), "opus".into())],
+            delta: true,
+            note: false,
         })
         .unwrap();
         let decoded: Block = serde_json::from_str(&encoded).unwrap();
         assert!(
-            matches!(decoded, Block::Handoff { from, to, at: 42, brief } if from == "Claude Code" && to == "Codex" && brief == "bounded digest")
+            matches!(decoded, Block::Handoff { from, to, at: 42, brief, session, picks, delta: true, .. }
+                if from == "Claude Code" && to == "Codex" && brief == "bounded digest"
+                    && session.as_deref() == Some("s-1") && picks == [("model".to_string(), "opus".to_string())])
         );
+        // Handoffs saved before sessions were kept still read back.
+        let old: Block = serde_json::from_str(
+            r#"{"Handoff":{"from":"A","to":"B","at":1,"brief":"b"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(old, Block::Handoff { session: None, delta: false, .. }));
+    }
+
+    fn turn(t: &mut Thread, said: &str, reply: &str) {
+        t.prompt(said.to_string(), said.into());
+        t.apply(Event::Text(reply.into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+    }
+
+    fn ready(t: &mut Thread, session: &str, history: History) {
+        t.apply(Event::Ready {
+            agent: "agent".into(),
+            settings: Vec::new(),
+            session: session.into(),
+            history,
+            supports_steering: false,
+        });
+    }
+
+    #[test]
+    fn handing_back_resumes_the_earlier_session_with_only_what_is_new() {
+        let mut t = Thread::new(1, 0);
+        let _a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        turn(&mut t, "first ask", "A did the first part");
+        t.picks = vec![("model".into(), "opus".into())];
+        assert!(t.hand_off(1, "A", "B", vec![("model".into(), "gpt".into())]));
+        assert_eq!(t.picks, [("model".to_string(), "gpt".to_string())]);
+        assert!(t.session_id.is_none());
+
+        let _b = listen(&mut t);
+        ready(&mut t, "b-1", History::New);
+        turn(&mut t, "second ask", "B did the second part");
+        assert!(t.hand_off(0, "B", "A", Vec::new()));
+        assert_eq!(t.session_id.as_deref(), Some("a-1"));
+        assert_eq!(t.picks, [("model".to_string(), "opus".to_string())]);
+        let Some(Block::Handoff { brief, delta: true, session, .. }) = t.blocks.last() else {
+            panic!("expected a delta handoff");
+        };
+        assert_eq!(session.as_deref(), Some("b-1"));
+        assert!(brief.contains("You (A) worked on this thread earlier"));
+        assert!(brief.contains("B did the second part"));
+        assert!(!brief.contains("A did the first part"));
+    }
+
+    #[test]
+    fn a_lost_session_widens_the_catch_up_to_the_whole_thread() {
+        let mut t = Thread::new(1, 0);
+        let _a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        turn(&mut t, "first ask", "A did the first part");
+        assert!(t.hand_off(1, "A", "B", Vec::new()));
+        let _b = listen(&mut t);
+        ready(&mut t, "b-1", History::New);
+        turn(&mut t, "second ask", "B did the second part");
+        assert!(t.hand_off(0, "B", "A", Vec::new()));
+
+        let mut back = listen(&mut t);
+        t.submit("carry on", "carry on".into(), false);
+        ready(&mut t, "a-2", History::Lost);
+        let sent = prompts(&mut back);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("This thread was being worked on by B"));
+        assert!(sent[0].contains("A did the first part") && sent[0].contains("B did the second part"));
+        assert!(!t.blocks.iter().any(|b| matches!(b, Block::Notice(_))));
+    }
+
+    #[test]
+    fn undo_restores_the_agent_session_and_choices_until_something_is_said() {
+        let mut t = Thread::new(1, 0);
+        let _a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        turn(&mut t, "first ask", "done");
+        t.picks = vec![("model".into(), "opus".into())];
+        let before = t.blocks.len();
+        assert!(t.hand_off(1, "A", "B", Vec::new()));
+        t.notice("B needs signing in");
+        assert_eq!(t.undoable_hand_off(), Some("A"));
+        assert!(t.undo_hand_off(0));
+        assert_eq!(t.blocks.len(), before);
+        assert_eq!((t.agent, t.session_id.as_deref()), (0, Some("a-1")));
+        assert_eq!(t.picks, [("model".to_string(), "opus".to_string())]);
+        assert_eq!(t.undoable_hand_off(), None);
+
+        assert!(t.hand_off(1, "A", "B", Vec::new()));
+        let _b = listen(&mut t);
+        ready(&mut t, "b-1", History::New);
+        t.submit("go on", "go on".into(), false);
+        assert_eq!(t.undoable_hand_off(), None);
+        assert!(!t.undo_hand_off(0));
+    }
+
+    #[test]
+    fn redaction_masks_only_credential_values() {
+        let text = "Use the secret manager for this.\n\
+                    export OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234\n\
+                    curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload'\n\
+                    password: \"hunter2hunter2\"\n\
+                    token = process.env.GITHUB_TOKEN\n\
+                    tokens: 12000\n\
+                    my key is ghp_abcdefghijklmnopqrstuvwxyz0123 ok\n\
+                    -----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\n\
+                    pip install sk-learn";
+        let out = redact(text);
+        assert!(out.contains("Use the secret manager for this."));
+        assert!(out.contains("export OPENAI_API_KEY=[redacted]"));
+        assert!(out.contains("Bearer [redacted]"));
+        assert!(out.contains("password: \"[redacted]\""));
+        assert!(out.contains("token = process.env.GITHUB_TOKEN"));
+        assert!(out.contains("tokens: 12000"));
+        assert!(out.contains("my key is [redacted] ok"));
+        assert!(out.contains("[redacted] private key") && !out.contains("MIIEow"));
+        assert!(out.contains("pip install sk-learn"));
+        assert!(!out.contains("hunter2") && !out.contains("eyJhbGci") && !out.contains("sk-proj"));
+        // Text that isn't ASCII doesn't trip the byte scanning.
+        assert_eq!(redact("café — naïve token: ünïcode-válue"), "café — naïve token: [redacted]");
+    }
+
+    #[test]
+    fn a_pending_switch_holds_follow_ups_for_the_next_agent() {
+        let mut t = Thread::new(1, 0);
+        let mut a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        t.submit("start", "start".into(), false);
+        assert_eq!(prompts(&mut a), ["start"]);
+        t.switch = Some(PendingSwitch { agent: 1, to: "B".into(), note: NoteStage::None });
+        assert!(!t.switch_due());
+        t.submit("for whoever is next", "for whoever is next".into(), false);
+        t.apply(Event::Text("A worked".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        assert!(prompts(&mut a).is_empty(), "the follow-up waits for the switch");
+        assert!(t.switch_due());
+
+        assert!(t.hand_off_with(1, "A", "B", Vec::new(), None));
+        assert!(t.switch.is_none());
+        let mut b = listen(&mut t);
+        ready(&mut t, "b-1", History::New);
+        let sent = prompts(&mut b);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("<handoff>") && sent[0].ends_with("</handoff>\n\nfor whoever is next"));
+    }
+
+    #[test]
+    fn a_handoff_note_replaces_the_digest() {
+        let mut t = Thread::new(1, 0);
+        let mut a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        turn(&mut t, "first ask", "A did the first part");
+        let start = t.request_note("B");
+        let asked = prompts(&mut a);
+        assert!(asked.last().is_some_and(|p| p.contains("Write a handoff note") || p.contains("handoff note")));
+        t.apply(Event::Text("Note: the parser is half done; finish src/parse.rs.".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        let note = t.take_note(start).expect("a note");
+        assert!(t.hand_off_with(1, "A", "B", Vec::new(), Some(note)));
+        let Some(Block::Handoff { brief, note: true, .. }) = t.blocks.last() else {
+            panic!("expected a note handoff");
+        };
+        assert!(brief.contains("## Note from A"));
+        assert!(brief.contains("finish src/parse.rs"));
+        assert!(!brief.contains("**User:**"), "the note stands in for the digest");
+    }
+
+    #[test]
+    fn a_note_turn_that_fails_leaves_no_note() {
+        let mut t = Thread::new(1, 0);
+        let _a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        turn(&mut t, "first ask", "done");
+        let start = t.request_note("B");
+        t.apply(Event::Text("half a no".into()));
+        t.apply(Event::TurnEnded(Err(crate::agent::Failure::Other("boom".into()))));
+        assert_eq!(t.take_note(start), None);
+    }
+
+    fn queue_texts(t: &Thread) -> Vec<String> {
+        t.queued.iter().map(|m| m.prompt.clone()).collect()
+    }
+
+    #[test]
+    fn queued_messages_move_edit_delete_and_steer_by_id() {
+        let mut t = Thread::new(1, 0);
+        let mut rx = listen(&mut t);
+        t.apply(Event::Ready {
+            agent: "agent".into(),
+            settings: Vec::new(),
+            session: "s".into(),
+            history: History::New,
+            supports_steering: true,
+        });
+        t.submit("running", "running".into(), false);
+        for text in ["one", "two", "three"] {
+            t.submit(text, text.into(), false);
+        }
+        assert_eq!(prompts(&mut rx), ["running"]);
+        let id = |t: &Thread, text: &str| t.queued.iter().find(|m| m.prompt == text).unwrap().id;
+
+        // Moving down past the next one, then to the front.
+        assert!(t.move_queued(id(&t, "one"), 2));
+        assert_eq!(queue_texts(&t), ["two", "one", "three"]);
+        assert!(t.move_queued(id(&t, "three"), 0));
+        assert_eq!(queue_texts(&t), ["three", "two", "one"]);
+
+        // An edit holds the front message back until it is saved.
+        let three = id(&t, "three");
+        assert_eq!(t.begin_edit_queued(three).as_deref(), Some("three"));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        assert!(prompts(&mut rx).is_empty(), "the edited message waits");
+        t.finish_edit_queued(three, Some("  three, edited  ".into()));
+        assert_eq!(prompts(&mut rx), ["three, edited"]);
+        assert_eq!(queue_texts(&t), ["two", "one"]);
+
+        // Deleting and steering while the next turn runs.
+        assert!(t.remove_queued(id(&t, "two")));
+        assert!(t.steer_queued(id(&t, "one")));
+        assert!(t.queued.is_empty());
+        assert!(matches!(t.blocks.last(), Some(Block::User(m)) if m.text == "one"));
+
+        // Saving empty text removes the message.
+        t.submit("four", "four".into(), false);
+        let four = id(&t, "four");
+        t.begin_edit_queued(four);
+        t.finish_edit_queued(four, Some("   ".into()));
+        assert!(t.queued.is_empty());
+    }
+
+    #[test]
+    fn digest_carries_the_tail_of_the_last_failed_tool() {
+        let mut output = "noise\n".repeat(2_000);
+        output.push_str("error[E0308]: mismatched types");
+        let blocks = vec![
+            Block::User(Message::now("run the tests")),
+            Block::Tool(ToolCall {
+                id: "1".into(),
+                title: "cargo test".into(),
+                kind: Kind::Execute,
+                status: Status::Failed,
+                diffs: Vec::new(),
+                output,
+                locations: Vec::new(),
+            }),
+            Block::Text("The build failed.".into()),
+        ];
+        let digest = brief(&blocks, &[], "A", "B");
+        assert!(digest.contains("## Last failed tool"));
+        assert!(digest.contains("error[E0308]: mismatched types"));
+        assert!(digest.len() < 8_000);
     }
 
     #[test]
@@ -2807,7 +3637,7 @@ mod tests {
             }),
         ];
         let digest = brief(&blocks, &[], "Claude Code", "Codex");
-        assert!(digest.contains("[redacted sensitive content]"));
+        assert!(digest.contains("api_key=[redacted] private"));
         assert!(!digest.contains("very-secret") && !digest.contains("ghp_private"));
     }
 
@@ -3383,6 +4213,161 @@ mod tests {
         assert_eq!(audit.loaded_skills.len(), 2);
         assert!(audit.loaded_skills.iter().any(|s| s.name == "evidence-first-debugging" && s.via == "read"));
         assert!(audit.loaded_skills.iter().any(|s| s.name == "security-review" && s.via == "read"));
+    }
+
+    #[test]
+    fn context_audit_tracks_waste_metrics_insights_and_efficiency_markdown() {
+        use crate::agent::ToolPatch;
+
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.usage = Some((120_000, 200_000));
+
+        // Before any turn completes, tokens_per_turn must be 0.
+        let before = t.context_audit("Claude Code", &[], &[], false);
+        assert_eq!(before.tokens_per_turn, 0);
+
+        // Turn 1: one small edit (<=10K), one large edit (>10K), image reads across extensions,
+        // one non-image read, and raw + ztk shell commands.
+        t.submit("edit and inspect images", "edit and inspect images".into(), false);
+        t.apply(Event::Tool {
+            id: "edit-small".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff {
+                    path: PathBuf::from("src/small.rs"),
+                    old: Some("a".repeat(200)),
+                    new: "b".repeat(200),
+                }]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "edit-large".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff {
+                    path: PathBuf::from("src/big.rs"),
+                    old: None,
+                    new: "x".repeat(44_000),
+                }]),
+                ..Default::default()
+            },
+        });
+        let img_file = std::env::temp_dir().join(format!("chat-audit-img-{}.PNG", std::process::id()));
+        std::fs::write(&img_file, vec![0u8; 40_000]).unwrap();
+        t.apply(Event::Tool {
+            id: "read-img-disk".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![img_file.clone()]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "read-img-out".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![PathBuf::from("assets/banner.webp")]),
+                output: Some("w".repeat(24_000)),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "read-code".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Read),
+                status: Some(Status::Done),
+                locations: Some(vec![PathBuf::from("src/lib.rs")]),
+                output: Some("r".repeat(8_000)),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "cmd-raw".into(),
+            patch: ToolPatch {
+                kind: Some(Kind::Execute),
+                title: Some("cargo test".into()),
+                status: Some(Status::Done),
+                output: Some("ok".into()),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+
+        // Turn 2: two ztk-wrapped shell commands + an incomplete Turn 3 that shouldn't dilute completed turns.
+        t.submit("run compressed checks", "run compressed checks".into(), false);
+        for id in ["cmd-ztk-1", "cmd-ztk-2"] {
+            t.apply(Event::Tool {
+                id: id.into(),
+                patch: ToolPatch {
+                    kind: Some(Kind::Execute),
+                    title: Some("ztk run cargo test".into()),
+                    status: Some(Status::Done),
+                    output: Some("ok".into()),
+                    ..Default::default()
+                },
+            });
+        }
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        t.submit("pending turn", "pending turn".into(), false);
+
+        let skills: Vec<SkillDoc> = (0..16)
+            .map(|i| SkillDoc {
+                name: format!("skill-{i}"),
+                description: "desc".into(),
+                path: PathBuf::from(format!("/tmp/s{i}/SKILL.md")),
+                dir: PathBuf::from(format!("/tmp/s{i}")),
+                scope: "global · Agents",
+                frontmatter_tokens: 50,
+                body_tokens: 400,
+            })
+            .collect();
+
+        let audit = t.context_audit("Claude Code", &[], &skills, true);
+        let _ = std::fs::remove_file(&img_file);
+
+        assert_eq!(audit.large_edit_count, 1);
+        assert_eq!(audit.image_read_tokens, 16_000);
+        assert_eq!(audit.tokens_per_turn, 60_000);
+        assert_eq!(audit.raw_shell_commands, 1);
+        assert_eq!(audit.ztk_shell_commands, 2);
+
+        assert!(audit.insights.iter().any(|s| s.contains("Compact & Continue")));
+        assert!(audit.insights.iter().any(|s| s.contains("large single-file") && s.contains("targeted patches")));
+        assert!(audit.insights.iter().any(|s| s.contains("raw image reads") && s.contains("downscaled attachments")));
+        assert!(audit.insights.iter().any(|s| s.contains("Skill Profile")));
+
+        let analytics = t.analytics();
+        let md = audit.to_markdown("Waste Test", "Claude Code", &analytics, &[], None, None);
+        assert!(md.contains("## Token Efficiency & Waste"));
+        assert!(md.contains("**Tokens per turn:** ~60.0K"));
+        assert!(md.contains("**Large-file edits (>10K):** 1"));
+        assert!(md.contains("**Image read tokens:** ~16.0K"));
+        assert!(md.contains("1 raw / 2 ztk (67% ztk)"));
+    }
+
+    #[test]
+    fn context_audit_compaction_insight_triggers_at_exactly_half_window() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.usage = Some((99_999, 200_000));
+        let below = t.context_audit("Claude Code", &[], &[], true);
+        assert!(!below.insights.iter().any(|s| s.contains("Compact & Continue")));
+
+        t.apply(Event::Usage { used: 100_000, size: 200_000, cost: None });
+        let at_half = t.context_audit("Claude Code", &[], &[], true);
+        assert!(at_half.insights.iter().any(|s| s.contains("Compact & Continue")));
+
+        // Recognize remaining image formats (.jpg, .jpeg, .gif, .tiff) case-insensitively.
+        for ext in ["jpg", "JPEG", "gif", "tiff"] {
+            assert!(is_image_path(Path::new(&format!("shot.{ext}"))));
+        }
+        assert!(!is_image_path(Path::new("src/main.rs")));
     }
 }
 
