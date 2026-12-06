@@ -4,7 +4,7 @@
 //! rust-analyzer is installed.
 // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
 use super::panes::{LineKind, LineSource, diff_lines};
-use super::{TabKind, TerminalKey, Workspace, lsp};
+use super::{ImageAttachment, TabKind, TerminalKey, Workspace, lsp};
 use gpui::{
     AppContext as _, Context, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, Pixels,
     Point, TestAppContext, VisualTestContext, point, px,
@@ -17,6 +17,9 @@ use std::{
 };
 
 mod agent_handoff;
+mod branch_switcher;
+mod history_graph;
+mod queue_tray;
 mod borrowed_launcher;
 mod composer_drafts;
 mod composer_keyboard;
@@ -278,6 +281,618 @@ fn keeps_single_chat_chrome_actions_while_tabs_come_and_go(cx: &mut TestAppConte
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[gpui::test]
+fn copy_file_contents_uses_the_cached_text_verbatim(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let file = project.join("copy-fixture.txt");
+    let expected = "\tfirst\r\nsecond\r\n";
+    std::fs::write(&file, expected).unwrap();
+    let mut d = boot(cx, &config);
+    d.act(|s, cx| s.open(TabKind::File(file.clone()), cx));
+    d.wait("the file copy control", 10, |d| d.cx.debug_bounds("copy-file-contents").is_some());
+    let copy = d.cx.debug_bounds("copy-file-contents").unwrap();
+    d.cx.simulate_click(copy.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(expected));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn unused_new_thread_deletion_requires_confirmation_and_allows_an_empty_project(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let id = d.read(|s| s.current_thread().unwrap().id);
+    let delete = format!("delete-unused-thread-{id}");
+    let first = d.cx.debug_bounds(Box::leak(delete.clone().into_boxed_str())).unwrap();
+    d.cx.simulate_click(first.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.current_project().threads.len()), 1, "first click only arms deletion");
+    let second = d.cx.debug_bounds(Box::leak(delete.into_boxed_str())).unwrap();
+    d.cx.simulate_click(second.center(), Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.current_project().threads.is_empty()));
+    assert!(d.read(|s| s.drafts.get(&id).is_none() && !s.live.contains(&id)));
+    assert!(d.cx.debug_bounds("delete-unused-thread-0").is_none());
+    d.keys("cmd-n");
+    assert_eq!(d.read(|s| s.current_project().threads.len()), 1, "the empty state creates a thread only when asked");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn image_only_composer_draft_cannot_be_deleted(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let id = d.read(|s| s.current_thread().unwrap().id);
+    d.cx.update(|_, cx| {
+        d.ws.update(cx, |workspace, _| {
+            workspace.composer_images.push(ImageAttachment {
+                path: PathBuf::from("/tmp/image-only-draft.png"),
+                label: "image-only-draft.png".into(),
+            });
+        });
+    });
+    assert!(!d.cx.update(|_, app| d.ws.read(app).can_delete_unused_thread(id, app)));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// An unrelated project config cannot affect the status layout. Seed the
+/// already-tested checkout result rather than relying on this test process
+/// itself having a trusted Git remote.
+#[gpui::test]
+fn install_control_uses_the_build_checkout_and_is_rightmost(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+    d.act(|s, cx| {
+        s.own_repo = Some(project.clone());
+        for thread in s.projects.iter_mut().flat_map(|project| &mut project.threads) {
+            thread.usage = Some((60_000, 200_000));
+        }
+        cx.notify();
+    });
+
+    let install = d.cx.debug_bounds("install-update").unwrap();
+    assert!(
+        d.read(|s| s.current_thread().and_then(|thread| thread.usage)) == Some((60_000, 200_000)),
+        "the layout includes fixture usage before the install control"
+    );
+    assert!(
+        (install.right() - px(888.)).abs() <= px(1.),
+        "the install control is the rightmost status-bar item"
+    );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// During a self-update rebuild, the app shows a full-window lock overlay and
+/// ignores keyboard, shortcut, and mouse input until the rebuild finishes.
+#[gpui::test]
+fn rebuild_blocks_all_input(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+
+    d.cx.simulate_input("before");
+    d.settle();
+    let (before, initial_threads) = d.cx.update(|_, cx| {
+        let ws = d.ws.read(cx);
+        (
+            ws.composer.read(cx).value().to_string(),
+            ws.projects[0].threads.len(),
+        )
+    });
+    assert_eq!(before, "before");
+
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| s.set_building_for_test(true, window, cx));
+    });
+    d.settle();
+
+    assert!(
+        d.cx.debug_bounds("rebuild-lock").is_some(),
+        "rebuild lock overlay must be rendered"
+    );
+
+    assert!(d.cx.debug_bounds("rebuild-progress-bar").is_some());
+    assert!(d.cx.debug_bounds("rebuild-current-Check").is_some());
+
+    d.cx.simulate_input("during");
+    d.cx.simulate_keystrokes("cmd-k cmd-n");
+    d.cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+    d.cx.simulate_click(point(px(20.), px(20.)), Modifiers::none());
+    d.settle();
+
+    let (value_during, launcher_open, thread_count) = d.cx.update(|_, cx| {
+        let s = d.ws.read(cx);
+        (
+            s.composer.read(cx).value().to_string(),
+            s.launcher.open,
+            s.projects[0].threads.len(),
+        )
+    });
+    assert_eq!(value_during, "before");
+    assert!(!launcher_open, "shortcuts must not open the launcher during rebuild");
+    assert_eq!(thread_count, initial_threads, "shortcuts must not create a thread during rebuild");
+
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| s.set_building_for_test(false, window, cx));
+    });
+    d.settle();
+
+    assert!(
+        d.read(|s| !s.is_rebuilding()),
+        "rebuilding state must clear after rebuild finishes"
+    );
+
+    d.cx.simulate_input(" after");
+    d.settle();
+    let after = d.cx.update(|_, cx| {
+        let s = d.ws.read(cx);
+        s.composer.read(cx).value().to_string()
+    });
+    assert_eq!(after, "before after");
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A controlled installer pauses during compilation until the visible stage is verified.
+#[gpui::test]
+fn rebuild_shows_progress_before_the_installer_exits(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    sh(&project, &["git", "remote", "add", "origin", "https://github.com/blackmann/chat"]);
+    let scripts = project.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let installer = scripts.join("install-app.sh");
+    std::fs::write(&installer, r#"#!/bin/sh
+printf 'CHAT_BUILD_STAGE Compile\nBuilding [==>] 2/3: chat(bin)\r' >&2
+wait_for_test() {
+  count=0
+  while [ ! -f "$1" ]; do
+    count=$((count + 1))
+    [ "$count" -lt 200 ] || exit 1
+    sleep 0.1
+  done
+}
+wait_for_test continue-build
+printf 'CHAT_BUILD_STAGE Verify\n'
+wait_for_test finish-build
+"#).unwrap();
+    std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.cx.simulate_input("keep my draft");
+    d.act(|s, cx| {
+        s.own_repo = Some(project.clone());
+        cx.notify();
+    });
+
+    let button = d.cx.debug_bounds("install-update").unwrap();
+    d.cx.simulate_click(button.center(), Modifiers::none());
+    d.wait("live compilation stage", 10, |d| d.cx.debug_bounds("rebuild-current-Compile").is_some());
+    std::fs::write(project.join("continue-build"), "").unwrap();
+    d.wait("live verification stage", 10, |d| d.cx.debug_bounds("rebuild-current-Verify").is_some());
+    std::fs::write(project.join("finish-build"), "").unwrap();
+    d.wait("installer to finish", 10, |d| !d.read(|s| s.is_rebuilding()));
+    assert!(d.read(|s| matches!(s.update_status, super::self_update::UpdateStatus::Deferred)));
+    let restart = d.cx.debug_bounds("install-update").unwrap();
+    d.cx.simulate_click(restart.center(), Modifiers::none());
+    d.settle();
+    assert!(d.cx.debug_bounds("restart-feedback").is_some());
+    assert_eq!(d.cx.update(|_, cx| d.ws.read(cx).composer.read(cx).value()), "keep my draft");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Notifications fire when a turn finishes or the agent needs clarification,
+/// even if Chat is in front and viewing that thread, unless notifications are off.
+#[gpui::test]
+fn notifications_fire_for_finished_turn_and_clarification_even_when_seen(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = crate::notify::take_posted_for_test();
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.new_thread(&super::NewThread, window, cx);
+            s.window_active = true;
+            let (id, generation) = {
+                let t = s.current_thread_mut().unwrap();
+                t.state = crate::model::ThreadState::Running;
+                (t.id, t.session.as_ref().unwrap().generation)
+            };
+            s.on_event(id, generation, crate::agent::Event::Text("All done.".into()), cx);
+            s.on_event(
+                id,
+                generation,
+                crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)),
+                cx,
+            );
+        });
+    });
+    d.settle();
+
+    let posted = crate::notify::take_posted_for_test();
+    assert_eq!(
+        posted.len(),
+        1,
+        "finishing a turn must post a notification even when the thread is seen"
+    );
+    assert!(posted[0].3.contains("All done."));
+
+    d.act(|s, cx| {
+        let t = s.current_thread().unwrap();
+        let id = t.id;
+        let generation = t.session.as_ref().unwrap().generation;
+        s.window_active = true;
+        s.on_event(
+            id,
+            generation,
+            crate::agent::Event::Ask {
+                id: 1,
+                message: "Which port?".into(),
+                questions: vec![crate::agent::Question {
+                    field: "port".into(),
+                    title: None,
+                    prompt: Some("Which port?".into()),
+                    kind: crate::agent::QuestionKind::Yes,
+                    required: true,
+                }],
+            },
+            cx,
+        );
+    });
+    let ask_posted = crate::notify::take_posted_for_test();
+    assert_eq!(ask_posted.len(), 1);
+    assert!(ask_posted[0].3.contains("Which port?"));
+
+    d.act(|s, cx| {
+        s.settings.notifications = Some(false);
+        let t = s.current_thread().unwrap();
+        let id = t.id;
+        let generation = t.session.as_ref().unwrap().generation;
+        s.on_event(
+            id,
+            generation,
+            crate::agent::Event::Ask {
+                id: 2,
+                message: "Ignored?".into(),
+                questions: Vec::new(),
+            },
+            cx,
+        );
+    });
+    assert!(
+        crate::notify::take_posted_for_test().is_empty(),
+        "disabled notifications must not post"
+    );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Snow renders hitlessly over the chat column, records composer rim bounds,
+/// and can be toggled via ToggleSnow while persisting to settings.json.
+#[gpui::test]
+fn snow_renders_hitlessly_and_toggle_persists_setting(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+
+    assert!(!d.read(|s| s.snow_on()), "snow is disabled by default");
+    assert!(
+        d.read(|s| s.anchors.borrow().contains_key("composer-box")),
+        "composer bounds are recorded for the snowbank"
+    );
+    assert!(
+        d.cx.debug_bounds("hide-snow").is_none(),
+        "hide-snow pill is not rendered in the chat pane"
+    );
+
+    d.cx.dispatch_action(super::ToggleSnow);
+    d.settle();
+
+    assert!(d.read(|s| s.snow_on()), "ToggleSnow enables snow");
+    let saved: crate::settings::Settings =
+        serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.snow, Some(true));
+
+    d.cx.dispatch_action(super::ToggleSnow);
+    d.settle();
+    assert!(!d.read(|s| s.snow_on()), "ToggleSnow disables snow again");
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Allow git push and PRs defaults on, renders on the Agents preferences page,
+/// persists to settings.json, and reconnects idle threads so the updated
+/// session instructions take effect right away.
+#[gpui::test]
+fn git_push_pr_preference_persists_and_reconnects_idle_thread(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+
+    assert!(
+        !d.read(|s| s.allow_git_push_pr_on()),
+        "Allow git push and PRs is disabled by default"
+    );
+
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.new_thread(&super::NewThread, window, cx);
+            s.open_prefs(&super::OpenPreferences, window, cx);
+            s.prefs_section = super::preferences::Section::Agents;
+            cx.notify();
+        });
+    });
+    d.settle();
+
+    assert!(
+        d.cx.debug_bounds("pref-git-push-pr").is_some(),
+        "Agents preferences page renders the Allow git push and PRs switch"
+    );
+    let gen_before = d.read(|s| s.current_thread().unwrap().session.as_ref().unwrap().generation);
+
+    d.act(|s, cx| s.set_allow_git_push_pr(true, cx));
+    assert!(d.read(|s| s.allow_git_push_pr_on()));
+    let saved: crate::settings::Settings =
+        serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.allow_git_push_pr, Some(true));
+
+    let gen_after = d.read(|s| s.current_thread().unwrap().session.as_ref().unwrap().generation);
+    assert!(
+        gen_after > gen_before,
+        "toggling Allow git push and PRs reconnects the idle thread with updated launch options"
+    );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Codebase indexer defaults on, renders on the Agents preferences page,
+/// persists to settings.json, reconnects idle threads, and drives both the
+/// Context/Budget side panel status row and Workspace index/P-Stack actions.
+#[gpui::test]
+fn codebase_indexer_preference_side_panel_and_actions(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+
+    assert!(
+        d.read(|s| s.codebase_indexer_on()),
+        "Codebase indexer is enabled by default"
+    );
+    assert!(
+        d.cx.debug_bounds("codebase-index-eligible").is_none()
+            && d.cx.debug_bounds("codebase-index-stale").is_none()
+            && d.cx.debug_bounds("codebase-index-fresh").is_none(),
+        "small Skip repo renders nothing in the Context side panel"
+    );
+
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.new_thread(&super::NewThread, window, cx);
+            s.composer
+                .update(cx, |input, cx| input.set_value("twice", window, cx));
+            s.start_pstack_phase(crate::pstack::PStackPhase::Plan, window, cx);
+        });
+    });
+    d.settle();
+    let plan_prompt = d
+        .cx
+        .update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    assert!(
+        plan_prompt.contains("Ranked codebase context:") && plan_prompt.contains("util.rs"),
+        "Plan uses prompt_for_project with composer text as query: {plan_prompt}"
+    );
+
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.start_pstack_phase(crate::pstack::PStackPhase::Polish, window, cx);
+        });
+    });
+    d.settle();
+    let polish_prompt = d
+        .cx
+        .update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    assert!(
+        polish_prompt.contains("Diff summary:") && polish_prompt.contains("src/main.rs"),
+        "Polish uses prompt_for_project with L2 diff summary: {polish_prompt}"
+    );
+
+    // Add 25 source files and commit so cached_evaluate_project observes a fresh HEAD.
+    for i in 0..25 {
+        std::fs::write(project.join(format!("src/extra_{i}.rs")), "pub fn extra() {}\n").unwrap();
+    }
+    sh(&project, &["git", "add", "."]);
+    sh(
+        &project,
+        &[
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "grow repo",
+        ],
+    );
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.side = super::Side::Budget;
+            cx.notify();
+            let _ = window;
+        });
+    });
+    d.settle();
+    assert!(
+        d.cx.debug_bounds("codebase-index-eligible").is_some()
+            && d.cx.debug_bounds("codebase-index-action").is_some()
+            && d.cx.debug_bounds("codebase-index-fresh").is_none(),
+        "Eligible repo shows status and Index Codebase button near Token Depletion / Compact & Continue"
+    );
+
+    // Non-blank thread triggers a fresh thread when invoking index_codebase or update_codebase_index.
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            let thread = s.current_thread_mut().unwrap();
+            thread
+                .blocks
+                .push(crate::model::Block::User(crate::model::Message::now("existing")));
+            let before_count = s.current_project().threads.len();
+            s.index_codebase(window, cx);
+            assert_eq!(s.current_project().threads.len(), before_count + 1);
+        });
+    });
+    d.settle();
+    let index_seeded = d
+        .cx
+        .update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    assert!(index_seeded.contains(".codebase-indexer/docs/"));
+
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            let thread = s.current_thread_mut().unwrap();
+            thread
+                .blocks
+                .push(crate::model::Block::User(crate::model::Message::now("existing")));
+            let before_count = s.current_project().threads.len();
+            s.update_codebase_index(window, cx);
+            assert_eq!(s.current_project().threads.len(), before_count + 1);
+        });
+    });
+    d.settle();
+    let update_seeded = d
+        .cx
+        .update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    assert!(update_seeded.contains("Update existing index docs"));
+
+    // Create .codebase-indexer/docs/ and commit so Fresh pill (no button) shows.
+    std::fs::create_dir_all(project.join(".codebase-indexer/docs")).unwrap();
+    std::fs::write(
+        project.join(".codebase-indexer/docs/architecture.md"),
+        "# Architecture\n",
+    )
+    .unwrap();
+    sh(&project, &["git", "add", "."]);
+    sh(
+        &project,
+        &[
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "indexed",
+        ],
+    );
+    d.act(|_, cx| cx.notify());
+    assert!(
+        d.cx.debug_bounds("codebase-index-fresh").is_some(),
+        "Fresh indexed repo shows status pill"
+    );
+
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.open_prefs(&super::OpenPreferences, window, cx);
+            s.prefs_section = super::preferences::Section::Agents;
+            cx.notify();
+        });
+    });
+    d.settle();
+    assert!(
+        d.cx.debug_bounds("pref-codebase-indexer").is_some(),
+        "Agents preferences page renders the Codebase indexer switch"
+    );
+    let gen_before = d.read(|s| s.current_thread().unwrap().session.as_ref().unwrap().generation);
+    d.act(|s, cx| s.set_codebase_indexer(false, cx));
+    assert!(!d.read(|s| s.codebase_indexer_on()));
+    let saved: crate::settings::Settings =
+        serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.codebase_indexer, Some(false));
+    let gen_after = d.read(|s| s.current_thread().unwrap().session.as_ref().unwrap().generation);
+    assert!(
+        gen_after > gen_before,
+        "toggling Codebase indexer reconnects the idle thread"
+    );
+    d.cx.update(|_, cx| {
+        ws.update(cx, |s, cx| {
+            assert!(
+                s.codebase_index_row(cx).is_none(),
+                "disabling Codebase indexer hides the side panel status row"
+            );
+        });
+    });
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Skill labels are canvas-drawn, so they have no intrinsic width. Even without
+/// a Codex policy action beside them, the catalog row must claim the available
+/// sidebar width for the text canvas to truncate naturally.
+#[gpui::test]
+fn skills_catalog_rows_fill_available_width_without_policy_controls(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let skill = project.join(".agents/skills/long-fixture-skill/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: a-very-long-fixture-skill-name-that-needs-an-end-ellipsis\ndescription: UI fixture skill\n---\n\nUse the test fixture skill.\n",
+    )
+    .unwrap();
+
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    d.settle();
+    d.keys("cmd-5");
+    d.wait("the non-Codex skill catalog", 10, |d| {
+        d.read(|s| s.skills.contains_key(&Some(project.clone())))
+            && d.cx.debug_bounds("catalog-skill-row").is_some()
+    });
+
+    let row =
+        d.cx.debug_bounds("catalog-skill-row")
+            .expect("the catalog skill item is drawn");
+    assert!(
+        row.size.width > px(180.),
+        "the catalog item fills the sidebar even without a policy action"
+    );
+    assert!(
+        d.cx.debug_bounds("catalog-skill-policy").is_none(),
+        "a non-Codex agent does not render policy controls"
+    );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// Skills policy is a project default, not a retroactive edit to existing
 /// conversations. The measured input comparison also has to be a real pair of
 /// read-only Codex-adapter launches, rather than a catalog estimate.
@@ -358,8 +973,18 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
     }
     d.wait("the loaded skill policy", 10, |d| {
         d.cx.debug_bounds("loaded-skill-policy").is_some()
+            && d.cx.debug_bounds("loaded-skill-row").is_some()
     });
+    let loaded_row = d.cx.debug_bounds("loaded-skill-row").unwrap();
     let disable = d.cx.debug_bounds("loaded-skill-policy").unwrap();
+    assert!(
+        loaded_row.size.width > px(150.),
+        "the loaded item fills the width left of its optional policy action"
+    );
+    assert!(
+        (loaded_row.right() + px(8.) - disable.left()).abs() <= px(1.),
+        "the loaded item leaves only its existing right margin before the policy action"
+    );
     d.cx.simulate_click(disable.center(), Modifiers::none());
     d.settle();
     assert_eq!(
@@ -422,9 +1047,20 @@ fn skills_policy_snapshots_and_measured_input_use_real_ui_actions(cx: &mut TestA
     });
 
     assert!(d.read(|s| s.side_open && s.side == super::Side::Skills));
+    let catalog_row =
+        d.cx.debug_bounds("catalog-skill-row")
+            .expect("the catalog skill item remains drawn");
     let enable =
         d.cx.debug_bounds("catalog-skill-policy")
             .expect("the disabled catalog skill has an enable action");
+    assert!(
+        catalog_row.size.width > px(150.),
+        "the catalog item fills the width left of its optional policy action"
+    );
+    assert!(
+        (catalog_row.right() + px(8.) - enable.left()).abs() <= px(1.),
+        "the catalog item leaves only its existing right margin before the policy action"
+    );
     d.cx.simulate_click(enable.center(), Modifiers::none());
     d.settle();
     assert!(
@@ -558,11 +1194,11 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
                 && bounds.right() <= sidebar.right()
                 && bounds.top() >= sidebar.top()
                 && bounds.bottom() <= sidebar.bottom(),
-            "{name} escaped the unified sidebar: {bounds:?} / {sidebar:?}"
+            "{name} should sit inside the unified sidebar: {bounds:?} / {sidebar:?}"
         );
     }
-    assert_eq!(add.size.width, px(22.));
-    assert_eq!(add.size.height, px(22.));
+    assert_eq!(add.size.width, px(24.));
+    assert_eq!(add.size.height, px(24.));
     for (name, bounds) in [
         ("titlebar toggle", title_toggle),
         ("status-bar toggle", footer_toggle),
@@ -670,6 +1306,10 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
     assert!(d.read(|s| s.prefs_open), "the footer opens Preferences");
     d.keys("escape");
 
+    let expanded_sidebar = d
+        .cx
+        .debug_bounds("unified-sidebar")
+        .expect("expanded sidebar is drawn");
     let canvas_with_sidebar = d.read(|s| s.transcript.bounds().size.width);
     assert!(
         canvas_with_sidebar > px(0.),
@@ -678,12 +1318,39 @@ fn unified_sidebar_switches_projects_and_keeps_settings_available_when_hidden(
     d.keys("cmd-b");
     assert!(
         !d.read(|s| s.threads_open),
-        "⌘B hides the whole unified sidebar"
+        "⌘B collapses the unified sidebar into the folder strip"
+    );
+    d.cx.executor().advance_clock(Duration::from_millis(280));
+    d.settle();
+    let collapsed_sidebar = d
+        .cx
+        .debug_bounds("unified-sidebar")
+        .expect("collapsed folder strip remains drawn");
+    assert_eq!(
+        collapsed_sidebar.size.width,
+        px(super::ui::RAIL),
+        "collapsing snaps the sidebar down to the folder strip width"
+    );
+    assert!(
+        expanded_sidebar.size.width >= collapsed_sidebar.size.width + px(140.),
+        "collapsing frees the expanded sidebar width: {expanded_sidebar:?} -> {collapsed_sidebar:?}"
     );
     let canvas_without_sidebar = d.read(|s| s.transcript.bounds().size.width);
     assert!(
-        canvas_without_sidebar >= canvas_with_sidebar + px(200.),
-        "closing the sidebar should return its width to the canvas: {canvas_with_sidebar:?} -> {canvas_without_sidebar:?}"
+        canvas_without_sidebar > canvas_with_sidebar,
+        "collapsing the sidebar grows the transcript canvas up to its prose cap: {canvas_with_sidebar:?} -> {canvas_without_sidebar:?}"
+    );
+
+    // Clicking a folder icon in the collapsed strip opens its floating thread flyout.
+    let collapsed_project = d
+        .cx
+        .debug_bounds("sidebar-project-1")
+        .expect("collapsed folder icon is drawn");
+    d.cx.simulate_click(collapsed_project.center(), Modifiers::none());
+    d.settle();
+    assert!(
+        d.read(|s| s.rail_flyout == Some((1, true))),
+        "clicking a collapsed folder icon opens its pinned thread flyout"
     );
 
     d.keys("cmd-,");
@@ -1024,25 +1691,27 @@ fn preferences_pointer_lifecycle_preserves_focus_and_reopens_cleanly(cx: &mut Te
         "the modal keeps its viewport-relative sizing outside the motion wrapper"
     );
 
-    d.act(|s, cx| s.set_side_open_from_click(false, false, cx));
-    d.act(|s, cx| s.set_side_open_from_click(true, false, cx));
+    d.act(|s, cx| s.set_side_open(false, false, cx));
+    d.act(|s, cx| s.set_side_open(true, false, cx));
     assert!(
         d.read(|s| s.side_open && s.side_motion.is_none()),
-        "keyboard-origin panel activation opens immediately without an entrance"
+        "immediate panel activation opens without an entrance"
     );
 
-    d.act(|s, cx| s.set_side_open_from_click(false, false, cx));
-    d.act(|s, cx| s.set_side_open_from_click(true, true, cx));
-    let pointer_motion = d.read(|s| s.side_motion.expect("pointer open records its action").id());
-    d.act(|s, cx| s.set_side_open_from_click(true, true, cx));
-    assert_eq!(
-        d.read(|s| s
-            .side_motion
-            .expect("repeated open retains its action")
-            .id()),
-        pointer_motion,
-        "reparenting or another open cannot replay a panel entrance"
-    );
+    d.act(|s, cx| s.set_side_open(false, false, cx));
+    d.act(|s, cx| s.set_side_open(true, true, cx));
+    if !crate::motion::reduced() {
+        let pointer_motion = d.read(|s| s.side_motion.expect("animated open records its action").id());
+        d.act(|s, cx| s.set_side_open(true, true, cx));
+        assert_eq!(
+            d.read(|s| s
+                .side_motion
+                .expect("repeated open retains its action")
+                .id()),
+            pointer_motion,
+            "reparenting or another open cannot replay a panel entrance"
+        );
+    }
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2337,6 +3006,129 @@ fn opens_the_usage_widget(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// Gemini seeds the closed footer, then refreshes on open or manual request.
+#[gpui::test]
+fn refreshes_antigravity_usage_on_open_and_manual_refresh(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|error| error.into_inner());
+    let (project, config) = fixture();
+    let base = project.parent().unwrap();
+    let cli = base.join("agy");
+    let calls = base.join(".antigravity-usage-calls");
+    std::fs::write(base.join("mock-agent.py"), include_bytes!("../../scripts/mock-agent.py")).unwrap();
+    let script = r#"#!/bin/sh
+if [ "$1" = "acp" ]; then
+  exec python3 "$(dirname "$0")/mock-agent.py"
+fi
+calls="$(dirname "$0")/.antigravity-usage-calls"
+printf '%s\n' "$1" >> "$calls"
+case "$1" in
+  --version) printf '1.5.24\n' ;;
+  usage)
+    if [ -f "$(dirname "$0")/fail-usage" ]; then
+      echo "Quota temporarily unavailable" >&2
+      exit 1
+    fi
+    printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT models","buckets":[]},{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.28,"reset_time":"WEEK_RESET"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.97,"reset_time":"FIVE_RESET"}]}]}}}' ;;
+  *) exit 1 ;;
+esac
+"#;
+    let now = chrono::Utc::now();
+    let script = script
+        .replace("WEEK_RESET", &(now + chrono::Duration::days(3)).to_rfc3339())
+        .replace("FIVE_RESET", &(now + chrono::Duration::hours(2)).to_rfc3339());
+    std::fs::write(&cli, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cli, permissions).unwrap();
+    }
+    std::fs::write(
+        config.join("settings.json"),
+        serde_json::json!({
+            "projects": [project],
+            "agents": [{ "name": "Antigravity", "command": cli, "args": ["acp"] }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    assert!(
+        d.cx.debug_bounds("rate-limit").is_some(),
+        "Antigravity has a usage anchor before fetching"
+    );
+    d.wait("weekly quota in the closed footer", 10, |d| {
+        d.read(|s| s.gemini_weekly_limit().is_some_and(|limit| limit.used == Some(72.)))
+    });
+    assert!(!d.read(|s| s.usage_open()));
+
+    let open = |d: &mut Driver| {
+        let item = d.cx.debug_bounds("rate-limit").unwrap();
+        d.cx.simulate_click(item.center(), Modifiers::none());
+        d.settle();
+    };
+    open(&mut d);
+    assert!(d.read(|workspace| workspace.usage_open()));
+    let finished = |d: &mut Driver, expected: usize| {
+        d.read(|s| s.antigravity_usage.first().is_some_and(|usage| !usage.refreshing))
+            && std::fs::read_to_string(&calls).is_ok_and(|log| log.lines().count() == expected)
+    };
+    d.wait("the opening quota refresh", 10, |d| finished(d, 4));
+    let week = d.cx.debug_bounds("usage-week-chart").expect("Gemini weekly bar");
+    let clock = d.cx.debug_bounds("usage-five-hour-clock").expect("Gemini five-hour clock");
+    assert!(week.bottom() <= clock.top(), "the week appears above the clock");
+
+    let initial = d.read(|s| {
+        let usage = &s.antigravity_usage[0];
+        let group = usage.group.as_ref().unwrap();
+        assert_eq!(group.name, "Gemini Models");
+        assert_eq!(group.buckets.len(), 2);
+        usage.fetched_at.unwrap()
+    });
+
+    d.keys("escape");
+    d.settle();
+    assert!(!d.read(|workspace| workspace.usage_open()));
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "--version\nusage\n".repeat(2));
+
+    open(&mut d);
+    d.wait("the reopening quota refresh", 10, |d| finished(d, 6));
+    let updated = d.read(|s| s.antigravity_usage[0].fetched_at.unwrap());
+    assert!(updated > initial);
+
+    std::fs::write(base.join("fail-usage"), "").unwrap();
+    let refresh = d.cx.debug_bounds("usage-refresh").expect("a manual refresh button");
+    d.cx.simulate_click(refresh.center(), Modifiers::none());
+    d.wait("the manual quota refresh", 10, |d| finished(d, 8));
+    d.read(|s| {
+        let usage = &s.antigravity_usage[0];
+        assert!(usage.error.is_some());
+        assert_eq!(usage.fetched_at, Some(updated));
+        assert_eq!(usage.group.as_ref().unwrap().buckets.len(), 2);
+    });
+
+    d.act(|s, cx| {
+        s.refresh_antigravity_usage(cx);
+        s.refresh_antigravity_usage(cx);
+    });
+    d.wait("two overlapping requests share one report", 10, |d| finished(d, 10));
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "--version\nusage\n".repeat(5));
+
+    d.act(|s, cx| {
+        let buckets = &mut s.antigravity_usage[0].group.as_mut().unwrap().buckets;
+        buckets[0].reset_time = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+        buckets[1].disabled = true;
+        cx.notify();
+    });
+    assert!(d.cx.debug_bounds("gemini-quota-detail-0").is_some(), "expired weekly reading");
+    assert!(d.cx.debug_bounds("gemini-quota-detail-1").is_some(), "disabled five-hour window");
+    assert!(d.cx.debug_bounds("usage-refresh").is_some());
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A finished turn is counted: "Chat" in the title bar opens the dashboard
 /// with its tokens, spend and tools, a range can be picked, and Escape closes it.
 #[gpui::test]
@@ -2494,6 +3286,10 @@ fn plays_a_pin_mission_from_the_status_bar(cx: &mut TestAppContext) {
     let (project, config) = fixture();
     let mut d = boot(cx, &config);
     d.settle();
+    assert!(!d.read(|s| s.missions_on()), "missions are disabled by default");
+    assert!(d.cx.debug_bounds("mission-button").is_none());
+    d.act(|s, cx| s.set_missions(true, cx));
+    d.settle();
     let mail = d.cx.debug_bounds("mission-button").expect("the mail icon is in the status bar");
     d.cx.simulate_click(mail.center(), Modifiers::none());
     d.settle();
@@ -2583,6 +3379,7 @@ fn reduced_motion_retries_a_pin_immediately(cx: &mut TestAppContext) {
     let mut d = boot(cx, &config);
     d.settle();
     d.act(|s, cx| {
+        s.set_missions(true, cx);
         let mut mission = Mission::new(99, 7, crate::model::now_ms());
         mission.pin = "1234".into();
         mission.phase = Phase::Recall { tries: 0 };
@@ -2846,5 +3643,108 @@ fn virtualizes_a_long_persisted_thread_while_wheeling(cx: &mut TestAppContext) {
         Some(value) => unsafe { std::env::set_var("CHAT_REDUCE_MOTION", value) },
         None => unsafe { std::env::remove_var("CHAT_REDUCE_MOTION") },
     }
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    d.settle();
+
+    assert!(d.read(|s| s.auto_handoff_on()));
+    let old_id = d.read(|s| s.current_thread().unwrap().id);
+    d.act(|s, cx| {
+        let t = s.current_thread_mut().unwrap();
+        t.submit("first task", "first task".into(), false);
+        t.blocks.push(crate::model::Block::Text("Completed first task.".into()));
+        t.state = crate::model::ThreadState::Done;
+        t.usage = Some((255_000, 1_000_000));
+        s.maybe_auto_handoff(old_id, cx);
+        cx.notify();
+    });
+    d.settle();
+
+    let new_id = d.read(|s| s.current_thread().unwrap().id);
+    assert_ne!(new_id, old_id, "turn-end auto-handoff switches to a fresh thread");
+    let ws = d.ws.clone();
+    let seeded = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    assert!(
+        seeded.contains("Next task: "),
+        "fresh thread composer is seeded with the handoff digest: {seeded:?}"
+    );
+    let old_has_notice = d.read(|s| {
+        s.current_project()
+            .threads
+            .iter()
+            .find(|t| t.id == old_id)
+            .is_some_and(|t| {
+                t.blocks.iter().any(|b| {
+                    matches!(b, crate::model::Block::Notice(text) if text.contains("Context limit reached"))
+                })
+            })
+    });
+    assert!(old_has_notice, "old thread records why it handed off");
+
+    // Switching back to the over-limit thread and submitting triggers the kill switch.
+    d.act(|s, cx| {
+        let idx = s
+            .current_project()
+            .threads
+            .iter()
+            .position(|t| t.id == old_id)
+            .unwrap();
+        s.select_thread(idx, cx);
+    });
+    d.settle();
+    d.input("follow up on bloated thread");
+    d.cx.dispatch_action(super::Submit);
+    d.settle();
+
+    let after_submit_id = d.read(|s| s.current_thread().unwrap().id);
+    assert_ne!(after_submit_id, old_id, "submit kill switch moves to a fresh thread");
+    assert!(
+        d.read(|s| {
+            s.current_thread()
+                .unwrap()
+                .blocks
+                .iter()
+                .any(|b| matches!(b, crate::model::Block::User(m) if m.text == "follow up on bloated thread"))
+        }),
+        "fresh thread submits the user's message"
+    );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn skills_side_tab_keeps_summary_and_profiles_sticky_above_scroll_area(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(1100.), px(700.)));
+    d.settle();
+
+    d.act(|s, cx| {
+        s.side = super::Side::Skills;
+        s.set_side_open(true, false, cx);
+    });
+    d.settle();
+
+    let profile_bounds = d
+        .cx
+        .debug_bounds("skill-profile-all")
+        .expect("Skill Profiles card is visible");
+    let scroll_bounds = d
+        .cx
+        .debug_bounds("side-page")
+        .expect("Skills scroll container is visible");
+    assert!(
+        scroll_bounds.top() >= profile_bounds.bottom(),
+        "Skills scroll area ({scroll_bounds:?}) must sit below sticky profile bar ({profile_bounds:?})"
+    );
+
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
