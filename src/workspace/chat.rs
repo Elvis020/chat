@@ -40,7 +40,6 @@ pub(super) enum TranscriptRow {
         end: usize,
         expanded: bool,
     },
-    Queued(usize),
     Working,
     Problem,
     Changes,
@@ -193,6 +192,31 @@ fn duration(ms: u64) -> String {
 }
 
 /// A quiet line of metadata under a message or turn.
+/// A queued message being dragged to a new place in the queue.
+#[derive(Clone)]
+struct DraggedQueued {
+    id: u64,
+    text: String,
+}
+impl Render for DraggedQueued {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = crate::theme::palette(cx);
+        row()
+            .opacity(0.9)
+            .max_w(px(360.))
+            .px_3()
+            .py_1()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(rgb(colors.popover))
+            .border_1()
+            .border_color(rgb(colors.popover_border))
+            .text_color(rgb(colors.text))
+            .child(icon(IconName::Menu).size(px(13.)))
+            .child(div().truncate().child(self.text.clone()))
+    }
+}
+
 fn meta(colors: Palette, text: String) -> Div {
     div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child(text)
 }
@@ -339,15 +363,28 @@ fn legacy_copy_footers(
     footers
 }
 
-fn activity_rail(colors: Palette, children: Vec<AnyElement>) -> Div {
+fn activity_rail(_colors: Palette, children: Vec<AnyElement>) -> Div {
     col()
-        .ml(px(7.))
-        .pl(px(14.))
         .my(px(2.))
         .gap(px(2.))
-        .border_l_1()
-        .border_color(rgb(colors.row_border))
         .children(children)
+}
+
+/// Truncate long text in the middle so both the leading context and the
+/// trailing filename or clause remain visible.
+fn middle_truncate(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        return text.to_string();
+    }
+    let keep = max_chars - 1;
+    let head = (keep / 3).max(2);
+    let tail = keep - head;
+    let mut out = String::with_capacity(text.len());
+    out.extend(&chars[..head]);
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
 }
 
 /// A choice's mark: a round one for pick-one, a square one for pick-any.
@@ -445,6 +482,47 @@ fn activity_summary(blocks: &[Block]) -> String {
         first.make_ascii_uppercase();
     }
     line
+}
+
+pub(super) fn format_submitted_message(
+    title: &str,
+    shown: &str,
+    text: &str,
+    images: &[ImageAttachment],
+) -> (String, String, String) {
+    if images.is_empty() {
+        return (title.to_string(), shown.to_string(), text.to_string());
+    }
+    let next_title = if !title.trim().is_empty() {
+        title.to_string()
+    } else if images.len() == 1 {
+        "Image 1".to_string()
+    } else {
+        format!("{} images", images.len())
+    };
+    let shown_images = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| format!("![Image {}](<{}>)", i + 1, image.path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let next_shown = if shown.trim().is_empty() {
+        shown_images
+    } else {
+        format!("{shown}\n\n{shown_images}")
+    };
+    let agent_images = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| format!("[Image {}]: @{}", i + 1, image.path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let next_text = if text.trim().is_empty() {
+        agent_images
+    } else {
+        format!("{text}\n\n{agent_images}")
+    };
+    (next_title, next_shown, next_text)
 }
 
 fn dropped_paths(paths: &[PathBuf], root: Option<&Path>, mentions: &mut Vec<FileMention>, window: &Window) -> String {
@@ -620,12 +698,93 @@ pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: 
     entries
 }
 
+/// Maximum width or height (in pixels) for stored chat image attachments.
+const MAX_ATTACHMENT_IMAGE_DIM: u32 = 1280;
+
+/// Downscale an encoded image to fit within `max_dim`×`max_dim` (preserving aspect
+/// ratio) and re-encode as PNG. Returns `None` if decoding/encoding fails or the
+/// image is already within bounds.
+fn downscale_image_bytes(bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    if max_dim == 0 {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    if img.width() <= max_dim && img.height() <= max_dim {
+        return None;
+    }
+    let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    resized.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn store_attachment_image(bytes: &[u8], ext: &str) -> Option<PathBuf> {
+    match downscale_image_bytes(bytes, MAX_ATTACHMENT_IMAGE_DIM) {
+        Some(resized) => crate::agent::store_image(&resized, "png"),
+        None => crate::agent::store_image(bytes, ext),
+    }
+}
+
 impl Workspace {
-    /// Dropped or pasted files and folders, as chips at the caret.
+    /// Store an image file in Chat's images folder when possible so it stays
+    /// available to the agent and transcript, then append it to the composer strip.
+    fn attach_image_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "png".to_string());
+        let stored = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
+            .and_then(|_| std::fs::read(path).ok())
+            .and_then(|bytes| store_attachment_image(&bytes, &ext))
+            .unwrap_or_else(|| path.to_path_buf());
+        self.activate_pending_draft(window, cx);
+        self.composer_images.push(ImageAttachment { path: stored, label });
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Dropped or pasted files and folders: images go to the numbered tile strip
+    /// above the prompt; other files go inline as chips at the caret.
     fn insert_dropped_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         self.activate_pending_draft(window, cx);
+        let mut other_paths = Vec::new();
+        for path in paths {
+            match media::kind(path) {
+                Some(media::Kind::Image) => self.attach_image_path(path, window, cx),
+                Some(media::Kind::Still) => {
+                    if let Some(rendered) = media::still(path) {
+                        let label = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        let stored = std::fs::read(&rendered)
+                            .ok()
+                            .and_then(|bytes| store_attachment_image(&bytes, "png"))
+                            .unwrap_or(rendered);
+                        self.composer_images.push(ImageAttachment { path: stored, label });
+                        self.composer.update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    } else {
+                        other_paths.push(path.clone());
+                    }
+                }
+                _ => other_paths.push(path.clone()),
+            }
+        }
+        if other_paths.is_empty() {
+            return;
+        }
         let root = self.current_project().path.as_deref();
-        let text = dropped_paths(paths, root, &mut self.file_mentions.borrow_mut(), window);
+        let text = dropped_paths(&other_paths, root, &mut self.file_mentions.borrow_mut(), window);
         if text.is_empty() {
             return;
         }
@@ -636,9 +795,9 @@ impl Workspace {
         });
     }
 
-    /// Files copied in Finder go into the message as chips, as if dropped. An
-    /// image on the clipboard goes in as a chip for a copy of it in the images
-    /// folder, unless the text beside it is what was meant.
+    /// Files copied in Finder go into the message (images to the tile strip,
+    /// other files as chips). An image on the clipboard goes into the tile strip,
+    /// unless the text beside it is what was meant.
     fn paste_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let files = crate::pasteboard::files();
         if !files.is_empty() {
@@ -649,11 +808,16 @@ impl Workspace {
         if text.as_deref().is_some_and(crate::pasteboard::prefers_text) {
             return false;
         }
-        let Some(path) = crate::pasteboard::image(cx).and_then(|(bytes, ext)| crate::agent::store_image(&bytes, ext)) else {
+        let Some(path) = crate::pasteboard::image(cx).and_then(|(bytes, ext)| store_attachment_image(&bytes, ext)) else {
             return false;
         };
-        let added = super::mentions::mention("Pasted image", super::mentions::sent_path(&path, None), super::mentions::icon_path(&path, false));
-        self.insert_mention(added, window, cx);
+        self.activate_pending_draft(window, cx);
+        self.composer_images.push(ImageAttachment {
+            path,
+            label: "Pasted image".into(),
+        });
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
         true
     }
 
@@ -726,24 +890,73 @@ impl Workspace {
     ) -> Div {
         let copy_id = ElementId::from(SharedString::from(format!("copy-user-{thread}-{block}")));
         let copied = md::recently_copied(&copy_id);
-        let bubble = div()
+        let (body_text, pictures) = output_images(&message.text);
+        let bubble = col()
             .max_w(relative(0.82))
             .px_4()
             .py(px(10.))
+            .gap(px(8.))
             .rounded(px(18.))
             .border_1()
             .border_color(rgb(colors.border))
             .bg(rgb(colors.selected))
-            .child(md::render(
-                SharedString::from(format!("user-{thread}-{block}")),
-                &message.text,
-                md::Breaks::Hard,
-                colors,
-                mono(),
-                px(crate::theme::mono_size()),
-                Some((self.selection.clone(), block)),
-                Some(on_link.clone()),
-            ));
+            .when(!pictures.is_empty(), |s| {
+                s.child(
+                    row()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .children(pictures.into_iter().enumerate().map(|(idx, path)| {
+                            let badge = format!("Image {}", idx + 1);
+                            let preview_label = SharedString::from(badge.clone());
+                            let tip = format!("{badge} · Click to view");
+                            let open_path = path.clone();
+                            div()
+                                .id(("user-msg-image", thread * 10_000 + block * 100 + idx))
+                                .relative()
+                                .size(px(56.))
+                                .flex_shrink_0()
+                                .rounded(px(10.))
+                                .overflow_hidden()
+                                .bg(rgb(colors.chrome))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(rgb(colors.text)))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .bottom(px(4.))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.text))
+                                        .child(badge),
+                                )
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.preview_image = Some((open_path.clone(), preview_label.clone()));
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .when(!body_text.is_empty(), |s| {
+                s.child(md::render(
+                    SharedString::from(format!("user-{thread}-{block}")),
+                    &body_text,
+                    md::Breaks::Hard,
+                    colors,
+                    mono(),
+                    px(crate::theme::mono_size()),
+                    Some((self.selection.clone(), block)),
+                    Some(on_link.clone()),
+                ))
+            });
         col()
             .group(SharedString::from(format!("user-msg-{thread}-{block}")))
             .w_full()
@@ -799,69 +1012,50 @@ impl Workspace {
             )
     }
 
-    fn queued_block(&self, colors: Palette, n: usize, text: &SharedString) -> Div {
-        col()
-            .w_full()
-            .items_end()
-            .mt_2()
-            .child(
-                col()
-                    .max_w(relative(0.82))
-                    .px_4()
-                    .py(px(10.))
-                    .gap_1()
-                    .rounded(px(16.))
-                    .border_1()
-                    .border_color(rgb(colors.border))
-                    .bg(rgb(colors.panel))
-                    .child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("Queued"))
-                    .child(md::render(SharedString::from(format!("queued-{n}")), text, md::Breaks::Hard, colors, mono(), px(crate::theme::mono_size()), None, None)),
-            )
-    }
-
-    /// Thought progress stays one row tall. Each short vertical marker stands
-    /// for one update; hovering a marker makes its update the persistent one.
-    fn thought_block(&self, colors: Palette, thread: usize, block: usize, text: &str, cx: &mut Context<Self>) -> Div {
+    /// Thought progress stays one flush-left row tall, showing the latest
+    /// update with middle truncation so long thoughts never indent or clip the end.
+    fn thought_block(&self, colors: Palette, _thread: usize, _block: usize, text: &str, _cx: &mut Context<Self>) -> Div {
         let lines = thought_lines(text);
-        let key = (thread, block);
-        let selected = self
-            .thought_selection
-            .get(&key)
-            .copied()
-            .unwrap_or(lines.len() - 1)
-            .min(lines.len() - 1);
-        let mut markers = row().h(px(12.)).gap(px(2.)).flex_shrink_0();
-        for i in 0..lines.len() {
-            markers = markers.child(
-                row()
-                    .id(SharedString::from(format!("thought-{thread}-{block}-{i}")))
-                    .w(px(5.))
-                    .h_full()
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .w(px(2.))
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(if i == selected { colors.muted } else { colors.border })),
-                    )
-                    .on_mouse_move(cx.listener(move |s, _, _, cx| {
-                        if s.thought_selection.get(&key).copied() != Some(i) {
-                            s.thought_selection.insert(key, i);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
+        let latest = lines.last().map(|s| s.as_ref()).unwrap_or("");
+        let shown = middle_truncate(latest, 76);
         row()
-            .h(px(22.))
+            .h(px(24.))
+            .px(px(8.))
             .gap(px(6.))
             .items_center()
-            .text_size(px(crate::theme::scaled_ui(11.5)))
+            .text_size(px(crate::theme::scaled_ui(12.)))
             .text_color(rgb(colors.quiet))
-            .child(markers)
-            .child(one_line(lines[selected].clone(), 19.).flex_1().min_w_0())
+            .child(one_line(shown, 18.).flex_1().min_w_0())
+            .when(lines.len() > 1, |s| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.7))
+                        .child(format!("{}", lines.len())),
+                )
+            })
+    }
+
+    /// Shorten an embedded project root path and middle-truncate long titles so
+    /// the trailing filename or argument stays visible.
+    fn compact_title(&self, raw: &str, max_chars: usize) -> String {
+        let shortened = if let Some(root) = self.current_project().path.as_deref() {
+            let root_str = root.to_string_lossy();
+            let root_no_slash = root_str.trim_start_matches('/');
+            let with_slash = format!("{root_str}/");
+            let no_slash = format!("{root_no_slash}/");
+            if raw.contains(&with_slash) {
+                raw.replace(&with_slash, "")
+            } else if !root_no_slash.is_empty() && raw.contains(&no_slash) {
+                raw.replace(&no_slash, "")
+            } else {
+                raw.to_string()
+            }
+        } else {
+            raw.to_string()
+        };
+        middle_truncate(&shortened, max_chars)
     }
 
     /// A file path as a mono name and a quiet folder, relative to the project:
@@ -924,23 +1118,39 @@ impl Workspace {
             for (i, diff) in tool.diffs.iter().enumerate() {
                 let (adds, dels) = crate::model::count(diff.old.as_deref().unwrap_or(""), &diff.new);
                 let path = diff.path.clone();
+                let (kind_icon, kind_tint) = super::file_kind::file_kind(&path);
+                let file_mark = match tool.status {
+                    Status::Running => spinner(colors).into_any_element(),
+                    Status::Failed => icon(IconName::CircleX)
+                        .size(px(12.))
+                        .text_color(rgb(colors.red))
+                        .into_any_element(),
+                    _ => Icon::empty()
+                        .path(kind_icon)
+                        .size(px(13.))
+                        .text_color(rgb(kind_tint.color(colors)))
+                        .into_any_element(),
+                };
                 lines = lines.child(
                     row()
                         .id(("edit", index * 1000 + i))
-                        .h(px(22.))
-                        .px(px(6.))
+                        .h(px(24.))
+                        .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
-                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_size(px(crate::theme::scaled_ui(12.)))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(colors.hover)))
-                        .child(mark(Glyph::Pencil.into()))
-                        .child(div().text_color(rgb(colors.muted)).child(match (tool.status, diff.old.is_some()) {
+                        .when(tool.status == Status::Running, |s| {
+                            s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45))
+                        })
+                        .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.7)))
+                        .child(div().text_color(rgb(colors.quiet)).child(match (tool.status, diff.old.is_some()) {
                             (Status::Pending, _) => "Wants to edit",
                             (Status::Failed, _) => "Didn't edit",
                             (_, false) => "Created",
                             _ => "Edited",
                         }))
+                        .child(file_mark)
                         .child(self.path_label(window, colors, &diff.path, px(COLUMN - 240.)))
                         .child(stat(colors, adds as u32, dels as u32))
                         .on_mouse_down(MouseButton::Right, {
@@ -966,20 +1176,31 @@ impl Workspace {
         let open = self.open_tools.contains(&key);
         // Thoughts are prose; everything else names a command, file or query.
         let prose = tool.kind == Kind::Think;
+        let read_path = (tool.kind == Kind::Read).then(|| tool.locations.first()).flatten();
+        let verb = if tool.kind == Kind::Execute {
+            "Ran"
+        } else if tool.kind == Kind::Read {
+            "Analyzed"
+        } else {
+            verb
+        };
         let group = SharedString::from(format!("tool-{thread}-{index}"));
         let line = row()
             .id(("tool", index))
             .group(group.clone())
-            .h(px(22.))
-            .px(px(6.))
+            .h(px(24.))
+            .px(px(8.))
             .gap(px(6.))
             .rounded(px(6.))
-            .text_size(px(crate::theme::scaled_ui(11.5)))
+            .text_size(px(crate::theme::scaled_ui(12.)))
             .text_color(rgb(colors.muted))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(colors.hover)))
-            .when(open, |s| s.bg(rgb(colors.hover)))
-            .child(mark(glyph))
+            .when(tool.status == Status::Running, |s| {
+                s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45))
+            })
+            .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.7)))
+            .when(open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.7)))
+            .when(read_path.is_none(), |s| s.child(mark(glyph)))
             .when(!verb.is_empty(), |s| {
                 s.child(
                     div()
@@ -988,9 +1209,18 @@ impl Workspace {
                         .child(verb),
                 )
             })
+            .when_some(read_path, |s, path| {
+                let (kind_icon, kind_tint) = super::file_kind::file_kind(path);
+                s.child(
+                    Icon::empty()
+                        .path(kind_icon)
+                        .size(px(13.))
+                        .text_color(rgb(kind_tint.color(colors))),
+                )
+            })
             .child(
                 line_with_detail(
-                    tool.title.clone(),
+                    self.compact_title(&tool.title, 72),
                     (!detail.is_empty() && (open || tool.status == Status::Failed))
                         .then(|| (SharedString::from(detail), Hsla::from(rgb(colors.quiet)))),
                     18.,
@@ -998,7 +1228,7 @@ impl Workspace {
                 .flex_1()
                 .min_w_0()
                 .text_color(rgb(if open { colors.text } else { colors.muted }))
-                .when(!prose, |s| {
+                .when(!prose && read_path.is_none() && tool.kind != Kind::Execute, |s| {
                     s.font_family(mono())
                         .text_size(px(crate::theme::scaled_mono(11.)))
                 }),
@@ -1177,17 +1407,12 @@ impl Workspace {
         div().child(
             row()
                 .id(SharedString::from(format!("summary-{thread}-{start}")))
-                .h(px(22.))
-                .gap(px(6.))
+                .h(px(24.))
+                .gap(px(5.))
                 .text_size(px(crate::theme::scaled_ui(12.)))
                 .text_color(rgb(colors.quiet))
                 .cursor_pointer()
                 .hover(|s| s.text_color(rgb(colors.muted)))
-                .child(
-                    icon(Glyph::Terminal)
-                        .size(px(12.))
-                        .text_color(rgb(colors.quiet)),
-                )
                 .child(div().whitespace_nowrap().child(line))
                 .child(
                     icon(if open {
@@ -1279,22 +1504,30 @@ impl Workspace {
             })
     }
 
-    fn working_header(&self, colors: Palette, ready: bool) -> Stateful<Div> {
+    fn working_header(&self, colors: Palette, ready: bool, turn_began: Option<i64>) -> Stateful<Div> {
+        let label = if !ready {
+            "Starting the agent…".to_string()
+        } else if let Some(at) = turn_began {
+            let elapsed = (crate::model::now_ms() - at).max(0) as u64;
+            if elapsed >= 1000 {
+                format!("Working for {}", duration(elapsed))
+            } else {
+                "Working…".to_string()
+            }
+        } else {
+            "Working…".to_string()
+        };
         row()
             .id("working-header")
-            .h(px(28.))
-            .gap_2()
-            .text_size(px(crate::theme::scaled_ui(12.5)))
-            .text_color(rgb(colors.muted))
+            .h(px(26.))
+            .gap(px(6.))
+            .text_size(px(crate::theme::scaled_ui(12.)))
+            .text_color(rgb(colors.quiet))
             .child(spinner(colors))
-            .child(if ready {
-                "Working…"
-            } else {
-                "Starting the agent…"
-            })
+            .child(label)
             .child(
                 div()
-                    .text_color(rgb(colors.quiet))
+                    .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.7))
                     .child("esc to interrupt"),
             )
     }
@@ -1330,9 +1563,51 @@ impl Workspace {
         activity_rail(colors, children)
     }
 
-    /// The agent asking before it acts: the question and one button per answer.
+    /// The agent asking before it acts: pending requests stand out as a single
+    /// focused card, while answered permissions collapse into quiet status rows
+    /// so a sequence of allow/deny steps stays easy to scan.
     fn permission_block(&self, colors: Palette, permission: &Permission, cx: &mut Context<Self>) -> Div {
         let id = permission.id;
+        let title = self.compact_title(&permission.title, 76);
+        if let Some(chosen) = &permission.chosen {
+            let allowed = permission.allowed();
+            let (tint_bg, tint_fg) = match allowed {
+                Some(true) => (colors.green_tint, colors.green),
+                Some(false) => (colors.red_tint, colors.red),
+                None => (colors.panel, colors.muted),
+            };
+            return row()
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .child(
+                    icon(Glyph::ShieldCheck)
+                        .size(px(12.))
+                        .text_color(rgb(tint_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(colors.quiet))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(7.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(rgb(tint_bg))
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(tint_fg))
+                        .child(chosen.clone()),
+                );
+        }
         let mut actions = row().gap_2();
         for (i, Answer { id: answer, name, allow }) in permission.answers.iter().enumerate() {
             let (answer, name, allow) = (answer.clone(), name.clone(), *allow);
@@ -1359,10 +1634,10 @@ impl Workspace {
                     .on_click(cx.listener(move |s, _, _, cx| s.answer(id, Some((answer.clone(), name.clone())), cx))),
             );
         }
-        let waiting = permission.chosen.is_none();
         card(colors)
             .my_1()
-            .when(waiting, |s| s.border_color(rgb(colors.blue)))
+            .border_color(rgb(colors.blue))
+            .bg(Hsla::from(rgb(colors.blue_tint)).opacity(0.25))
             .child(
                 row()
                     .min_h(px(40.))
@@ -1370,12 +1645,9 @@ impl Workspace {
                     .pr_2()
                     .py(px(6.))
                     .gap_2()
-                    .child(icon(Glyph::ShieldCheck).text_color(rgb(if waiting { colors.blue } else { colors.quiet })))
-                    .child(div().flex_1().min_w_0().truncate().when(!waiting, |s| s.text_color(rgb(colors.muted))).child(permission.title.clone()))
-                    .map(|s| match &permission.chosen {
-                        None => s.child(actions),
-                        Some(chosen) => s.child(label(colors, chosen.clone()).pr_1()),
-                    }),
+                    .child(icon(Glyph::ShieldCheck).text_color(rgb(colors.blue)))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(actions),
             )
     }
 
@@ -1624,49 +1896,536 @@ impl Workspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(colors.hover)))
                         .child("Review changes")
-                        .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(|s, _, _, cx| {
                             s.side = Side::Changes;
-                            s.set_side_open_from_click(true, !e.is_keyboard(), cx);
+                            s.set_side_open(true, true, cx);
                         })),
                 ),
         )
     }
 
+    /// Open a native file picker to attach files or folders to the active draft.
+    fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Attach to message".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |s, window, cx| {
+                s.insert_dropped_paths(&paths, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn composer_context_shelf(&self, colors: Palette, thread: &Thread) -> Option<Div> {
+        let project = self.current_project();
+        let project_name = project.path.as_ref().map(|_| project.name.clone());
+        let branch = project
+            .path
+            .as_ref()
+            .and_then(|root| self.git_snapshots.get(root))
+            .and_then(|res| res.as_ref().ok())
+            .map(|snap| snap.branch.clone());
+        let usage_pct = thread
+            .usage
+            .filter(|(_, size)| *size > 0)
+            .map(|(used, size)| ((used as f64 / size as f64) * 100.0).round().clamp(0.0, 100.0) as u64);
+        if branch.is_none() && project_name.is_none() && usage_pct.is_none() {
+            return None;
+        }
+
+        let usage_color = match usage_pct {
+            Some(pct) if pct >= 92 => colors.red,
+            Some(pct) if pct >= 80 => colors.amber,
+            _ => colors.muted,
+        };
+
+        Some(
+            row()
+                .w_full()
+                .max_w(px(COLUMN))
+                .mx_auto()
+                .px(px(14.))
+                .child(
+                    row()
+                        .w_full()
+                        .h(px(28.))
+                        .px(px(12.))
+                        .gap(px(10.))
+                        .items_center()
+                        .rounded_t(px(11.))
+                        .bg(rgb(colors.chrome))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(rgb(colors.row_border))
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.muted))
+                        .when_some(branch, |s, branch| {
+                            s.child(
+                                row()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(icon(Glyph::Branch).size(px(12.)).text_color(rgb(colors.quiet)))
+                                    .child(div().font_family(mono()).truncate().max_w(px(180.)).child(branch)),
+                            )
+                        })
+                        .when_some(project_name, |s, name| {
+                            s.child(
+                                row()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(icon(IconName::Folder).size(px(12.)).text_color(rgb(colors.quiet)))
+                                    .child(div().truncate().max_w(px(200.)).child(name)),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when_some(usage_pct, |s, pct| {
+                            s.child(
+                                row()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .text_color(rgb(usage_color))
+                                    .child(icon(Glyph::Gauge).size(px(12.)))
+                                    .child(div().font_family(mono()).child(format!("{pct}%"))),
+                            )
+                        }),
+                ),
+        )
+    }
+
+    /// Messages waiting for the turn to end, in a tray on top of the composer.
+    /// Each can be steered in now, edited in place, deleted, or moved, by drag
+    /// or from its menu.
+    fn queue_tray(&self, colors: Palette, thread: &Thread, top: bool, cx: &mut Context<Self>) -> Option<Div> {
+        if thread.queued.is_empty() {
+            return None;
+        }
+        let count = thread.queued.len();
+        let can_steer = thread.can_steer_now();
+        let editing = self.queue_edit.as_ref().filter(|(t, ..)| *t == thread.id);
+        let small = px(crate::theme::scaled_ui(12.));
+        let button = |id: SharedString| {
+            row()
+                .id(id)
+                .h(px(24.))
+                .px(px(6.))
+                .gap(px(5.))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .text_size(small)
+                .text_color(rgb(colors.muted))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+        };
+        let rows = thread.queued.iter().enumerate().map(|(i, message)| {
+            let id = message.id;
+            let editor = editing.filter(|(_, e, _)| *e == id).map(|(_, _, editor)| editor.clone());
+            let base = row()
+                .id(ElementId::from(SharedString::from(format!("queued-{id}"))))
+                .w_full()
+                .min_h(px(40.))
+                .px(px(12.))
+                .gap(px(10.))
+                .when(i > 0, |s| s.border_t_1().border_color(rgb(colors.row_border)));
+            if let Some(editor) = editor {
+                return base
+                    .py(px(6.))
+                    .items_start()
+                    .child(
+                        div()
+                            .key_context("QueueEdit")
+                            .flex_1()
+                            .min_w_0()
+                            .pt(px(4.))
+                            .text_size(px(crate::theme::scaled_ui(13.)))
+                            .child(Input::new(&editor).appearance(false).p_0()),
+                    )
+                    .child(
+                        button(format!("queued-cancel-{id}").into())
+                            .child("Cancel")
+                            .tooltip(|w, cx| Tooltip::new("Keep it as it was · esc").build(w, cx))
+                            .on_click(cx.listener(|s, _, window, cx| s.finish_queued_edit(false, window, cx))),
+                    )
+                    .child(
+                        button(format!("queued-save-{id}").into())
+                            .text_color(rgb(colors.text))
+                            .child("Save")
+                            .tooltip(|w, cx| Tooltip::new("Save · ↵\nNew line · ⇧↵").build(w, cx))
+                            .on_click(cx.listener(|s, _, window, cx| s.finish_queued_edit(true, window, cx))),
+                    );
+            }
+            let text = message.shown.to_string();
+            let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
+            let dragged = DraggedQueued { id, text: first_line.clone() };
+            base.items_center()
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedQueued>(move |s, _, _, _| s.bg(rgb(colors.hover)))
+                .on_drop(cx.listener(move |s, dragged: &DraggedQueued, _, cx| s.drop_queued(dragged.id, id, cx)))
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from(format!("queued-grip-{id}"))))
+                        .flex_shrink_0()
+                        .cursor_grab()
+                        .text_color(rgb(colors.quiet))
+                        .child(icon(IconName::Menu).size(px(13.)))
+                        .tooltip(|w, cx| Tooltip::new("Drag to reorder").build(w, cx)),
+                )
+                .child(
+                    div()
+                        .id(ElementId::from(SharedString::from(format!("queued-text-{id}"))))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .text_color(rgb(colors.text))
+                        .cursor_text()
+                        .child(first_line)
+                        .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, window, cx| s.edit_queued(id, window, cx))),
+                )
+                .when(can_steer, |s| {
+                    s.child(
+                        button(format!("queued-steer-{id}").into())
+                            .child(icon(IconName::Redo).size(px(12.)))
+                            .child("Steer")
+                            .tooltip(|w, cx| Tooltip::new("Send into the running turn now").build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| s.steer_queued(id, cx))),
+                    )
+                })
+                .child(
+                    button(format!("queued-delete-{id}").into())
+                        .child(icon(IconName::Delete).size(px(13.)))
+                        .tooltip(|w, cx| Tooltip::new("Delete").build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| s.remove_queued(id, cx))),
+                )
+                .child(
+                    button(format!("queued-more-{id}").into())
+                        .child(icon(IconName::Ellipsis).size(px(13.)))
+                        .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                            s.queued_menu(id, i, count, e.position(), window, cx)
+                        })),
+                )
+        });
+        Some(
+            row().w_full().max_w(px(COLUMN)).mx_auto().px(px(14.)).child(
+                col()
+                    .id("queue-tray")
+                    .debug_selector(|| "queue-tray".into())
+                    .w_full()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .when(top, |s| s.rounded_t(px(12.)).border_t_1())
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(rgb(colors.row_border))
+                    .bg(rgb(colors.chrome))
+                    .children(rows),
+            ),
+        )
+    }
+
+    /// The menu behind a queued message's ⋯ button.
+    fn queued_menu(
+        &mut self,
+        id: u64,
+        index: usize,
+        count: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_: &App| {
+            let item = |label: &'static str, enabled: bool, act: fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>)| {
+                let weak = weak.clone();
+                Entry::Item(Item::new(label).disabled(!enabled).on_click(move |window, cx| {
+                    let _ = weak.update(cx, |s, cx| act(s, id, window, cx));
+                }))
+            };
+            vec![
+                item("Edit", true, |s, id, window, cx| s.edit_queued(id, window, cx)),
+                Entry::Separator,
+                item("Send next", index > 0, |s, id, _, cx| s.shift_queued(id, None, cx)),
+                item("Move up", index > 0, |s, id, _, cx| s.shift_queued(id, Some(-1), cx)),
+                item("Move down", index + 1 < count, |s, id, _, cx| s.shift_queued(id, Some(1), cx)),
+                Entry::Separator,
+                item("Delete", true, |s, id, _, cx| s.remove_queued(id, cx)),
+            ]
+        });
+        self.open_popover(true, "queued-menu", position, Corner::BottomRight, 180., None, build, window, cx);
+    }
+
+    fn composer_image_strip(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        if self.composer_images.is_empty() {
+            return None;
+        }
+        Some(
+            row()
+                .px(px(14.))
+                .pt(px(12.))
+                .gap(px(8.))
+                .flex_wrap()
+                .children(self.composer_images.iter().enumerate().map(|(idx, item)| {
+                    let badge = format!("Image {}", idx + 1);
+                    let preview_label = SharedString::from(format!("{badge} · {}", item.label));
+                    let tip = format!("{badge} · {} · Click to view", item.label);
+                    let open_path = item.path.clone();
+                    div()
+                        .id(("composer-image", idx))
+                        .debug_selector(move || format!("composer-image-{idx}"))
+                        .relative()
+                        .size(px(56.))
+                        .flex_shrink_0()
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(rgb(colors.chrome))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(colors.text)).shadow_sm())
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.preview_image = Some((open_path.clone(), preview_label.clone()));
+                            cx.notify();
+                        }))
+                        .child(img(item.path.clone()).size_full().object_fit(ObjectFit::Cover))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(4.))
+                                .bottom(px(4.))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text))
+                                .child(badge),
+                        )
+                        .child(
+                            row()
+                                .id(("remove-composer-image", idx))
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(18.))
+                                .justify_center()
+                                .rounded_full()
+                                .bg(Hsla::from(rgb(colors.background)).opacity(0.86))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .text_color(rgb(colors.muted))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.panel)).text_color(rgb(colors.text)))
+                                .child(icon(IconName::Close).size(px(10.)))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if idx < s.composer_images.len() {
+                                        s.composer_images.remove(idx);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                })),
+        )
+    }
+
+    pub(super) fn image_lightbox_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, label_text) = self.preview_image.as_ref()?;
+        let colors = palette(cx);
+        let tab_path = path.clone();
+        let sys_path = path.clone();
+        let img_path = path.clone();
+        let title_str = label_text.clone();
+
+        Some(
+            div()
+                .id("image-lightbox-backdrop")
+                .debug_selector(|| "image-lightbox".into())
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(Hsla::from(rgb(colors.scrim)).opacity(0.76))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(32.))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.preview_image = None;
+                    cx.notify();
+                }))
+                .child(
+                    col()
+                        .id("image-lightbox-card")
+                        .w(relative(0.84))
+                        .max_w(px(920.))
+                        .h(relative(0.82))
+                        .max_h(px(680.))
+                        .rounded(px(14.))
+                        .bg(rgb(colors.popover))
+                        .border_1()
+                        .border_color(rgb(colors.popover_border))
+                        .shadow_xl()
+                        .overflow_hidden()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            row()
+                                .flex_shrink_0()
+                                .h(px(42.))
+                                .px(px(14.))
+                                .gap(px(8.))
+                                .items_center()
+                                .border_b_1()
+                                .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.7))
+                                .child(icon(Glyph::FileImage).size(px(14.)).text_color(rgb(colors.muted)))
+                                .child(
+                                    one_line(title_str, 18.)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.text)),
+                                )
+                                .child(
+                                    div()
+                                        .id("lightbox-open-tab")
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
+                                        .child("Open in tab")
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.preview_image = None;
+                                            s.open(TabKind::File(tab_path.clone()), cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("lightbox-open-system")
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
+                                        .child("Open in default app")
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_with_system(&sys_path);
+                                        }),
+                                )
+                                .child(
+                                    icon_button(colors, "lightbox-close", IconName::Close, "Close · esc")
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.preview_image = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .p(px(16.))
+                                .bg(rgb(colors.background))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(img_path)
+                                        .size_full()
+                                        .object_fit(ObjectFit::ScaleDown),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn composer_view(&self, colors: Palette, thread: &Thread, window: &Window, cx: &mut Context<Self>) -> Div {
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.composer_images.is_empty();
         let busy = thread.state.busy();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         // The composer sits low in the window, so its menus open upward.
         let agent = self.popover_trigger(
             "agent",
-            option(colors, "agent-button", self.agent_glyph(thread.agent), self.agent_name(thread).to_string(), "Agent"),
+            option(
+                colors,
+                "agent-button",
+                self.agent_glyph(thread.agent),
+                match &thread.switch {
+                    Some(switch) => format!("{} → {}", self.agent_name(thread), switch.to),
+                    None => self.agent_name(thread).to_string(),
+                },
+                "Agent",
+            ),
             Corner::BottomRight,
             260.,
             None,
             |s, weak, _| {
-                let started = s.current_thread().is_some_and(|t| !t.blocks.is_empty());
-                let current = s.current_thread().map(|t| t.agent);
-                let can_hand_off = s.current_thread().is_some_and(Thread::can_hand_off);
-                let label = match (started, can_hand_off) {
-                    (true, true) => "Hand off to",
-                    (true, false) => "Handoff available between turns",
+                let thread = s.current_thread();
+                let started = thread.is_some_and(|t| !t.blocks.is_empty());
+                let current = thread.map(|t| t.agent);
+                let loaded = thread.is_some_and(|t| !t.unloaded);
+                let busy = thread.is_some_and(|t| !t.can_hand_off());
+                let pending = thread.and_then(|t| t.switch.as_ref()).map(|p| (p.agent, p.note != crate::model::NoteStage::None));
+                let mut entries = vec![Entry::Label(match (started, busy) {
                     (false, _) => "Agent",
-                };
-                let mut entries = vec![Entry::Label(label.into())];
-                for (i, spec) in s.settings.agents.iter().enumerate() {
-                    let weak = weak.clone();
-                    let signed_out = s.agent_auth(i) == crate::agent::AuthStatus::SignedOut;
-                    let mut item = Item::new(spec.name.clone())
-                        .icon(super::chrome::agent_glyph(Some(spec)))
-                        .checked(current == Some(i))
-                        .disabled(signed_out || (started && (current == Some(i) || !can_hand_off)))
-                        .on_click(move |window, cx| {
-                            let _ = weak.update(cx, |s, cx| s.request_agent_switch(i, window, cx));
-                        });
-                    if signed_out {
-                        item = item.detail("Not signed in");
+                    (true, false) => "Hand off to",
+                    (true, true) => "Switch after this turn",
+                }.into())];
+                let agent_items = |entries: &mut Vec<Entry>, note: bool| {
+                    for (i, spec) in s.settings.agents.iter().enumerate() {
+                        let weak = weak.clone();
+                        let signed_out = s.agent_auth(i) == crate::agent::AuthStatus::SignedOut;
+                        let waiting = pending == Some((i, note));
+                        let mut item = Item::new(spec.name.clone())
+                            .icon(super::chrome::agent_glyph(Some(spec)))
+                            .checked(if started { waiting } else { current == Some(i) })
+                            .disabled(signed_out || (started && (current == Some(i) || !loaded)))
+                            .on_click(move |window, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    if note {
+                                        s.request_agent_switch_with(i, true, cx)
+                                    } else {
+                                        s.request_agent_switch(i, window, cx)
+                                    }
+                                });
+                            });
+                        if signed_out {
+                            item = item.detail("Not signed in");
+                        } else if waiting {
+                            item = item.detail(if note { "Writing note" } else { "After this turn" });
+                        }
+                        entries.push(Entry::Item(item));
                     }
-                    entries.push(Entry::Item(item));
+                };
+                agent_items(&mut entries, false);
+                if started {
+                    entries.push(Entry::Separator);
+                    entries.push(Entry::Label("Hand off with a note".into()));
+                    agent_items(&mut entries, true);
+                }
+                if pending.is_some() {
+                    let weak = weak.clone();
+                    entries.push(Entry::Separator);
+                    entries.push(Entry::Item(Item::new("Cancel switch").on_click(move |_, cx| {
+                        let _ = weak.update(cx, |s, cx| s.cancel_agent_switch(cx));
+                    })));
                 }
                 entries
             },
@@ -1704,19 +2463,40 @@ impl Workspace {
                     })),
             )
         });
+        let attach = row()
+            .id("attach-files")
+            .size(px(28.))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_full()
+            .bg(rgb(colors.hover))
+            .text_color(rgb(colors.muted))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
+            .active(|s| s.pt(px(1.)).opacity(0.85))
+            .child(icon(IconName::Plus).size(px(13.)))
+            .tooltip(|w, cx| Tooltip::new("Attach files or folders").build(w, cx))
+            .on_click(cx.listener(|s, _, window, cx| s.pick_attachments(window, cx)));
         let stop = busy.then(|| {
             row()
                 .id("stop")
-                .size(px(30.))
+                .size(px(28.))
                 .ml_1()
                 .flex_shrink_0()
                 .justify_center()
                 .rounded_full()
-                .bg(rgb(colors.text))
-                .text_color(rgb(colors.background))
+                .bg(rgb(colors.hover))
+                .border_1()
+                .border_color(rgb(colors.border))
+                .text_color(rgb(colors.muted))
                 .cursor_pointer()
-                .hover(|s| s.opacity(0.9))
-                .child(icon(Glyph::Stop).size(px(12.)))
+                .hover(|s| {
+                    s.bg(rgb(colors.red_tint))
+                        .border_color(rgb(colors.red))
+                        .text_color(rgb(colors.red))
+                })
+                .active(|s| s.pt(px(1.)).opacity(0.85))
+                .child(icon(Glyph::Stop).size(px(11.)))
                 .tooltip(|w, cx| Tooltip::new("Stop · esc").build(w, cx))
                 .on_click(cx.listener(|s, _, _, cx| s.stop(cx)))
         });
@@ -1726,8 +2506,8 @@ impl Workspace {
             .id("send")
             .flex_shrink_0()
             .justify_center()
-            .when(busy, |s| s.h(px(30.)).w(px(68.)).px_2().gap(px(5.)).text_size(px(crate::theme::scaled_ui(12.))))
-            .when(!busy, |s| s.size(px(30.)).rounded_full())
+            .when(busy, |s| s.h(px(28.)).px(px(11.)).gap(px(5.)).text_size(px(crate::theme::scaled_ui(12.))))
+            .when(!busy, |s| s.size(px(28.)).rounded_full())
             .map(|s| {
                 if busy {
                     s.text_color(rgb(if empty { colors.quiet } else { colors.primary_text }))
@@ -1769,15 +2549,19 @@ impl Workspace {
                 row()
                     .id("send-actions")
                     .debug_selector(|| "send-actions".into())
-                    .size(px(30.))
+                    .h(px(28.))
+                    .w(px(24.))
                     .flex_shrink_0()
                     .justify_center()
                     .border_l_1()
-                    .border_color(rgb(if empty {
-                        colors.border
-                    } else {
-                        colors.primary_text
-                    }))
+                    .border_color(
+                        Hsla::from(rgb(if empty {
+                            colors.border
+                        } else {
+                            colors.primary_text
+                        }))
+                        .opacity(0.28),
+                    )
                     .text_color(rgb(if empty {
                         colors.quiet
                     } else {
@@ -1790,12 +2574,12 @@ impl Workspace {
                             s.cursor_pointer().hover(|s| s.bg(rgb(colors.blue_tint)))
                         }
                     })
-                    .child(icon(IconName::ChevronDown).size(px(12.))),
+                    .child(icon(IconName::ChevronDown).size(px(11.))),
                 Corner::BottomRight,
                 250.,
                 None,
                 move |s, weak, cx| {
-                    let draft_empty = s.composer.read(cx).value().trim().is_empty();
+                    let draft_empty = s.composer.read(cx).value().trim().is_empty() && s.composer_images.is_empty();
                     let can_steer = s
                         .current_thread()
                         .filter(|t| t.id == thread_id)
@@ -1844,6 +2628,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .rounded_full()
                 .overflow_hidden()
+                .when(empty, |s| s.border_1().border_color(rgb(colors.border)))
                 .bg(rgb(if empty { colors.hover } else { colors.blue }))
                 .child(primary_send)
                 .child(menu)
@@ -1851,8 +2636,22 @@ impl Workspace {
         } else {
             primary_send.ml_1().into_any_element()
         };
+        let model_group = row()
+            .h(px(28.))
+            .px(px(3.))
+            .gap(px(1.))
+            .items_center()
+            .rounded_full()
+            .bg(rgb(colors.chrome))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .child(agent)
+            .children(model)
+            .children(effort);
         // Soft floating card centered beneath the transcript.
+        let composer_anchors = self.anchors.clone();
         let composer = col()
+            .relative()
             .w_full()
             .max_w(px(COLUMN))
             .mx_auto()
@@ -1860,7 +2659,7 @@ impl Workspace {
             .rounded(px(16.))
             .border_1()
             .border_color(if focused {
-                Hsla::from(rgb(colors.blue)).opacity(0.45)
+                Hsla::from(rgb(colors.text)).opacity(0.22)
             } else {
                 rgb(colors.border).into()
             })
@@ -1875,32 +2674,56 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
+            .children(self.composer_image_strip(colors, cx))
             .child(
-                div().key_context("Composer").flex_1().px(px(16.)).pt(px(14.)).pb(px(6.)).child(
+                div()
+                    .key_context("Composer")
+                    .flex_1()
+                    .px(px(16.))
+                    .pt(px(if self.composer_images.is_empty() { 14. } else { 8. }))
+                    .pb(px(6.))
+                    .child(
                     // No padding of its own, so its text starts at its top-left and chips land true.
                     div().relative().child(Input::new(&self.composer).appearance(false).p_0()).child(self.chip_overlay(colors)),
                 ),
             )
             .child(
                 row()
-                    .h(px(38.))
-                    .px(px(10.))
-                    .pb(px(4.))
-                    .gap(px(2.))
+                    .h(px(40.))
+                    .px(px(12.))
+                    .pb(px(6.))
+                    .gap(px(6.))
+                    .items_center()
+                    .child(attach)
                     .children(mode)
                     .when(thread.session.is_some() && !thread.ready, |s| {
                         s.child(row().px(px(7.)).gap(px(6.)).text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.quiet)).child(spinner(colors)).child("Connecting…"))
                     })
                     .child(div().flex_1())
-                    .child(agent)
-                    .children(model)
-                    .children(effort)
+                    .child(model_group)
                     .children(stop)
                     .child(send),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        composer_anchors.borrow_mut().insert("composer-box", bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             );
         let composer = self.with_command_menu(composer, colors, window, cx);
         let composer = self.with_mention_menu(composer, colors, window, cx);
-        div().w_full().px_5().pb_4().pt_2().child(composer)
+        let shelf = self.composer_context_shelf(colors, thread);
+        let queue = self.queue_tray(colors, thread, shelf.is_none(), cx);
+        let shell = col()
+            .w_full()
+            .children(shelf)
+            .children(queue)
+            .child(composer);
+        div().w_full().px_5().pb_4().pt_2().child(shell)
     }
 
     /// Clicking a link in the transcript: web links go to the browser, paths to
@@ -1984,7 +2807,6 @@ impl Workspace {
                 footer: footers.get(&index).copied(),
             });
         }
-        rows.extend((0..thread.queued.len()).map(TranscriptRow::Queued));
         if thread.state == ThreadState::Running
             && (mode == ActivityMode::Hidden || !thread.blocks.last().is_some_and(is_activity))
         {
@@ -2131,7 +2953,7 @@ impl Workspace {
             TranscriptRow::Activity { start, end, live } => {
                 let mut content = col();
                 if live {
-                    content = content.child(self.working_header(colors, thread.ready));
+                    content = content.child(self.working_header(colors, thread.ready, thread.turn_began));
                 }
                 content
                     .child(self.activity_rail_for(window, colors, thread.id, start, end, cx))
@@ -2239,13 +3061,76 @@ impl Workspace {
                     Block::SignIn { agent, command } => self
                         .sign_in_block(colors, thread.id, index, agent, command.as_deref())
                         .into_any_element(),
-                    Block::Handoff { from, to, .. } => row()
-                        .py(px(6.))
-                        .gap_2()
-                        .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
-                        .child(meta(colors, format!("Handed off from {from} to {to}")))
-                        .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
-                        .into_any_element(),
+                    Block::Handoff { from, to, delta, note, brief, .. } => {
+                        // Only the latest handoff, with nothing said since, can be taken back.
+                        let undoable = thread.undoable_hand_off().is_some()
+                            && !thread.blocks[index + 1..].iter().any(|b| matches!(b, Block::Handoff { .. }));
+                        let mut label = if *delta {
+                            format!("Handed back from {from} to {to} · {to} resumes its session")
+                        } else {
+                            format!("Handed off from {from} to {to}")
+                        };
+                        if *note {
+                            label.push_str(" · with a note");
+                        }
+                        let key = (thread.id, index);
+                        let open = self.open_handoffs.contains(&key);
+                        let divider = row()
+                            .py(px(6.))
+                            .gap_2()
+                            .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
+                            .child(
+                                row()
+                                    .id(ElementId::from(SharedString::from(format!("handoff-{}-{index}", thread.id))))
+                                    .gap_1()
+                                    .px(px(5.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(colors.hover)))
+                                    .child(meta(colors, label))
+                                    .child(meta(colors, if open { "Hide what was sent".into() } else { "Show what was sent".into() }))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if !s.open_handoffs.remove(&key) {
+                                            s.open_handoffs.insert(key);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(undoable, |row| {
+                                row.child(
+                                    div()
+                                        .id(ElementId::from(SharedString::from(format!("undo-handoff-{}-{index}", thread.id))))
+                                        .px(px(5.))
+                                        .rounded(px(6.))
+                                        .text_size(px(crate::theme::scaled_ui(11.)))
+                                        .text_color(rgb(colors.muted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                        .child("Undo")
+                                        .on_click(cx.listener(|s, _, _, cx| s.undo_agent_switch(cx))),
+                                )
+                            })
+                            .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)));
+                        if open {
+                            col()
+                                .child(divider)
+                                .child(
+                                    div()
+                                        .mb_2()
+                                        .p_2()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(rgb(colors.border))
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .line_height(relative(1.5))
+                                        .child(brief.clone()),
+                                )
+                                .into_any_element()
+                        } else {
+                            divider.into_any_element()
+                        }
+                    }
                 };
                 if let Some(footer) = footer
                     && !matches!(block, Block::TurnEnded { .. })
@@ -2257,14 +3142,7 @@ impl Workspace {
                 }
                 content
             }
-            TranscriptRow::Queued(index) => thread.queued.get(index).map_or_else(
-                || div().into_any_element(),
-                |queued| {
-                    self.queued_block(colors, index, &queued.shown)
-                        .into_any_element()
-                },
-            ),
-            TranscriptRow::Working => self.working_header(colors, thread.ready).into_any_element(),
+            TranscriptRow::Working => self.working_header(colors, thread.ready, thread.turn_began).into_any_element(),
             TranscriptRow::Problem => thread.problem.as_ref().map_or_else(
                 || div().into_any_element(),
                 |problem| {
@@ -2635,6 +3513,7 @@ impl Workspace {
         col()
             .id(CHAT_DROP)
             .group(CHAT_DROP)
+            .relative()
             .size_full()
             .debug_selector(|| CHAT_DROP.into())
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
@@ -2662,6 +3541,9 @@ impl Workspace {
                 )
             }))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
+            .when(self.snow_on(), |c| {
+                c.child(super::snow::SnowField::new(colors, self.anchors.clone()))
+            })
             .into_any_element()
     }
 }
@@ -2909,6 +3791,16 @@ mod tests {
     }
 
     #[test]
+    fn middle_truncate_preserves_trailing_end_and_unicode() {
+        assert_eq!(super::middle_truncate("short.rs", 20), "short.rs");
+        let long = "File Users/TT/Documents/personal/ideas/events-management/src/lib/programme-schedule.ts";
+        let truncated = super::middle_truncate(long, 36);
+        assert!(truncated.contains('…'));
+        assert!(truncated.ends_with("programme-schedule.ts"));
+        assert_eq!(truncated.chars().count(), 36);
+    }
+
+    #[test]
     fn durations_read_briefly() {
         assert_eq!(super::duration(42_900), "42s");
         assert_eq!(super::duration(185_000), "3m 05s");
@@ -2919,6 +3811,61 @@ mod tests {
     fn thought_updates_ignore_spacing_lines() {
         let lines = thought_lines("Planning\n\n  Designing  \n\r\nRefining\n");
         assert_eq!(lines, ["Planning", "Designing", "Refining"]);
+    }
+
+    #[test]
+    fn formats_multiple_images_with_cardinality_labels() {
+        use super::{super::ImageAttachment, format_submitted_message};
+        use std::path::PathBuf;
+        let images = vec![
+            ImageAttachment {
+                path: PathBuf::from("/tmp/images/one.png"),
+                label: "Screenshot 1.png".into(),
+            },
+            ImageAttachment {
+                path: PathBuf::from("/tmp/images/two.png"),
+                label: "Screenshot 2.png".into(),
+            },
+        ];
+        let (title, shown, text) = format_submitted_message(
+            "Compare Image 1 and Image 2",
+            "Compare Image 1 and Image 2",
+            "Compare Image 1 and Image 2",
+            &images,
+        );
+        assert_eq!(title, "Compare Image 1 and Image 2");
+        assert!(shown.contains("![Image 1](</tmp/images/one.png>)"));
+        assert!(shown.contains("![Image 2](</tmp/images/two.png>)"));
+        assert!(text.contains("[Image 1]: @/tmp/images/one.png"));
+        assert!(text.contains("[Image 2]: @/tmp/images/two.png"));
+
+        let (empty_title, _, _) = format_submitted_message("", "", "", &images);
+        assert_eq!(empty_title, "2 images");
+    }
+
+    #[test]
+    fn downscales_oversized_png_attachments_only() {
+        let encode_png = |w: u32, h: u32| -> Vec<u8> {
+            let img = image::DynamicImage::new_rgba8(w, h);
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            buf.into_inner()
+        };
+
+        let large = encode_png(2560, 1440);
+        let resized = super::downscale_image_bytes(&large, 1280).expect("2560x1440 should downscale");
+        let decoded = image::load_from_memory(&resized).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1280, 720));
+
+        let portrait = encode_png(1440, 2560);
+        let resized_portrait = super::downscale_image_bytes(&portrait, 1280).expect("1440x2560 should downscale");
+        let decoded_portrait = image::load_from_memory(&resized_portrait).unwrap();
+        assert_eq!((decoded_portrait.width(), decoded_portrait.height()), (720, 1280));
+
+        let small = encode_png(640, 480);
+        assert_eq!(super::downscale_image_bytes(&small, 1280), None);
+        assert_eq!(super::downscale_image_bytes(&encode_png(1280, 1280), 1280), None);
+        assert_eq!(super::downscale_image_bytes(b"not an image", 1280), None);
     }
 }
 
