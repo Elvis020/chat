@@ -16,6 +16,7 @@ pub enum Surface {
     Fade,
     LeftPanel,
     RightPanel,
+    TabSwitch,
     Popover,
     PopoverAbove,
     SubmenuRight,
@@ -73,6 +74,11 @@ pub fn ease_out(t: f32) -> f32 {
     cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
 }
 
+/// Natural, unhurried deceleration `(0.22, 1, 0.36, 1)` for sidebars and view switches.
+pub fn ease_out_natural(t: f32) -> f32 {
+    cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
+}
+
 /// Strong ease-out `(0.23, 1, 0.32, 1)` for popovers, menus, and tooltips.
 pub fn ease_out_snappy(t: f32) -> f32 {
     cubic_bezier(0.23, 1.0, 0.32, 1.0, t)
@@ -101,8 +107,9 @@ impl Surface {
         match self {
             Self::Dialog => point(px(0.), px(20. * remaining)),
             Self::Fade => Point::default(),
-            Self::LeftPanel => point(px(-24. * remaining), px(0.)),
-            Self::RightPanel => point(px(24. * remaining), px(0.)),
+            Self::LeftPanel => Point::default(),
+            Self::RightPanel => Point::default(),
+            Self::TabSwitch => Point::default(),
             Self::Popover => point(px(0.), px(-5. * remaining)),
             Self::PopoverAbove => point(px(0.), px(5. * remaining)),
             Self::SubmenuRight => point(px(-4. * remaining), px(0.)),
@@ -114,6 +121,7 @@ impl Surface {
 
     fn ease(self, t: f32) -> f32 {
         match self {
+            Self::LeftPanel | Self::RightPanel | Self::TabSwitch => ease_out_natural(t),
             Self::Popover | Self::PopoverAbove | Self::SubmenuRight | Self::SubmenuLeft => {
                 ease_out_snappy(t)
             }
@@ -128,8 +136,10 @@ impl Surface {
             (Self::Dialog, false) => Duration::from_millis(180),
             (Self::Fade, true) => Duration::from_millis(240),
             (Self::Fade, false) => Duration::from_millis(160),
-            (Self::LeftPanel | Self::RightPanel, true) => Duration::from_millis(280),
-            (Self::LeftPanel | Self::RightPanel, false) => Duration::from_millis(200),
+            (Self::LeftPanel | Self::RightPanel, true) => Duration::from_millis(300),
+            (Self::LeftPanel | Self::RightPanel, false) => Duration::from_millis(240),
+            (Self::TabSwitch, true) => Duration::from_millis(220),
+            (Self::TabSwitch, false) => Duration::from_millis(160),
             (Self::Popover | Self::PopoverAbove, true) => Duration::from_millis(210),
             (Self::Popover | Self::PopoverAbove, false) => Duration::from_millis(150),
             (Self::SubmenuRight | Self::SubmenuLeft, true) => Duration::from_millis(190),
@@ -205,6 +215,458 @@ impl Transition {
         !reduce
             && !surface.duration(self.target).is_zero()
             && now - self.started < surface.duration(self.target)
+    }
+}
+
+/// Which edge a collapsible side panel slides out from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelEdge {
+    Left,
+    Right,
+}
+
+/// Animates a panel's real layout width from `0` to `width` while keeping its
+/// inner content at full `width` and clipping with `overflow_hidden`.
+pub fn slide_width<E>(
+    id: impl Into<ElementId>,
+    open: bool,
+    edge: PanelEdge,
+    width: Pixels,
+    surface: Surface,
+    child: E,
+) -> PanelReveal<E>
+where
+    E: IntoElement + 'static,
+{
+    PanelReveal {
+        id: id.into(),
+        open,
+        edge,
+        width,
+        surface,
+        started_at: None,
+        child: Some(child),
+    }
+}
+
+pub struct PanelReveal<E> {
+    id: ElementId,
+    open: bool,
+    edge: PanelEdge,
+    width: Pixels,
+    surface: Surface,
+    started_at: Option<Instant>,
+    child: Option<E>,
+}
+
+impl<E> PanelReveal<E> {
+    /// Continue a reveal from the original user action after a remount.
+    pub fn started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> IntoElement for PanelReveal<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for PanelReveal<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("panel reveals always have an id");
+        let open = self.open;
+        let surface = self.surface;
+        let now = Instant::now();
+        let started_at = self.started_at.unwrap_or(now);
+        let reduce = reduced();
+
+        window.with_element_state(global_id, |state: Option<Transition>, window| {
+            let mut state = state.unwrap_or_else(|| Transition::new(open, started_at));
+            let progress = state.sample(surface, now, reduce);
+            if state.target != open {
+                state = Transition {
+                    target: open,
+                    from: progress,
+                    started: now,
+                };
+            }
+            let progress = state.sample(surface, now, reduce);
+            if state.running(surface, now, reduce) {
+                window.request_animation_frame();
+            }
+
+            let current_width = (self.width * progress).max(px(0.));
+            let inner = div()
+                .w(self.width)
+                .h_full()
+                .flex_shrink_0()
+                .child(self.child.take().expect("panel reveal is laid out once"));
+            let mut outer = div()
+                .w(current_width)
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .flex();
+            if self.edge == PanelEdge::Left {
+                outer = outer.justify_end();
+            }
+            let mut child = outer.child(inner).into_any_element();
+            let layout = child.request_layout(window, cx);
+            ((layout, child), state)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+/// Cross-morphs a dual-state sidebar between its collapsed icon strip (`collapsed_width`)
+/// and its expanded panel (`expanded_width`), anchored on the left so icons never slice
+/// off-screen and settling directly onto `collapsed` at `progress == 0`.
+pub fn sidebar_reveal<E1, E2>(
+    id: impl Into<ElementId>,
+    open: bool,
+    expanded_width: Pixels,
+    collapsed_width: Pixels,
+    surface: Surface,
+    expanded: E1,
+    collapsed: E2,
+) -> SidebarReveal<E1, E2>
+where
+    E1: IntoElement + 'static,
+    E2: IntoElement + 'static,
+{
+    SidebarReveal {
+        id: id.into(),
+        open,
+        expanded_width,
+        collapsed_width,
+        surface,
+        started_at: None,
+        expanded: Some(expanded),
+        collapsed: Some(collapsed),
+    }
+}
+
+pub struct SidebarReveal<E1, E2> {
+    id: ElementId,
+    open: bool,
+    expanded_width: Pixels,
+    collapsed_width: Pixels,
+    surface: Surface,
+    started_at: Option<Instant>,
+    expanded: Option<E1>,
+    collapsed: Option<E2>,
+}
+
+impl<E1, E2> SidebarReveal<E1, E2> {
+    pub fn started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+}
+
+impl<E1: IntoElement + 'static, E2: IntoElement + 'static> IntoElement for SidebarReveal<E1, E2> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E1: IntoElement + 'static, E2: IntoElement + 'static> Element for SidebarReveal<E1, E2> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("sidebar reveals always have an id");
+        let open = self.open;
+        let surface = self.surface;
+        let now = Instant::now();
+        let started_at = self.started_at.unwrap_or(now);
+        let reduce = reduced();
+
+        window.with_element_state(global_id, |state: Option<Transition>, window| {
+            let mut state = state.unwrap_or_else(|| Transition::new(open, started_at));
+            let prev = state.sample(surface, now, reduce);
+            if state.target != open {
+                state = Transition {
+                    target: open,
+                    from: prev,
+                    started: now,
+                };
+            }
+            let progress = state.sample(surface, now, reduce);
+            if state.running(surface, now, reduce) {
+                window.request_animation_frame();
+            }
+
+            let expanded = self.expanded.take().expect("expanded child taken once");
+            let collapsed = self.collapsed.take().expect("collapsed child taken once");
+
+            let mut child = if progress <= 0.01 {
+                div()
+                    .w(self.collapsed_width)
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(collapsed)
+                    .into_any_element()
+            } else if progress >= 0.99 {
+                div()
+                    .w(self.expanded_width)
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(expanded)
+                    .into_any_element()
+            } else {
+                let current_width = self.collapsed_width
+                    + (self.expanded_width - self.collapsed_width) * progress;
+                let exp_alpha = ((progress - 0.12) / 0.88).clamp(0., 1.);
+                let col_alpha = (1. - progress * 2.4).clamp(0., 1.);
+                let mut shell = div()
+                    .relative()
+                    .w(current_width)
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(self.expanded_width)
+                            .h_full()
+                            .opacity(exp_alpha)
+                            .child(expanded),
+                    );
+                if col_alpha > 0.01 {
+                    shell = shell.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .bottom_0()
+                            .w(self.collapsed_width)
+                            .opacity(col_alpha)
+                            .child(collapsed),
+                    );
+                }
+                shell.into_any_element()
+            };
+            let layout = child.request_layout(window, cx);
+            ((layout, child), state)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+/// Smoothly expands or collapses a vertical accordion section between `0` and `height`
+/// with coordinated opacity and subtle vertical drift.
+pub fn slide_height<E>(
+    id: impl Into<ElementId>,
+    open: bool,
+    height: Pixels,
+    surface: Surface,
+    child: E,
+) -> AccordionReveal<E>
+where
+    E: IntoElement + 'static,
+{
+    AccordionReveal {
+        id: id.into(),
+        open,
+        height,
+        surface,
+        started_at: None,
+        child: Some(child),
+    }
+}
+
+pub struct AccordionReveal<E> {
+    id: ElementId,
+    open: bool,
+    height: Pixels,
+    surface: Surface,
+    started_at: Option<Instant>,
+    child: Option<E>,
+}
+
+impl<E> AccordionReveal<E> {
+    pub fn started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> IntoElement for AccordionReveal<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for AccordionReveal<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("accordion reveals always have an id");
+        let open = self.open;
+        let surface = self.surface;
+        let now = Instant::now();
+        let started_at = self.started_at.unwrap_or(now);
+        let reduce = reduced();
+
+        window.with_element_state(global_id, |state: Option<Transition>, window| {
+            let mut state = state.unwrap_or_else(|| Transition::new(open, started_at));
+            let prev = state.sample(surface, now, reduce);
+            if state.target != open {
+                state = Transition {
+                    target: open,
+                    from: prev,
+                    started: now,
+                };
+            }
+            let progress = state.sample(surface, now, reduce);
+            if state.running(surface, now, reduce) {
+                window.request_animation_frame();
+            }
+
+            let inner_child = self.child.take().expect("accordion child taken once");
+            let mut elem = if progress >= 0.995 {
+                div().w_full().child(inner_child).into_any_element()
+            } else {
+                let current_h = (self.height * progress).max(px(0.));
+                let drift_y = px(-6. * (1. - progress));
+                div()
+                    .w_full()
+                    .h(current_h)
+                    .overflow_hidden()
+                    .opacity(progress.clamp(0., 1.))
+                    .child(visual_offset(point(px(0.), drift_y), inner_child))
+                    .into_any_element()
+            };
+            let layout = elem.request_layout(window, cx);
+            ((layout, elem), state)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
     }
 }
 
@@ -398,7 +860,7 @@ impl<E: IntoElement + 'static> Element for Entrance<E> {
 
             let mut wrapper = div().opacity(progress);
             if self.fill {
-                wrapper = wrapper.size_full();
+                wrapper = wrapper.size_full().flex().flex_col().min_h_0();
             }
             let mut child = wrapper
                 .child(self.child.take().expect("motion entrance is laid out once"))
@@ -506,5 +968,32 @@ mod tests {
         assert!(Surface::popover(Corner::BottomRight).offset(0.).y > px(0.));
         assert!(Surface::submenu(true).offset(0.).x < px(0.));
         assert!(Surface::submenu(false).offset(0.).x > px(0.));
+    }
+
+    #[test]
+    fn panel_width_transition_reverses_mid_flight_and_hits_endpoints() {
+        let target = px(260.);
+        let start = Instant::now();
+        let opening = Transition::new(true, start);
+        assert_eq!(target * opening.sample(Surface::LeftPanel, start, false), px(0.));
+
+        let halfway = start + Duration::from_millis(95);
+        let mid_progress = opening.sample(Surface::LeftPanel, halfway, false);
+        assert!(mid_progress > 0. && mid_progress < 1.);
+
+        let closing = Transition {
+            target: false,
+            from: mid_progress,
+            started: halfway,
+        };
+        let at_reverse = closing.sample(Surface::LeftPanel, halfway, false);
+        assert!((mid_progress - at_reverse).abs() < f32::EPSILON);
+
+        let end = halfway + Surface::LeftPanel.duration(false);
+        assert_eq!(target * closing.sample(Surface::LeftPanel, end, false), px(0.));
+        assert_eq!(
+            target * opening.sample(Surface::RightPanel, start + Surface::RightPanel.duration(true), false),
+            target
+        );
     }
 }
