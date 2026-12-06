@@ -23,12 +23,17 @@ pub const INSTALL_COMMAND: &str = "brew install codejunkie99/ztk/ztk";
 /// (Codex does not currently have a native `ztk` PreToolUse rewrite hook).
 pub const CODEX_GUIDANCE: &str = "Shell output compression (`ztk`) is installed. Prefix verbose read-only, git, \
 search, test, or build shell commands with `ztk run` (for example `ztk run cargo test`, `ztk run git diff`, \
-`ztk run rg ...`) to reduce context token usage. Pass `ztk run --raw ...` when exact unformatted output is needed.";
+`ztk run rg ...`) to reduce context token usage. Keep test-runner output compact: for `npm test`, \
+`npx vitest`, `npx playwright`, and `cargo test`, use quiet/summary flags or pipe through `ztk run` / tail \
+failing assertions so passing test logs don't bloat context. Pass `ztk run --raw ...` when exact \
+unformatted output is needed.";
 
 /// Concise fallback note for Claude sessions when `ztk` is enabled in Chat but
 /// the native PreToolUse hook is not active.
 pub const FALLBACK_GUIDANCE: &str = "Shell output compression (`ztk`) is available. Prefix verbose git, search, \
-listing, test, or build commands with `ztk run` to save context tokens (use `--raw` when exact output is needed).";
+listing, test, or build commands with `ztk run` to save context tokens (use `--raw` when exact output is needed). \
+Keep test-runner output compact: for `npm test`, `npx vitest`, `npx playwright`, and `cargo test`, use \
+quiet/summary flags or pipe through `ztk run` / tail failing assertions so passing test logs don't bloat context.";
 
 /// Local `ztk` installation and hook status.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -520,5 +525,14 @@ malformed line
         assert!(is_ztk_command("/opt/homebrew/bin/ztk run git diff"));
         assert!(is_ztk_command("cd foo && ztk run ls -la"));
         assert!(!is_ztk_command("cargo test"));
+    }
+
+    #[test]
+    fn guidance_includes_compact_test_runner_instructions() {
+        for text in [CODEX_GUIDANCE, FALLBACK_GUIDANCE] {
+            for term in ["npm test", "npx vitest", "npx playwright", "cargo test", "ztk run"] {
+                assert!(text.contains(term), "guidance missing `{term}`: {text}");
+            }
+        }
     }
 }
