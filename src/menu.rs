@@ -32,6 +32,8 @@ pub struct Item {
     dot: Option<u32>,
     /// Entries shown beside this one when it's highlighted.
     submenu: Option<Builder>,
+    /// Made from the search text, so the search does not filter it out.
+    query: bool,
 }
 impl Item {
     pub fn new(label: impl Into<SharedString>) -> Self {
@@ -48,6 +50,7 @@ impl Item {
             handler: None,
             dot: None,
             submenu: None,
+            query: false,
         }
     }
     pub fn dot(mut self, color: u32) -> Self {
@@ -108,6 +111,8 @@ pub enum Entry {
     Label(SharedString),
     Separator,
     Item(Item),
+    /// An item made from the search text (such as "Create branch …").
+    Query(Rc<dyn Fn(&str) -> Option<Item>>),
 }
 
 pub type Builder = Rc<dyn Fn(&App) -> Vec<Entry>>;
@@ -201,18 +206,23 @@ impl Menu {
     }
     /// While searching, show only matching items, without section chrome.
     fn visible(&self, cx: &App) -> Vec<Entry> {
-        let entries = (self.build)(cx);
-        let query = self
+        let typed = self
             .search
             .as_ref()
-            .map(|s| s.read(cx).value().trim().to_lowercase())
+            .map(|s| s.read(cx).value().trim().to_string())
             .unwrap_or_default();
+        let query = typed.to_lowercase();
+        let entries = (self.build)(cx).into_iter().filter_map(|entry| match entry {
+            Entry::Query(make) if !typed.is_empty() => make(&typed).map(|item| Entry::Item(Item { query: true, ..item })),
+            Entry::Query(_) => None,
+            entry => Some(entry),
+        });
         if query.is_empty() {
-            return entries;
+            return entries.collect();
         }
         entries
-            .into_iter()
             .filter(|e| match e {
+                Entry::Item(item) if item.query => true,
                 Entry::Item(i) => {
                     i.label.to_lowercase().contains(&query)
                         || i.detail
@@ -402,6 +412,8 @@ impl Render for Menu {
                     .text_color(rgb(colors.muted))
                     .child(text)
                     .into_any_element(),
+                // Resolved (or dropped) by `visible`.
+                Entry::Query(_) => div().into_any_element(),
                 Entry::Separator => div()
                     .my(px(4.))
                     .mx(px(-4.))
