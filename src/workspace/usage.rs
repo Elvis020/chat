@@ -1,9 +1,11 @@
 //! The usage widget: opens from the status bar's limit item. The weekly limit is
 //! a bar across the week, and the five-hour one a wedge on a clock face, so how
 //! much is used reads against how much time has gone.
+mod antigravity;
+
 use super::ui::*;
 use super::*;
-use crate::agent::{LimitStatus, RateLimit};
+use crate::agent::{AgentSpec, LimitStatus, RateLimit};
 use std::f32::consts::{PI, TAU};
 
 const WIDTH: f32 = 176.;
@@ -17,6 +19,15 @@ const WEEK: i64 = 7 * 24 * 3600;
 const FIVE_HOURS: i64 = 5 * 3600;
 /// How often the open widget redraws, so the hands and the bar's "now" keep up.
 const TICK: Duration = Duration::from_secs(30);
+
+/// The last successful Gemini reading and the state of its latest refresh.
+pub(super) struct AntigravityUsage {
+    pub(super) spec: AgentSpec,
+    pub(super) group: Option<crate::agent::antigravity_usage::Group>,
+    pub(super) fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) error: Option<String>,
+    pub(super) refreshing: bool,
+}
 
 impl Workspace {
     pub(super) fn toggle_usage(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
@@ -36,6 +47,10 @@ impl Workspace {
                 }
             }
         }));
+        // Opening refreshes the same snapshot used by the footer.
+        if self.current_agent_is_antigravity() {
+            self.refresh_antigravity_usage(cx);
+        }
         cx.notify();
     }
 
@@ -50,6 +65,71 @@ impl Workspace {
         }
     }
 
+    /// Share one background request per agent between opening the popover and clicking Refresh.
+    pub(super) fn refresh_antigravity_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = self
+            .current_thread()
+            .and_then(|thread| self.settings.agents.get(thread.agent))
+            .filter(|spec| spec.uses_antigravity_adapter())
+            .cloned()
+        else {
+            return;
+        };
+
+        let snapshot = match self
+            .antigravity_usage
+            .iter_mut()
+            .find(|usage| usage.spec == spec)
+        {
+            Some(snapshot) if snapshot.refreshing => return,
+            Some(snapshot) => snapshot,
+            None => {
+                self.antigravity_usage.push(AntigravityUsage {
+                    spec: spec.clone(),
+                    group: None,
+                    fetched_at: None,
+                    error: None,
+                    refreshing: false,
+                });
+                self.antigravity_usage
+                    .last_mut()
+                    .expect("the snapshot was just inserted")
+            }
+        };
+        snapshot.refreshing = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn({
+                    let fetch_spec = spec.clone();
+                    async move { crate::agent::antigravity_usage::fetch(&fetch_spec) }
+                })
+                .await;
+            let _ = this.update(cx, |workspace, cx| {
+                let Some(snapshot) = workspace
+                    .antigravity_usage
+                    .iter_mut()
+                    .find(|usage| usage.spec == spec)
+                else {
+                    return;
+                };
+                snapshot.refreshing = false;
+                match report {
+                    Ok(group) => {
+                        snapshot.group = Some(group);
+                        snapshot.fetched_at = Some(chrono::Utc::now());
+                        snapshot.error = None;
+                    }
+                    Err(error) => snapshot.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The current agent's live five-hour and weekly limits.
     fn usage_limits(&self) -> (Option<RateLimit>, Option<RateLimit>) {
         let now = chrono::Utc::now().timestamp();
@@ -60,33 +140,100 @@ impl Workspace {
         (live("five_hour"), live("seven_day"))
     }
 
+    pub(super) fn antigravity_snapshot(&self) -> Option<&AntigravityUsage> {
+        let spec = self
+            .current_thread()
+            .and_then(|thread| self.settings.agents.get(thread.agent))
+            .filter(|spec| spec.uses_antigravity_adapter())?;
+        self.antigravity_usage
+            .iter()
+            .find(|usage| usage.spec == *spec)
+    }
+
+    pub(super) fn gemini_weekly_limit(&self) -> Option<RateLimit> {
+        let group = self.antigravity_snapshot()?.group.as_ref()?;
+        antigravity::chart(antigravity::bucket(group, "weekly"), "seven_day", chrono::Utc::now())
+            .map(|(limit, _)| limit)
+    }
+
+    pub(super) fn current_agent_is_antigravity(&self) -> bool {
+        self.current_thread()
+            .and_then(|thread| self.settings.agents.get(thread.agent))
+            .is_some_and(AgentSpec::uses_antigravity_adapter)
+    }
+
     pub(super) fn usage_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let colors = palette(cx);
-        let (five, week) = self.usage_limits();
-        if five.is_none() && week.is_none() {
+        let antigravity = self.antigravity_snapshot();
+        let is_antigravity = self.current_agent_is_antigravity();
+        let timestamp = chrono::Utc::now();
+        let now = timestamp.timestamp();
+        let group = antigravity.and_then(|snapshot| snapshot.group.as_ref());
+        let updated = antigravity.and_then(|snapshot| snapshot.fetched_at);
+        let weekly_bucket = group.and_then(|g| antigravity::bucket(g, "weekly"));
+        let five_bucket = group.and_then(|g| antigravity::bucket(g, "5h"));
+
+        let (five, week) = if is_antigravity {
+            let chart = |bucket, window| {
+                antigravity::chart(bucket, window, timestamp)
+                    .map(|(limit, tone)| (limit, Some(antigravity::tone_color(tone, colors))))
+            };
+            (chart(five_bucket, "five_hour"), chart(weekly_bucket, "seven_day"))
+        } else {
+            let (five, week) = self.usage_limits();
+            (five.map(|limit| (limit, None)), week.map(|limit| (limit, None)))
+        };
+        if five.is_none() && week.is_none() && !is_antigravity {
             return None;
         }
-        let now = chrono::Utc::now().timestamp();
-        let has_week = week.is_some();
-        let small = px(crate::theme::scaled_ui(10.));
-        let section = || col().px(px(PAD)).py(px(7.));
 
-        let week_section = week.map(|limit| {
+        let fallback = |id, label, bucket| {
+            antigravity::quota_row(id, label, bucket, timestamp, updated, colors)
+        };
+        let week_fallback = (week.is_none() && group.is_some())
+            .then(|| fallback(0, "Weekly limit", weekly_bucket));
+        let five_fallback = (five.is_none() && group.is_some())
+            .then(|| fallback(1, "5h limit", five_bucket));
+        let has_week = week.is_some() || week_fallback.is_some();
+        let small = px(crate::theme::scaled_ui(10.));
+        let section = |id, bucket: Option<&crate::agent::antigravity_usage::Bucket>| {
+            let tip = bucket.and_then(|b| antigravity::chart_tooltip(b, updated));
+            col()
+                .id(id)
+                .px(px(PAD))
+                .py(px(7.))
+                .when_some(tip, |section, tip| {
+                    section.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                })
+        };
+
+        let week_section = week.map(|(limit, quota_color)| {
             let used = limit.used.unwrap_or(0.) as f32;
             let resets = limit.resets_at.unwrap_or(now + WEEK);
             let start = resets - WEEK;
             let gone = ((now - start) as f32 / WEEK as f32).clamp(0., 1.);
-            let pct_color = match limit.status {
+            let pct_color = quota_color.unwrap_or(match limit.status {
                 LimitStatus::Allowed => colors.text,
                 LimitStatus::Warning => colors.amber,
                 LimitStatus::Rejected => colors.red,
-            };
+            });
             let date = |at: i64| {
                 chrono::DateTime::from_timestamp(at, 0)
                     .map(|d| d.with_timezone(&chrono::Local).format("%b %-d").to_string())
                     .unwrap_or_default()
             };
-            section()
+            let percentage = limit.used.map(|u| {
+                if is_antigravity {
+                    format!("{} used", antigravity::used_percent(u))
+                } else {
+                    format!("{}%", u.round() as u32)
+                }
+            });
+
+            section("week-section", weekly_bucket)
+                .debug_selector(|| "usage-week-chart".into())
                 .child(
                     row()
                         .justify_between()
@@ -96,7 +243,7 @@ impl Workspace {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(pct_color))
-                                .child(limit.used.map(|u| format!("{}%", u.round() as u32)).unwrap_or_else(|| "—".into())),
+                                .child(percentage.unwrap_or_else(|| "—".into())),
                         ),
                 )
                 .child(
@@ -104,7 +251,7 @@ impl Workspace {
                         .relative()
                         .w_full()
                         .h(px(BAR))
-                        .child(canvas(|_, _, _| {}, move |b, _, window, _| paint_bar(b, used / 100., colors, window)).size_full())
+                        .child(canvas(|_, _, _| {}, move |b, _, window, _| paint_bar(b, used / 100., quota_color, colors, window)).size_full())
                         // Now, against the week: ahead of it means usage is outpacing time.
                         .child(div().absolute().top(px(-2.)).h(px(BAR + 4.)).left(relative(gone)).ml(px(-1.)).w(px(2.)).rounded(px(1.)).bg(rgb(colors.red))),
                 )
@@ -119,17 +266,24 @@ impl Workspace {
                 )
         });
 
-        let five_section = five.map(|limit| {
+        let five_section = five.map(|(limit, quota_color)| {
             let used = limit.used.unwrap_or(0.) as f32;
             let resets = limit.resets_at.unwrap_or(now + FIVE_HOURS);
-            let fill = match limit.status {
+            let fill = quota_color.unwrap_or(match limit.status {
                 LimitStatus::Allowed => colors.fill_blue,
                 LimitStatus::Warning => colors.fill_amber,
                 LimitStatus::Rejected => colors.fill_red,
-            };
+            });
             let reset_time = chrono::DateTime::from_timestamp(resets, 0)
                 .map(|d| d.with_timezone(&chrono::Local).format("%-I:%M %p").to_string())
                 .unwrap_or_default();
+            let percentage = limit.used.map(|u| {
+                if is_antigravity {
+                    antigravity::used_percent(u)
+                } else {
+                    format!("{}%", u.round() as u32)
+                }
+            });
             let numerals = [(0usize, "12"), (3, "3"), (6, "6"), (9, "9")].map(|(h, n)| {
                 let (x, y) = on_dial(h as f32 / 12. * TAU, CLOCK / 2. - CLOCK * 0.117);
                 div()
@@ -151,7 +305,8 @@ impl Workspace {
                     .child(row().gap(px(5.)).text_size(small).text_color(rgb(colors.muted)).child(swatch).child(name))
                     .child(div().when(!right, |s| s.pl(px(13.))).font_weight(FontWeight::SEMIBOLD).child(value))
             };
-            section()
+            section("five-hour-section", five_bucket)
+                .debug_selector(|| "usage-five-hour-clock".into())
                 // A divider, when the bar sits above.
                 .when(has_week, |s| s.border_t_1())
                 .border_color(rgb(colors.popover_border))
@@ -172,10 +327,12 @@ impl Workspace {
                         .justify_between()
                         .items_start()
                         .mt(px(4.))
-                        .child(legend(div().size(px(8.)).rounded(px(2.)).bg(rgb(fill)), "Used", limit.used.map(|u| format!("{}%", u.round() as u32)).unwrap_or_else(|| "—".into()), false))
+                        .child(legend(div().size(px(8.)).rounded(px(2.)).bg(rgb(fill)), "Used", percentage.unwrap_or_else(|| "—".into()), false))
                         .child(legend(div().w(px(8.)).h(px(2.)).bg(rgb(colors.red)), "Resets", reset_time, true)),
                 )
         });
+
+        let header = is_antigravity.then(|| antigravity::header(antigravity, colors, cx));
 
         Some(
             col()
@@ -196,8 +353,11 @@ impl Workspace {
                         s.close_usage(cx);
                     }
                 }))
+                .children(header)
                 .children(week_section)
+                .children(week_fallback)
                 .children(five_section)
+                .children(five_fallback)
                 .into_any_element(),
         )
     }
@@ -215,10 +375,11 @@ fn with_alpha(color: u32, a: f32) -> Hsla {
 /// The weekly bar's used part blends from blue into amber, then red at the cap.
 const RAMP: [f32; 4] = [0., 0.6, 0.85, 1.];
 
-fn paint_bar(b: Bounds<Pixels>, used: f32, colors: crate::theme::Palette, window: &mut Window) {
+fn paint_bar(b: Bounds<Pixels>, used: f32, quota_color: Option<u32>, colors: crate::theme::Palette, window: &mut Window) {
+    let track = quota_color.unwrap_or(colors.fill_blue);
     let radius = px(4.);
     let (w, h) = (b.size.width, b.size.height);
-    window.paint_quad(fill(b, with_alpha(colors.fill_blue, 0.08)).corner_radii(radius));
+    window.paint_quad(fill(b, with_alpha(track, 0.08)).corner_radii(radius));
     // Hatching for what's left, at 45° whatever the bar's width.
     let used = used.clamp(0., 1.);
     let hatch = Bounds::new(point(b.left() + w * used, b.top()), size(w * (1. - used), h));
@@ -230,7 +391,7 @@ fn paint_bar(b: Bounds<Pixels>, used: f32, colors: crate::theme::Palette, window
             line.move_to(point(x, b.bottom()));
             line.line_to(point(x + h, b.top()));
             if let Ok(path) = line.build() {
-                window.paint_path(path, with_alpha(colors.fill_blue, 0.45));
+                window.paint_path(path, with_alpha(track, 0.45));
             }
             x += step;
         }
@@ -238,7 +399,7 @@ fn paint_bar(b: Bounds<Pixels>, used: f32, colors: crate::theme::Palette, window
     if used <= 0. {
         return;
     }
-    let stops = [colors.fill_blue, colors.fill_blue, colors.fill_amber, colors.fill_red];
+    let stops = quota_color.map_or([colors.fill_blue, colors.fill_blue, colors.fill_amber, colors.fill_red], |color| [color; 4]);
     let shown = Bounds::new(b.origin, size(w * used, h));
     window.with_content_mask(Some(ContentMask { bounds: shown }), |window| {
         for i in 0..RAMP.len() - 1 {
