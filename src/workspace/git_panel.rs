@@ -13,6 +13,14 @@ use gpui_component::{Selectable,
     input::{Input, InputState},
 };
 
+/// The anchor the branch switcher opens at.
+const BRANCH_SWITCHER: &str = "git-branch-switcher";
+
+enum PushEvent {
+    Progress(git::PushProgress),
+    Done(Result<(), String>),
+}
+
 /// The commit message field. It grows with its text until the box is given a
 /// height by dragging its top edge; then it fills that height and scrolls.
 pub(super) fn commit_input(fixed: bool, window: &mut Window, cx: &mut Context<Workspace>) -> Entity<InputState> {
@@ -214,6 +222,7 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let snapshots: Vec<_> = roots.into_iter().map(|root| {
+                        crate::codebase_index::invalidate_cache(&root);
                         let snapshot = git::snapshot(&root);
                         (root, snapshot)
                     }).collect();
@@ -240,6 +249,7 @@ impl Workspace {
                     return;
                 }
                 s.git_snapshots.extend(snapshots);
+                s.refresh_histories(cx);
                 if let Some((key, diff)) = diff {
                     s.git_diffs.insert(key, diff);
                 }
@@ -270,11 +280,13 @@ impl Workspace {
             return;
         };
         self.git_busy = true;
+        self.git_push_progress = matches!(&operation, Operation::Push).then(|| (root.clone(), git::PushProgress::waiting()));
         self.git_running = Some(match &operation {
             Operation::Commit(_) => GitRunning::Commit,
             Operation::Push => GitRunning::Push,
             Operation::UndoCommit => GitRunning::Undo,
             Operation::Stash { .. } | Operation::StashPop(_) | Operation::StashApply(_) | Operation::StashDrop(_) => GitRunning::Stash,
+            Operation::Switch(_) | Operation::SwitchRemote(_) | Operation::CreateBranch(_) => GitRunning::Branch,
             _ => GitRunning::Other,
         });
         self.stash_drop_armed = None;
@@ -288,11 +300,66 @@ impl Workspace {
         let undone = matches!(operation, Operation::UndoCommit)
             .then(|| self.git_snapshot().and_then(|s| s.last_commit.as_ref()).map(|c| c.message.clone()))
             .flatten();
+        if matches!(&operation, Operation::Push) {
+            let (send, receive) = std::sync::mpsc::channel();
+            let push_root = root.clone();
+            std::thread::spawn(move || {
+                let progress_send = send.clone();
+                let result = git::push(&push_root, move |progress| {
+                    let _ = progress_send.send(PushEvent::Progress(progress));
+                });
+                let _ = send.send(PushEvent::Done(result));
+            });
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(60)).await;
+                    let (mut progress, mut done) = (None, None);
+                    while let Ok(event) = receive.try_recv() {
+                        match event {
+                            PushEvent::Progress(update) => progress = Some(update),
+                            PushEvent::Done(result) => done = Some(result),
+                        }
+                    }
+                    let finished = done.is_some();
+                    let updated = this.update(cx, |s, cx| {
+                        if let Some(progress) = progress {
+                            // A rapid stream of CR updates becomes one repaint per tick.
+                            s.git_push_progress = Some((root.clone(), progress));
+                            cx.notify();
+                        }
+                        if let Some(result) = done {
+                            s.git_busy = false;
+                            s.git_running = None;
+                            s.git_push_progress = None;
+                            s.git_revision += 1;
+                            match result {
+                                Err(error) => {
+                                    s.git_errors.insert(folder.clone(), error);
+                                }
+                                Ok(()) => {
+                                    s.clear_commit_message = committed.clone();
+                                    s.restore_commit_message = undone.clone();
+                                }
+                            }
+                            s.git_diffs.clear();
+                            s.refresh_git(cx);
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() || finished {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { git::operate(&root, operation) }).await;
             let _ = this.update(cx, |s, cx| {
                 s.git_busy = false;
                 s.git_running = None;
+                s.git_push_progress = None;
                 s.git_revision += 1;
                 match result {
                     Err(error) => {
@@ -437,6 +504,141 @@ impl Workspace {
         }
     }
 
+    /// The checked-out branch opens a searchable list of local and remote
+    /// branches, plus a create action for the typed branch name.
+    fn branch_switcher(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
+        let enabled = !self.git_busy;
+        let switching = self.git_running == Some(GitRunning::Branch);
+        let branch_tooltip = snapshot.branch.clone();
+        let trigger = div()
+            .id(BRANCH_SWITCHER)
+            .debug_selector(|| BRANCH_SWITCHER.into())
+            .flex_1()
+            .min_w_0()
+            .rounded(px(4.))
+            .child(
+                branch_chip(
+                    colors,
+                    if switching { "Switching…".to_string() } else { snapshot.branch.clone() },
+                )
+                .w_full()
+                .min_w_0()
+                .child(icon(IconName::ChevronDown).size(px(11.)).flex_shrink_0()),
+            )
+            .when(self.popup_anchor != Some(BRANCH_SWITCHER), move |switcher| {
+                switcher.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(format!("Switch branch: {branch_tooltip}")).build(window, cx)
+                })
+            })
+            .map(|switcher| {
+                if enabled {
+                    switcher.cursor_pointer().hover(|switcher| switcher.opacity(0.8))
+                } else {
+                    switcher.opacity(0.5)
+                }
+            });
+
+        if !enabled {
+            return div().min_w_0().child(trigger);
+        }
+
+        let root = snapshot.root.clone();
+        self.popover_trigger(
+            BRANCH_SWITCHER,
+            trigger,
+            Corner::BottomLeft,
+            300.,
+            Some("Switch to or create a branch…"),
+            move |workspace, weak, _| {
+                use crate::menu::{Entry, Item};
+
+                let Some(snapshot) = workspace.git_snapshot().filter(|snapshot| snapshot.root == root) else {
+                    return vec![];
+                };
+                let act = |operation: Operation| {
+                    let weak = weak.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |workspace, cx| workspace.git_operation(operation.clone(), cx));
+                    }
+                };
+
+                // A branch checked out in another worktree cannot be checked out here too.
+                let elsewhere: HashSet<String> = snapshot
+                    .worktrees
+                    .iter()
+                    .filter(|worktree| worktree.path != snapshot.root)
+                    .filter_map(|worktree| worktree.branch.clone())
+                    .collect();
+                let local = snapshot.local_branches.clone();
+                let create = {
+                    let (weak, local) = (weak.clone(), local.clone());
+                    Entry::Query(Rc::new(move |typed: &str| {
+                        let name = typed.trim().to_string();
+                        let item = Item::new(format!("Create branch \"{name}\"")).icon(IconName::Plus);
+
+                        Some(if local.contains(&name) {
+                            item.description("A branch with this name already exists").disabled(true)
+                        } else if !git::valid_branch_name(&name) {
+                            item.description("Not a valid branch name").disabled(true)
+                        } else {
+                            let weak = weak.clone();
+                            item.description("From the current commit, keeping your changes").on_click(move |_, cx| {
+                                let _ = weak.update(cx, |workspace, cx| {
+                                    workspace.git_operation(Operation::CreateBranch(name.clone()), cx)
+                                });
+                            })
+                        })
+                    }))
+                };
+
+                let mut entries = Vec::new();
+                if !local.is_empty() {
+                    entries.push(Entry::Label("Local".into()));
+                    for branch in &local {
+                        let current = *branch == snapshot.branch;
+                        let mut item = Item::new(branch.clone()).icon(Glyph::Branch).checked(current);
+                        if elsewhere.contains(branch) {
+                            item = item.detail("other worktree").disabled(true);
+                        } else if !current {
+                            item = item.on_click(act(Operation::Switch(branch.clone())));
+                        }
+                        entries.push(Entry::Item(item));
+                    }
+                }
+
+                // A local branch wins over every remote with the same branch
+                // name, so an identically named upstream cannot be tracked by accident.
+                let remote: Vec<&String> = snapshot
+                    .remote_branches
+                    .iter()
+                    .filter(|remote| {
+                        remote
+                            .split_once('/')
+                            .is_none_or(|(_, branch)| !local.iter().any(|local| local == branch))
+                    })
+                    .collect();
+                if !remote.is_empty() {
+                    entries.push(Entry::Label("Remote".into()));
+                    for remote in remote {
+                        entries.push(Entry::Item(
+                            Item::new(remote.clone())
+                                .icon(Glyph::Branch)
+                                .on_click(act(Operation::SwitchRemote(remote.clone()))),
+                        ));
+                    }
+                }
+
+                // Search results come first, so Return selects an exact local
+                // or remote match. Creating beside an existing match takes an
+                // explicit click on this trailing action.
+                entries.push(create);
+
+                entries
+            },
+            cx,
+        )
+    }
+
     /// Puts changes aside: all of them, untracked files included, or only what is staged.
     fn stash_button(&self, colors: Palette, any: bool, staged: bool, cx: &mut Context<Self>) -> Div {
         let enabled = any && !self.git_busy;
@@ -575,7 +777,7 @@ impl Workspace {
 
     pub(super) fn changes_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
-        let mut page = col().flex_1().min_h_0();
+        let mut page = col().size_full().flex_1().min_h_0();
         let Some(folder) = self.git_folder() else {
             return page.child(empty(colors, Glyph::Branch, "No project", "Open a project to see Git changes."));
         };
@@ -748,6 +950,14 @@ impl Workspace {
         };
         let height = self.settings.commit_box_height;
         let running = self.git_running;
+        let push_progress = self
+            .git_push_progress
+            .as_ref()
+            .filter(|(root, _)| root == &snapshot.root)
+            .map(|(_, progress)| progress.clone());
+        let push_progress_text = push_progress.as_ref().map(git::PushProgress::text);
+        let push_percent = push_progress.as_ref().and_then(|progress| progress.percent);
+        let pushing_this_root = push_progress.is_some();
         let pushable = !self.git_busy && snapshot.can_push();
         let push_tip: SharedString = match (&snapshot.upstream, snapshot.ahead) {
             _ if snapshot.last_commit.is_none() => "Nothing to push yet".into(),
@@ -756,7 +966,7 @@ impl Workspace {
             (Some(up), n) => format!("Push {n} commit{} to {up}", if n == 1 { "" } else { "s" }).into(),
         };
         let push_label = match running {
-            Some(GitRunning::Push) => "Pushing…".to_string(),
+            Some(GitRunning::Push) if pushing_this_root => "Pushing…".to_string(),
             _ if snapshot.upstream.is_some() && snapshot.ahead > 0 => format!("Push {}", snapshot.ahead),
             _ => "Push".to_string(),
         };
@@ -820,6 +1030,35 @@ impl Workspace {
                             .when(height.is_some(), |s| s.h(relative(1.))),
                     ),
             )
+            .when_some(push_progress_text, |s, progress| {
+                s.child(
+                    row()
+                        .h(px(24.))
+                        .px(px(10.))
+                        .border_t_1()
+                        .border_color(rgb(colors.row_border))
+                        .gap(px(6.))
+                        .child(icon(IconName::ArrowUp).size(px(12.)).text_color(rgb(colors.blue)))
+                        .child(label(colors, progress).flex_1().min_w_0().truncate())
+                        .when_some(push_percent, |row, percent| {
+                            row.child(
+                                div()
+                                    .w(px(64.))
+                                    .h(px(3.))
+                                    .flex_shrink_0()
+                                    .rounded(px(2.))
+                                    .bg(rgb(colors.row_border))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(percent as f32 / 100.))
+                                            .rounded(px(2.))
+                                            .bg(rgb(colors.blue)),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .child(
                 row()
                     .h(px(40.))
@@ -901,13 +1140,34 @@ impl Workspace {
             .gap_2()
             .border_t_1()
             .border_color(rgb(colors.row_border))
-            .child(branch_chip(colors, snapshot.branch.clone()))
+            .child(self.branch_switcher(colors, snapshot, cx))
             .child(div().flex_1())
             .when(!visible.is_empty(), |s| {
                 s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })))
                     .child(stat(colors, adds, dels))
             })
-            .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx));
+            .child(
+                div()
+                    .debug_selector(|| "show-history-summary".into())
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("show-history-summary")
+                            .icon(icon(Glyph::Graph).text_color(rgb(colors.muted)))
+                            .ghost()
+                            .small()
+                            .tooltip("Commit graph")
+                            .on_click(cx.listener({
+                                let root = snapshot.root.clone();
+                                move |s, _, _, cx| s.open_history(root.clone(), cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "stash-summary".into())
+                    .flex_shrink_0()
+                    .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx)),
+            );
         page.child(summary).child(commit_box).children(footer)
     }
 
