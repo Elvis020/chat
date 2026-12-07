@@ -269,6 +269,23 @@ impl Workspace {
         })
         .detach();
     }
+    fn open_pull_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let build: super::popover::Builder = Rc::new(move |_| {
+            let merge = weak.clone();
+            let rebase = weak.clone();
+            vec![
+                crate::menu::Entry::Item(crate::menu::Item::new("Pull (merge)").on_click(move |_, cx| {
+                    let _ = merge.update(cx, |s, cx| s.git_operation(Operation::Pull { rebase: false }, cx));
+                })),
+                crate::menu::Entry::Item(crate::menu::Item::new("Pull & rebase").on_click(move |_, cx| {
+                    let _ = rebase.update(cx, |s, cx| s.git_operation(Operation::Pull { rebase: true }, cx));
+                })),
+            ]
+        });
+        self.open_popover(true, "git-pull-menu", position, Corner::BottomLeft, 170., None, build, window, cx);
+    }
+
     fn git_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.git_busy {
             return;
@@ -284,6 +301,7 @@ impl Workspace {
         self.git_running = Some(match &operation {
             Operation::Commit(_) => GitRunning::Commit,
             Operation::Push => GitRunning::Push,
+            Operation::Pull { .. } => GitRunning::Pull,
             Operation::UndoCommit => GitRunning::Undo,
             Operation::Stash { .. } | Operation::StashPop(_) | Operation::StashApply(_) | Operation::StashDrop(_) => GitRunning::Stash,
             Operation::Switch(_) | Operation::SwitchRemote(_) | Operation::CreateBranch(_) => GitRunning::Branch,
@@ -441,13 +459,57 @@ impl Workspace {
             .when(following, |s| s.child(label(colors, "· this thread").text_size(px(crate::theme::scaled_ui(11.)))))
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.quiet)));
         let folder = folder.to_path_buf();
-        self.popover_trigger("worktree", trigger, Corner::TopRight, 300., None, move |s, weak, _| {
+        self.popover_trigger("worktree", trigger, Corner::TopRight, 300., Some("New worktree branch…"), move |s, weak, _| {
             let Some(snapshot) = s.git_snapshots.get(&s.git_tree_for(&folder)).and_then(|r| r.as_ref().ok()) else {
                 return Vec::new();
             };
             let thread = s.current_thread().map(|t| t.id);
             let reported = s.current_thread().and_then(|t| t.worktrees.get(&folder)).cloned();
-            let mut entries = vec![crate::menu::Entry::Label("Worktrees".into())];
+            let main_root = snapshot.worktrees.first().map(|w| w.path.clone()).unwrap_or_else(|| folder.clone());
+            let elsewhere: HashSet<String> = snapshot
+                .worktrees
+                .iter()
+                .filter_map(|w| w.branch.clone())
+                .collect();
+            let local = snapshot.local_branches.clone();
+            let mut entries = vec![
+                crate::menu::Entry::Query(Rc::new({
+                    let (weak, main_root, elsewhere, local) = (weak.clone(), main_root.clone(), elsewhere.clone(), local.clone());
+                    move |typed: &str| {
+                        let name = typed.trim().to_string();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let item = crate::menu::Item::new(format!("New worktree \"{name}\"")).icon(IconName::Plus);
+                        Some(if !git::valid_branch_name(&name) {
+                            item.description("Not a valid branch name").disabled(true)
+                        } else if elsewhere.contains(&name) {
+                            item.description("Branch already checked out in a worktree").disabled(true)
+                        } else {
+                            let new_branch = !local.contains(&name);
+                            let safe = name.replace(['/', '\\', ' '], "-");
+                            let wt_path = main_root
+                                .parent()
+                                .unwrap_or(&main_root)
+                                .join(format!("{}-{safe}", crate::model::folder_name(&main_root)));
+                            let weak = weak.clone();
+                            item.description(wt_path.display().to_string()).on_click(move |_, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.git_operation(
+                                        Operation::CreateWorktree {
+                                            path: wt_path.clone(),
+                                            branch: name.clone(),
+                                            new_branch,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            })
+                        })
+                    }
+                })),
+                crate::menu::Entry::Label("Worktrees".into()),
+            ];
             for (i, tree) in snapshot.worktrees.iter().enumerate() {
                 let theirs = reported.as_ref().is_some_and(|r| same_dir(r, &tree.path)) || (i == 0 && reported.is_none());
                 let branch = tree.branch.clone().unwrap_or_else(|| "detached".into());
@@ -475,8 +537,135 @@ impl Workspace {
                     });
                 entries.push(crate::menu::Entry::Item(item));
             }
+            if snapshot.worktrees.len() > 1 {
+                entries.push(crate::menu::Entry::Separator);
+                entries.push(crate::menu::Entry::Label("Remove worktree".into()));
+                for tree in snapshot.worktrees.iter().skip(1) {
+                    let title = format!("Remove {}", crate::model::folder_name(&tree.path));
+                    let detail = tree.branch.clone().unwrap_or_else(|| "detached".into());
+                    let (weak, folder, wt_path) = (weak.clone(), folder.clone(), tree.path.clone());
+                    let item = crate::menu::Item::new(title)
+                        .icon(IconName::Delete)
+                        .detail(detail)
+                        .on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                if s.git_picks.get(&(thread, folder.clone())).is_some_and(|p| same_dir(p, &wt_path)) {
+                                    s.git_picks.remove(&(thread, folder.clone()));
+                                }
+                                s.git_operation(Operation::RemoveWorktree { path: wt_path.clone(), force: false }, cx);
+                            });
+                        });
+                    entries.push(crate::menu::Entry::Item(item));
+                }
+            }
             entries
         }, cx)
+    }
+
+    fn branch_diff_picker(&self, colors: Palette, folder: &Path, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
+        let trigger = row()
+            .id("branch-diff-button")
+            .h(px(22.))
+            .px(px(6.))
+            .gap(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(colors.hover)))
+            .child(icon(Glyph::FileDiff).size(px(13.)).text_color(rgb(colors.muted)))
+            .child(label(colors, "Branch diff").text_size(px(crate::theme::scaled_ui(11.))));
+        let folder = folder.to_path_buf();
+        let root = snapshot.root.clone();
+        self.popover_trigger("branch-diff", trigger, Corner::TopRight, 280., Some("Compare against branch…"), move |s, weak, _| {
+            let Some(snapshot) = s.git_snapshots.get(&s.git_tree_for(&folder)).and_then(|r| r.as_ref().ok()) else {
+                return Vec::new();
+            };
+            let tree = s.git_tree_for(&folder);
+            let mut branches: Vec<String> = Vec::new();
+            for preferred in ["main", "master"] {
+                if snapshot.local_branches.iter().any(|b| b == preferred) {
+                    branches.push(preferred.to_string());
+                }
+            }
+            if let Some(upstream) = &snapshot.upstream
+                && !branches.contains(upstream)
+            {
+                branches.push(upstream.clone());
+            }
+            for b in &snapshot.local_branches {
+                if !branches.contains(b) {
+                    branches.push(b.clone());
+                }
+            }
+            for b in &snapshot.remote_branches {
+                if !branches.contains(b) {
+                    branches.push(b.clone());
+                }
+            }
+            let mut entries = vec![crate::menu::Entry::Query(Rc::new({
+                let (weak, tree, root) = (weak.clone(), tree.clone(), root.clone());
+                move |typed: &str| {
+                    let base = typed.trim().to_string();
+                    if base.is_empty() {
+                        return None;
+                    }
+                    let weak = weak.clone();
+                    let (tree, root) = (tree.clone(), root.clone());
+                    Some(
+                        crate::menu::Item::new(format!("Diff against \"{base}\""))
+                            .icon(Glyph::FileDiff)
+                            .on_click(move |_, cx| {
+                                let _ = weak.update(cx, |s, cx| s.open_branch_diff(tree.clone(), root.clone(), base.clone(), cx));
+                            }),
+                    )
+                }
+            }))];
+            if !branches.is_empty() {
+                entries.push(crate::menu::Entry::Label("Base branch".into()));
+                for base in branches.into_iter().take(15) {
+                    let (weak, tree, root, b) = (weak.clone(), tree.clone(), root.clone(), base.clone());
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(base)
+                            .icon(Glyph::Branch)
+                            .on_click(move |_, cx| {
+                                let _ = weak.update(cx, |s, cx| s.open_branch_diff(tree.clone(), root.clone(), b.clone(), cx));
+                            }),
+                    ));
+                }
+            }
+            entries
+        }, cx)
+    }
+
+    fn open_branch_diff(&mut self, folder: PathBuf, root: PathBuf, base: String, cx: &mut Context<Self>) {
+        self.git_errors.remove(&folder);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let diff_text = git::branch_diff(&root, &base)?;
+                    let safe_base = base.replace(['/', '\\', ' ', ':'], "-");
+                    let file_name = format!("branch-diff-{}-vs-{safe_base}.diff", crate::model::folder_name(&root));
+                    let path = std::env::temp_dir().join(file_name);
+                    let body = if diff_text.trim().is_empty() {
+                        format!("# No changes against merge-base with {base}\n")
+                    } else {
+                        diff_text
+                    };
+                    std::fs::write(&path, body).map_err(|e| format!("Could not write branch diff: {e}"))?;
+                    Ok::<PathBuf, String>(path)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(path) => s.open(TabKind::File(path), cx),
+                    Err(err) => {
+                        s.git_errors.insert(folder, err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Give the commit box a height (`None` lets it grow with its text again),
@@ -809,6 +998,7 @@ impl Workspace {
                 .border_color(rgb(colors.row_border))
                 .children(self.folder_picker(colors, cx))
                 .child(div().flex_1())
+                .child(self.branch_diff_picker(colors, &folder, snapshot, cx))
                 .child(self.worktree_picker(colors, &folder, snapshot, cx)),
         );
         let folder = tree;
@@ -970,6 +1160,17 @@ impl Workspace {
             _ if snapshot.upstream.is_some() && snapshot.ahead > 0 => format!("Push {}", snapshot.ahead),
             _ => "Push".to_string(),
         };
+        let pullable = !self.git_busy && snapshot.can_pull();
+        let pull_tip: SharedString = match (&snapshot.upstream, snapshot.behind) {
+            (None, _) => "No upstream branch to pull from".into(),
+            (Some(up), 0) => format!("Pull or rebase from {up}").into(),
+            (Some(up), n) => format!("Pull or rebase {n} commit{} from {up}", if n == 1 { "" } else { "s" }).into(),
+        };
+        let pull_label = match running {
+            Some(GitRunning::Pull) => "Pulling…".to_string(),
+            _ if snapshot.upstream.is_some() && snapshot.behind > 0 => format!("Pull {}", snapshot.behind),
+            _ => "Pull".to_string(),
+        };
         let last = snapshot.last_commit.clone();
         let pushed = snapshot.pushed();
         let commit_box = col()
@@ -1068,6 +1269,15 @@ impl Workspace {
                         bar_button(colors, "push", Some(IconName::ArrowUp), push_label, pushable)
                             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(push_tip.clone()).build(window, cx))
                             .when(pushable, |s| s.on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Push, cx)))),
+                    )
+                    .child(
+                        bar_button(colors, "pull", Some(IconName::ArrowDown), pull_label, pullable)
+                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(pull_tip.clone()).build(window, cx))
+                            .when(pullable, |s| {
+                                s.on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                                    s.open_pull_menu(ev.position(), window, cx);
+                                }))
+                            }),
                     )
                     .child(
                         row()

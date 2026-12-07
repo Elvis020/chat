@@ -4,10 +4,59 @@ use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
 use gpui::{Animation, AnimationExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use gpui_component::{
     Icon, IconName, Sizable, TitleBar, input::Input, tooltip::Tooltip,
 };
+
+static ACTIVITY_CARD_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn activity_card_open() -> bool {
+    ACTIVITY_CARD_OPEN.load(Ordering::Relaxed)
+}
+
+fn set_activity_card_open(open: bool) {
+    ACTIVITY_CARD_OPEN.store(open, Ordering::Relaxed);
+}
+
+#[derive(Clone)]
+struct ActivityEntry {
+    proj_idx: usize,
+    thread_idx: usize,
+    project_name: SharedString,
+    thread_title: SharedString,
+    agent_glyph: Icon,
+    project_hue: u32,
+    state: ThreadState,
+    unread: bool,
+    elapsed_ms: i64,
+}
+
+fn format_elapsed(ms: i64) -> String {
+    let secs = (ms.max(0)) / 1000;
+    if secs < 60 {
+        format!("0:{secs:02}")
+    } else if secs < 3600 {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
+    }
+}
+
+fn activity_pill_label(running: usize, waiting: usize, unread: usize) -> String {
+    if waiting > 0 && running > 0 {
+        format!("Needs you · {waiting} · {running} live")
+    } else if waiting > 0 {
+        format!("Needs you · {waiting}")
+    } else if running > 0 {
+        format!("Working · {running}")
+    } else if unread > 0 {
+        format!("Unread · {unread}")
+    } else {
+        "Ready".to_string()
+    }
+}
 
 /// Threads with nothing new for this long fade back in the list: three days.
 const STALE_THREAD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
@@ -86,7 +135,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::File(_) => Glyph::FileCode.into(),
         TabKind::Diff(_) | TabKind::GitDiff(..) => Glyph::FileDiff.into(),
         TabKind::Commits(_) => Glyph::Graph.into(),
-        TabKind::Terminal(_) => Glyph::Terminal.into(),
+        TabKind::Terminal(_) | TabKind::TerminalSession { .. } => Glyph::Terminal.into(),
         TabKind::ServerLog(..) => Glyph::Zap.into(),
         TabKind::LoginTerminal { .. } => Glyph::Terminal.into(),
         TabKind::Prototype(_) => Glyph::Columns.into(),
@@ -159,10 +208,6 @@ fn pulse(id: impl Into<ElementId>, color: u32, core: Div) -> Div {
         },
     );
     div().relative().child(halo).child(core)
-}
-
-fn dot(color: u32) -> Div {
-    div().size(px(8.)).rounded_full().bg(rgb(color))
 }
 
 /// A project's colour, from its parent folder and name, so it stays put when
@@ -401,7 +446,7 @@ impl Workspace {
                 entries.push(open_with_item(&editors, path, false));
                 entries.extend(link_entries(&weak, path, None, position));
             }
-            if matches!(kind, TabKind::Terminal(_)) {
+            if matches!(kind, TabKind::Terminal(_) | TabKind::TerminalSession { .. }) {
                 entries.push(crate::menu::Entry::Item(
                     crate::menu::Item::new(if pinned { "Unpin" } else { "Pin" }).icon(Glyph::Pin).on_click(act(Workspace::toggle_pin)),
                 ));
@@ -465,6 +510,161 @@ impl Workspace {
         let colors = palette(cx);
         let project = self.current_project();
         let dashboard = self.dashboard_open();
+        let now_ms = crate::model::now_ms();
+
+        let mut running_count = 0usize;
+        let mut waiting_count = 0usize;
+        let mut unread_count = 0usize;
+        let mut active_entries: Vec<ActivityEntry> = Vec::new();
+        let mut recent_entries: Vec<ActivityEntry> = Vec::new();
+
+        for proj_idx in self.visible_project_indices() {
+            let p = &self.projects[proj_idx];
+            let proj_hue = p.path.as_deref().map_or(colors.blue, |path| project_hue(colors, path));
+            for (thread_idx, t) in p.threads.iter().enumerate() {
+                let elapsed_ms = now_ms
+                    .saturating_sub(t.turn_began.or(t.active_at).unwrap_or(now_ms))
+                    .max(0);
+                let agent_glyph = agent_glyph(self.settings.agents.get(t.agent));
+                let entry = ActivityEntry {
+                    proj_idx,
+                    thread_idx,
+                    project_name: p.name.clone().into(),
+                    thread_title: t.title.clone(),
+                    agent_glyph,
+                    project_hue: proj_hue,
+                    state: t.state,
+                    unread: t.unread,
+                    elapsed_ms,
+                };
+                match t.state {
+                    ThreadState::Running => {
+                        running_count += 1;
+                        active_entries.push(entry);
+                    }
+                    ThreadState::Waiting => {
+                        waiting_count += 1;
+                        active_entries.push(entry);
+                    }
+                    _ => {
+                        if t.unread {
+                            unread_count += 1;
+                        }
+                        if t.active_at.is_some() {
+                            recent_entries.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Put waiting threads first, then running, then longest/most recent.
+        active_entries.sort_by_key(|e| {
+            let priority = match e.state {
+                ThreadState::Waiting => 0,
+                ThreadState::Running => 1,
+                _ => 2,
+            };
+            (priority, std::cmp::Reverse(e.elapsed_ms))
+        });
+
+        let card_entries = if !active_entries.is_empty() {
+            active_entries.into_iter().take(6).collect()
+        } else {
+            recent_entries.sort_by_key(|e| e.elapsed_ms);
+            recent_entries.into_iter().take(4).collect()
+        };
+
+        let card_open = activity_card_open();
+        let pill_label = activity_pill_label(running_count, waiting_count, unread_count);
+        let pill_fg = if waiting_count > 0 {
+            colors.blue
+        } else if running_count > 0 {
+            colors.text
+        } else if unread_count > 0 {
+            colors.blue
+        } else {
+            colors.muted
+        };
+        let pill_glyph: AnyElement = if waiting_count > 0 {
+            pulsating_dot("activity-pill-dot", colors.blue)
+        } else if running_count > 0 {
+            pulsating_dot("activity-pill-dot", colors.orange)
+        } else if unread_count > 0 {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(colors.blue))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(colors.green))
+                .into_any_element()
+        };
+
+        let activity_pill = self.anchor(
+            "activity-pill",
+            row()
+                .id("activity-pill")
+                .debug_selector(|| "activity-pill".into())
+                .h(px(24.))
+                .px(px(9.))
+                .gap(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .border_color(Hsla::from(rgb(if card_open {
+                    colors.blue
+                } else {
+                    colors.border
+                }))
+                .opacity(if card_open { 0.75 } else { 0.85 }))
+                .bg(Hsla::from(rgb(if card_open {
+                    colors.selected
+                } else {
+                    colors.panel
+                }))
+                .opacity(0.92))
+                .text_color(rgb(pill_fg))
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                .tooltip(|w, cx| Tooltip::new("Agent activity across threads").build(w, cx))
+                .on_click(cx.listener(|_, _, _, cx| {
+                    set_activity_card_open(!activity_card_open());
+                    cx.notify();
+                }))
+                .child(pill_glyph)
+                .child(div().font_family(mono()).child(pill_label)),
+        );
+
+        let activity_card = card_open.then(|| {
+            let at = self
+                .anchors
+                .borrow()
+                .get("activity-pill")
+                .map(|b| point(b.right(), b.bottom() + px(6.)));
+            let card = self.activity_card_view(
+                colors,
+                card_entries,
+                running_count,
+                waiting_count,
+                cx,
+            );
+            deferred(
+                anchored()
+                    .anchor(Corner::TopRight)
+                    .position(at.unwrap_or_else(|| point(px(640.), px(38.))))
+                    .snap_to_window_with_margin(px(10.))
+                    .child(crate::motion::pop_in("activity-card", card)),
+            )
+            .with_priority(3)
+        });
+
         TitleBar::new()
             .bg(rgb(colors.chrome))
             .border_b_0()
@@ -502,6 +702,7 @@ impl Workspace {
                             .child(div().min_w_0().truncate().child(t.title.clone()))
                     })
                     .child(div().flex_1())
+                    .child(activity_pill)
                     .child(
                         self.anchor(
                             TERMINAL_BUTTON,
@@ -530,7 +731,7 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        toggle(
+                        chrome_icon_button(
                             colors,
                             "toggle-side",
                             IconName::PanelRight,
@@ -538,14 +739,269 @@ impl Workspace {
                             self.side_open,
                         )
                         .debug_selector(|| "toggle-side".into())
-                        .on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.set_side_open(!s.side_open, true, cx);
-                            },
-                        )),
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.set_side_open(!s.side_open, true, cx);
+                        })),
                     ),
             )
+            .when_some(activity_card, |bar, card| bar.child(card))
             .into_any_element()
+    }
+
+    fn activity_card_view(
+        &self,
+        colors: Palette,
+        entries: Vec<ActivityEntry>,
+        running_count: usize,
+        waiting_count: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let max_elapsed = entries
+            .iter()
+            .map(|e| e.elapsed_ms)
+            .max()
+            .unwrap_or(1_000)
+            .max(1_000);
+        let entry_count = entries.len();
+
+        let mut list = col().py(px(4.));
+        if entries.is_empty() {
+            list = list.child(
+                row()
+                    .px(px(14.))
+                    .py(px(20.))
+                    .gap(px(8.))
+                    .justify_center()
+                    .text_color(rgb(colors.muted))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .child(icon(Glyph::Sparkle).size(px(14.)).text_color(rgb(colors.green)))
+                    .child("All agents are ready"),
+            );
+        } else {
+            for (idx, entry) in entries.into_iter().enumerate() {
+                let is_first = idx == 0;
+                let is_last = idx + 1 == entry_count;
+                let ratio = (entry.elapsed_ms as f32 / max_elapsed as f32).clamp(0.10, 1.0);
+                let is_live = matches!(entry.state, ThreadState::Running | ThreadState::Waiting);
+                let bar_color = match entry.state {
+                    ThreadState::Running => colors.orange,
+                    ThreadState::Waiting => colors.blue,
+                    ThreadState::Failed => colors.red,
+                    _ => colors.green,
+                };
+                let status_label = match entry.state {
+                    ThreadState::Running => "Working",
+                    ThreadState::Waiting => "Needs you",
+                    ThreadState::Done => "Done",
+                    ThreadState::Failed => "Failed",
+                    ThreadState::Idle => "Idle",
+                };
+                let proj_idx = entry.proj_idx;
+                let thread_idx = entry.thread_idx;
+
+                list = list.child(
+                    row()
+                        .id(("activity-row", idx))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(10.))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.popover_hover)))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            set_activity_card_open(false);
+                            if s.project != proj_idx {
+                                s.select_project(proj_idx, cx);
+                            }
+                            s.select_thread(thread_idx, cx);
+                            cx.notify();
+                        }))
+                        // Hairline step connector + project-tinted provider badge
+                        .child(
+                            col()
+                                .w(px(24.))
+                                .h(px(36.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .w(px(1.))
+                                        .flex_1()
+                                        .bg(if is_first {
+                                            transparent_black()
+                                        } else {
+                                            Hsla::from(rgb(colors.border)).opacity(0.65)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size(px(24.))
+                                        .rounded(px(7.))
+                                        .bg(Hsla::from(rgb(entry.project_hue)).opacity(0.14))
+                                        .border_1()
+                                        .border_color(Hsla::from(rgb(entry.project_hue)).opacity(0.28))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            entry
+                                                .agent_glyph
+                                                .size(px(12.))
+                                                .text_color(rgb(entry.project_hue)),
+                                        )
+                                        .when(is_live, |b| {
+                                            b.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-4.))
+                                                    .right(px(-4.))
+                                                    .child(pulsating_dot(("card-dot", idx), bar_color)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(1.))
+                                        .flex_1()
+                                        .bg(if is_last {
+                                            transparent_black()
+                                        } else {
+                                            Hsla::from(rgb(colors.border)).opacity(0.65)
+                                        }),
+                                ),
+                        )
+                        // Thread title, project, live bar or clean finished metadata
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            one_line(entry.thread_title, 16.)
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(colors.text)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono())
+                                                .text_size(px(crate::theme::scaled_mono(11.)))
+                                                .text_color(rgb(if is_live { bar_color } else { colors.muted }))
+                                                .child(format_elapsed(entry.elapsed_ms)),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .when(!is_live, |r| {
+                                            r.child(
+                                                icon(if entry.state == ThreadState::Failed {
+                                                    IconName::Close
+                                                } else {
+                                                    IconName::Check
+                                                })
+                                                .size(px(11.))
+                                                .text_color(rgb(if entry.state == ThreadState::Failed {
+                                                    colors.red
+                                                } else {
+                                                    colors.green
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                                .text_color(rgb(if is_live { bar_color } else { colors.quiet }))
+                                                .truncate()
+                                                .child(format!("{} · {}", entry.project_name, status_label)),
+                                        )
+                                        .when(is_live, |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_1()
+                                                    .h(px(3.))
+                                                    .rounded_full()
+                                                    .bg(Hsla::from(rgb(colors.row_border)).opacity(0.8))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(ratio))
+                                                            .rounded_full()
+                                                            .bg(rgb(bar_color)),
+                                                    ),
+                                            )
+                                        }),
+                                ),
+                        )
+                        // Subtle chevron affordance
+                        .child(
+                            icon(IconName::ChevronRight)
+                                .size(px(13.))
+                                .text_color(rgb(colors.quiet)),
+                        ),
+                );
+            }
+        }
+
+        let pill = match (waiting_count, running_count) {
+            (0, 0) => Some(("All clear".to_string(), colors.green, colors.green_tint)),
+            (w, _) if w > 0 => Some((format!("{w} waiting"), colors.blue, colors.blue_tint)),
+            _ => None,
+        };
+
+        col()
+            .id("activity-card")
+            .occlude()
+            .w(px(348.))
+            .rounded(px(11.))
+            .bg(rgb(colors.popover))
+            .border_1()
+            .border_color(rgb(colors.popover_border))
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| {
+                set_activity_card_open(false);
+                cx.notify();
+            }))
+            .child(
+                row()
+                    .h(px(38.))
+                    .px(px(12.))
+                    .justify_between()
+                    .bg(Hsla::from(rgb(colors.panel)).opacity(0.65))
+                    .border_b_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(colors.text))
+                                    .child("Agent Activity"),
+                            )
+                            .when_some(pill, |r, (text, fg, bg)| r.child(semantic_pill(text, fg, bg))),
+                    )
+                    .child(
+                        compact_icon_button(colors, "activity-card-close", IconName::Close, "Close")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                set_activity_card_open(false);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(list)
     }
 
     /// The thread at the top of the list as it's sorted.
@@ -677,19 +1133,35 @@ impl Workspace {
                                     .bg(rgb(bg))
                                     .border_1()
                                     .border_color(rgb(colors.chrome))
+                                    .font_family(mono())
                                     .text_color(rgb(fg))
-                                    .text_size(px(crate::theme::scaled_ui(9.)))
+                                    .text_size(px(crate::theme::scaled_mono(9.)))
                                     .font_weight(FontWeight::BOLD)
+                                    .child(label)
+                            };
+                            let status_pill = |bg: u32, fg: u32, label: &'static str| {
+                                div()
+                                    .h(px(14.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(rgb(bg))
+                                    .border_1()
+                                    .border_color(Hsla::from(rgb(fg)).opacity(0.45))
+                                    .font_family(mono())
+                                    .text_color(rgb(fg))
+                                    .text_size(px(crate::theme::scaled_mono(8.5)))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(label)
                             };
                             let unread_text = if unread > 9 { "9+".to_string() } else { unread.to_string() };
                             let total_text = if thread_count > 99 { "99+".to_string() } else { thread_count.to_string() };
-                            match (unread > 0, running, review, thread_count > 0) {
-                                (true, true, _, _) => s.child(at(pulse(("project-pulse", i), colors.orange, pill(colors.orange, colors.primary_text, unread_text)))),
-                                (true, false, _, _) => s.child(at(pill(colors.blue, colors.primary_text, unread_text))),
-                                (false, true, _, _) => s.child(at(pulse(("project-pulse", i), colors.orange, dot(colors.orange))).mt(px(2.)).mr(px(2.))),
-                                (false, false, true, _) => s.child(at(dot(colors.blue)).mt(px(2.)).mr(px(2.))),
-                                (false, false, false, true) => s.child(at(pill(colors.panel, colors.muted, total_text))),
+                            match (unread > 0, review, thread_count > 0) {
+                                (true, _, _) => s.child(at(pill(colors.blue, colors.primary_text, unread_text))),
+                                (false, true, _) => s.child(at(status_pill(colors.blue_tint, colors.blue, "wait"))),
+                                (false, false, true) => s.child(at(pill(colors.panel, colors.muted, total_text))),
                                 _ => s,
                             }
                         }),
@@ -966,24 +1438,18 @@ impl Workspace {
                         )
                         .child(one_line(t.title.clone(), 17.).flex_1().min_w_0())
                         .map(|s| {
-                            if t.unread && !active {
-                                s.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(rgb(colors.blue_tint))
-                                        .text_color(rgb(colors.blue))
-                                        .text_size(px(crate::theme::scaled_ui(10.)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child("new"),
-                                )
+                            if t.state == ThreadState::Running {
+                                s.child(pulsating_dot(("rail-live-dot", t.id), colors.orange))
+                            } else if t.state == ThreadState::Waiting {
+                                s.child(pulsating_dot(("rail-wait-dot", t.id), colors.blue))
+                            } else if t.unread && !active {
+                                s.child(semantic_pill("new", colors.blue, colors.blue_tint))
                             } else if let Some(at) = t.last_active() {
                                 s.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(crate::theme::scaled_ui(11.)))
+                                        .font_family(mono())
+                                        .text_size(px(crate::theme::scaled_mono(11.)))
                                         .text_color(rgb(colors.quiet))
                                         .child(short_age(at, now_ms)),
                                 )
@@ -1251,17 +1717,18 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if active_project || folder_open { colors.text } else { colors.muted })),
                 )
-                .when(running, |s| {
-                    s.child(pulse(("tree-proj-pulse", proj_idx), colors.orange, dot(colors.orange)))
+                .when(!running && review, |s| {
+                    s.child(semantic_pill("waiting", colors.blue, colors.blue_tint))
                 })
-                .when(!running && (unread > 0 || review), |s| {
-                    s.child(div().size(px(6.)).rounded_full().bg(rgb(colors.blue)))
+                .when(!running && !review && unread > 0, |s| {
+                    s.child(semantic_pill(format!("{unread} new"), colors.blue, colors.blue_tint))
                 })
                 .child(
                     div()
                         .flex_shrink_0()
-                        .min_w(px(14.))
-                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .min_w(px(18.))
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(11.)))
                         .text_color(rgb(colors.quiet))
                         .flex()
                         .justify_end()
@@ -1381,6 +1848,12 @@ impl Workspace {
                                 .gap(px(8.))
                                 .items_center()
                                 .rounded(px(7.))
+                                .border_1()
+                                .border_color(if active {
+                                    Hsla::from(rgb(colors.border)).opacity(0.7)
+                                } else {
+                                    transparent_black()
+                                })
                                 .cursor_pointer()
                                 .text_color(rgb(if active { colors.text } else { colors.muted }))
                                 .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
@@ -1416,24 +1889,18 @@ impl Workspace {
                                     )
                                 })
                                 .map(|s| {
-                                    if t.unread && !active {
-                                        s.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded_full()
-                                                .bg(rgb(colors.blue_tint))
-                                                .text_color(rgb(colors.blue))
-                                                .text_size(px(crate::theme::scaled_ui(10.)))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child("new"),
-                                        )
+                                    if t.state == ThreadState::Running {
+                                        s.child(pulsating_dot(("sidebar-live-dot", t.id), colors.orange))
+                                    } else if t.state == ThreadState::Waiting {
+                                        s.child(pulsating_dot(("sidebar-wait-dot", t.id), colors.blue))
+                                    } else if t.unread && !active {
+                                        s.child(semantic_pill("new", colors.blue, colors.blue_tint))
                                     } else if let Some(at) = t.last_active() {
                                         s.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                                .font_family(mono())
+                                                .text_size(px(crate::theme::scaled_mono(11.)))
                                                 .text_color(rgb(colors.quiet))
                                                 .child(short_age(at, now_ms)),
                                         )
@@ -1790,9 +2257,20 @@ impl Workspace {
             }
             TabKind::Terminal(cwd) => {
                 // With several folders, which one it's in tells the terminals apart.
-                let many = self.current_project().roots().len() > 1;
+                let many = self.active_roots().len() > 1;
                 (
                     "Terminal".to_string(),
+                    if many {
+                        crate::model::folder_name(cwd)
+                    } else {
+                        String::new()
+                    },
+                )
+            }
+            TabKind::TerminalSession { id, cwd } => {
+                let many = self.active_roots().len() > 1;
+                (
+                    format!("Terminal {id}"),
                     if many {
                         crate::model::folder_name(cwd)
                     } else {
@@ -1848,6 +2326,7 @@ impl Workspace {
                     TabKind::GitDiff(path, staged) => format!("{} changes · {}", if *staged { "Staged" } else { "Unstaged" }, full(path)),
                     TabKind::Commits(root) => format!("Commit graph · {}", full(root)),
                     TabKind::Terminal(cwd) => format!("Terminal · {}", full(cwd)),
+                    TabKind::TerminalSession { id, cwd } => format!("Terminal {id} · {}", full(cwd)),
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
                     TabKind::LoginTerminal { cwd, label, .. } => {
                         format!("Sign in · {label}\n{}", full(cwd))
@@ -1972,6 +2451,7 @@ impl Workspace {
             }
             TabKind::Chat
             | TabKind::Terminal(_)
+            | TabKind::TerminalSession { .. }
             | TabKind::ServerLog(..)
             | TabKind::Commits(_)
             | TabKind::Prototype(_)
@@ -1981,29 +2461,56 @@ impl Workspace {
 
     pub(super) fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[self.active];
-        let kind = &tab.kind;
+        let kind = tab.kind.clone();
+        let tab_id = tab.id;
+        self.content_for(&kind, tab_id, window, cx)
+    }
+
+    pub(super) fn content_for(
+        &mut self,
+        kind: &TabKind,
+        tab_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let body = match kind {
             TabKind::Chat => self.chat_view(window, cx),
             TabKind::File(path) => self.file_view(path.clone(), window, cx),
             // With no change to show, the page itself already says why.
-            TabKind::Diff(path) => return self.diff_view(path.clone(), window, cx),
+            TabKind::Diff(path) => self.diff_view(path.clone(), window, cx),
             TabKind::GitDiff(path, staged) => self.git_diff_view(path, *staged, window, cx),
             TabKind::Commits(root) => return self.history_view(root, window, cx),
             TabKind::Terminal(cwd) => return self.terminal_view(cwd, cx),
+            TabKind::TerminalSession { id, cwd } => return self.terminal_session_view(*id, cwd, cx),
             TabKind::ServerLog(name, root) => return self.server_log_view(name, root, cx),
             TabKind::LoginTerminal { id, .. } => return self.login_terminal_view(*id, cx),
             TabKind::Prototype(dir) => {
-                let dir = dir.clone();
-                return self.prototype_view(tab.id, &dir, window, cx);
+                return self.prototype_view(tab_id, dir, window, cx);
             }
         };
+        let colors = palette(cx);
+        let body = if self.thread_find_open
+            && matches!(kind, TabKind::File(_) | TabKind::Diff(_) | TabKind::GitDiff(..))
+            && kind == &self.tabs[self.active].kind
+        {
+            div()
+                .relative()
+                .size_full()
+                .child(body)
+                .child(self.thread_find_bar(colors, cx))
+                .into_any_element()
+        } else {
+            body
+        };
+        if matches!(kind, TabKind::Diff(_)) {
+            return body;
+        }
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {
             TabKind::GitDiff(path, staged) => matches!(self.git_diffs.get(&(path.clone(), *staged)), Some(Err(_))),
             _ => false,
         };
         let Some(reason) = self.stale(kind).filter(|_| !explained) else { return body };
-        let colors = palette(cx);
         col()
             .size_full()
             .child(
@@ -2023,9 +2530,24 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn terminal_session_view(&self, id: usize, cwd: &Path, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        match self.terminals.get(&TerminalKey::Session(id, cwd.to_path_buf())) {
+            Some(Ok(terminal)) => terminal.clone().into_any_element(),
+            Some(Err(error)) => {
+                empty(colors, Glyph::Terminal, "Could not start terminal", error.clone()).into_any_element()
+            }
+            None => empty(colors, Glyph::Terminal, "Terminal", "Open a terminal to start a shell.").into_any_element(),
+        }
+    }
+
     pub(super) fn status(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let working = self.projects.iter().flat_map(|p| &p.threads).filter(|t| t.state.busy()).count();
+        let (diag_errors, diag_warnings) = self.active_roots().into_iter().fold((0usize, 0usize), |(e, w), root| {
+            let (re, rw) = self.diagnostic_summary(Some(root.as_path()));
+            (e + re, w + rw)
+        });
         let limit = self.limit_item(cx);
         let usage = self
             .current_thread()
@@ -2059,6 +2581,35 @@ impl Workspace {
             )
             .when_some(self.mission_button(cx), |s, button| s.child(button))
             .when_some(self.servers_button(cx), |s, button| s.child(button))
+            .when(diag_errors > 0 || diag_warnings > 0, |s| {
+                s.child(
+                    row()
+                        .id("status-diagnostics")
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)))
+                        .when(diag_errors > 0, |s| {
+                            s.child(icon(IconName::TriangleAlert).size(px(12.)).text_color(rgb(colors.red)))
+                                .child(div().text_color(rgb(colors.red)).child(diag_errors.to_string()))
+                        })
+                        .when(diag_warnings > 0, |s| {
+                            s.child(icon(IconName::TriangleAlert).size(px(12.)).text_color(rgb(colors.amber)))
+                                .child(div().text_color(rgb(colors.amber)).child(diag_warnings.to_string()))
+                        })
+                        .tooltip(|w, cx| Tooltip::new("Fix diagnostics in Chat").build(w, cx))
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.active = 0;
+                            s.composer.update(cx, |input, cx| {
+                                input.set_value("Fix the current LSP diagnostics in this project.", window, cx);
+                                input.focus(window, cx);
+                            });
+                            cx.notify();
+                        })),
+                )
+            })
             .child(self.remote_button(cx))
             .child(div().flex_1())
             .when(working > 0, |s| {
@@ -2331,5 +2882,19 @@ mod thread_order_tests {
         assert_eq!(short_age(now - 24 * 60 * 60_000, now), "1d");
         assert_eq!(short_age(now - 7 * 24 * 60 * 60_000, now), "1w");
         assert_eq!(short_age(now + 1, now), "now");
+    }
+
+    #[test]
+    fn activity_helpers_format_elapsed_and_pill_labels() {
+        assert_eq!(super::format_elapsed(-100), "0:00");
+        assert_eq!(super::format_elapsed(4_200), "0:04");
+        assert_eq!(super::format_elapsed(83_000), "1:23");
+        assert_eq!(super::format_elapsed(3_720_000), "1h02m");
+
+        assert_eq!(super::activity_pill_label(0, 0, 0), "Ready");
+        assert_eq!(super::activity_pill_label(0, 0, 3), "Unread · 3");
+        assert_eq!(super::activity_pill_label(2, 0, 1), "Working · 2");
+        assert_eq!(super::activity_pill_label(0, 1, 0), "Needs you · 1");
+        assert_eq!(super::activity_pill_label(2, 1, 0), "Needs you · 1 · 2 live");
     }
 }

@@ -333,6 +333,22 @@ impl Workspace {
         });
 
         let header = is_antigravity.then(|| antigravity::header(antigravity, colors, cx));
+        let refreshing = is_antigravity && antigravity.is_some_and(|snapshot| snapshot.refreshing);
+        let body = col()
+            .relative()
+            .when(refreshing, |s| s.opacity(0.35))
+            .children(week_section)
+            .children(week_fallback)
+            .children(five_section)
+            .children(five_fallback)
+            .when(refreshing, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::Hsla::from(rgb(colors.popover)).opacity(0.45)),
+                )
+            });
 
         Some(
             col()
@@ -354,10 +370,7 @@ impl Workspace {
                     }
                 }))
                 .children(header)
-                .children(week_section)
-                .children(week_fallback)
-                .children(five_section)
-                .children(five_fallback)
+                .child(body)
                 .into_any_element(),
         )
     }

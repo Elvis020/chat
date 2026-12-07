@@ -46,6 +46,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-4", ShowBudget, None),
         KeyBinding::new("cmd-5", ShowSkills, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
+        KeyBinding::new("cmd-j", OpenTerminal, None),
+        KeyBinding::new("cmd-j", OpenTerminal, Some("Composer > Input")),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
         KeyBinding::new("cmd-enter", SteerNow, Some("Composer > Input")),
         KeyBinding::new("shift-enter", SmartNewline, Some("Composer > Input")),

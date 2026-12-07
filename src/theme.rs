@@ -6,9 +6,12 @@ use std::cell::RefCell;
 
 use crate::settings::ThemePreset;
 
-/// The platform's own interface font.
+/// The platform's own interface font, used as fallback when Geist is absent.
 pub const SYSTEM_UI: &str = ".SystemUIFont";
 pub const DEFAULT_MONO: &str = "Menlo";
+/// Preferred default pairing across all sections when installed.
+pub const PREFERRED_UI: &str = "Geist";
+pub const PREFERRED_MONO: &str = "Geist Mono";
 pub const UI_SIZE: f32 = 13.;
 pub const MONO_SIZE: f32 = 12.;
 
@@ -18,6 +21,22 @@ thread_local! {
     /// everything that draws runs on the one UI thread.
     static TYPOGRAPHY: RefCell<(SharedString, SharedString, f32, f32)> =
         RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE));
+    static DEFAULT_FONTS: std::cell::Cell<Option<(&'static str, &'static str)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Resolve the default `(ui, mono)` font families for this machine, preferring
+/// Geist and Geist Mono when installed and falling back to system defaults.
+pub fn default_fonts(cx: &App) -> (&'static str, &'static str) {
+    if let Some(pair) = DEFAULT_FONTS.get() {
+        return pair;
+    }
+    let names = cx.text_system().all_font_names();
+    let ui = if names.iter().any(|n| n == PREFERRED_UI) { PREFERRED_UI } else { SYSTEM_UI };
+    let mono = if names.iter().any(|n| n == PREFERRED_MONO) { PREFERRED_MONO } else { DEFAULT_MONO };
+    let pair = (ui, mono);
+    DEFAULT_FONTS.set(Some(pair));
+    pair
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +257,8 @@ pub fn scaled_mono(size: f32) -> f32 {
 
 /// Switch fonts and their base sizes; `None` means the default. Every window redraws with them.
 pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mono_size: Option<f32>, cx: &mut App) {
-    let (ui, mono) = (SharedString::from(ui.unwrap_or(SYSTEM_UI).to_string()), SharedString::from(mono.unwrap_or(DEFAULT_MONO).to_string()));
+    let (def_ui, def_mono) = default_fonts(cx);
+    let (ui, mono) = (SharedString::from(ui.unwrap_or(def_ui).to_string()), SharedString::from(mono.unwrap_or(def_mono).to_string()));
     TYPOGRAPHY.with_borrow_mut(|t| *t = (ui, mono, ui_size.unwrap_or(UI_SIZE), mono_size.unwrap_or(MONO_SIZE)));
     let t = Theme::global_mut(cx);
     t.font_family = ui_font();
@@ -256,6 +276,8 @@ pub fn sync(window: &mut Window, cx: &mut App) {
 }
 
 pub fn init(cx: &mut App) {
+    let (def_ui, def_mono) = default_fonts(cx);
+    TYPOGRAPHY.with_borrow_mut(|t| *t = (def_ui.into(), def_mono.into(), UI_SIZE, MONO_SIZE));
     cx.set_global(ThemePreset::default());
     apply(cx.window_appearance(), cx);
 }

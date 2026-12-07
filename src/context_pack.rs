@@ -228,6 +228,69 @@ fn build_context_pack_with_head(root: &Path, head_sha: Option<String>) -> Contex
     }
 }
 
+/// Append verified project memories `(kind, key, value)` to `summary` without
+/// exceeding `max_bytes` total length.
+pub fn append_project_memories(
+    summary: &mut String,
+    memories: &[(String, String, String)],
+    max_bytes: usize,
+) {
+    if memories.is_empty() || max_bytes == 0 || summary.len() >= max_bytes {
+        return;
+    }
+
+    let needs_newline = !summary.is_empty() && !summary.ends_with('\n');
+    let header = "Memory:\n";
+    let prefix_len = usize::from(needs_newline) + header.len();
+    if summary.len() + prefix_len >= max_bytes {
+        return;
+    }
+
+    let mut section = String::new();
+    if needs_newline {
+        section.push('\n');
+    }
+    section.push_str(header);
+
+    let mut added = 0usize;
+    for (kind, key, value) in memories {
+        let kind = kind.trim();
+        let key = key.trim();
+        let clean_value: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if key.is_empty() || clean_value.is_empty() {
+            continue;
+        }
+        let line = if kind.is_empty() {
+            format!("- {key}: {clean_value}\n")
+        } else {
+            format!("- [{kind}] {key}: {clean_value}\n")
+        };
+
+        if summary.len() + section.len() + line.len() <= max_bytes {
+            section.push_str(&line);
+            added += 1;
+        } else {
+            let remaining = max_bytes.saturating_sub(summary.len() + section.len());
+            if added == 0 && remaining >= 16 {
+                let mut end = remaining.saturating_sub(4);
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    section.push_str(&line[..end]);
+                    section.push_str("...\n");
+                    added += 1;
+                }
+            }
+            break;
+        }
+    }
+
+    if added > 0 {
+        summary.push_str(&section);
+    }
+}
+
 /// Resolve git `HEAD` commit SHA directly from `.git` files without spawning `git`.
 pub(crate) fn read_head_sha(root: &Path) -> Option<String> {
     let dot_git = root.join(".git");
@@ -1147,5 +1210,27 @@ anyhow = "1"
         dir.write(".git/HEAD", &format!("{sha1}\n"));
         let detached = cached_context_pack(dir.path());
         assert_eq!(detached.head_sha.as_deref(), Some(sha1));
+    }
+
+    #[test]
+    fn append_project_memories_respects_byte_budget_and_formats_cleanly() {
+        let mut summary = String::from("Project: chat\nStack: Rust/Cargo");
+        let memories = vec![
+            ("command".to_string(), "test".to_string(), "cargo test --lib".to_string()),
+            ("fact".to_string(), "render".to_string(), "Uses GPUI\nwith runtime_shaders".to_string()),
+            ("fact".to_string(), "extra".to_string(), "x".repeat(200)),
+        ];
+
+        append_project_memories(&mut summary, &memories, 140);
+        assert!(summary.len() <= 140);
+        assert!(summary.contains("\nMemory:\n"));
+        assert!(summary.contains("- [command] test: cargo test --lib\n"));
+        assert!(summary.contains("- [fact] render: Uses GPUI with runtime_shaders\n"));
+        assert!(!summary.contains(&"x".repeat(50)));
+
+        // Already at or above budget is a no-op.
+        let before = summary.clone();
+        append_project_memories(&mut summary, &memories, before.len());
+        assert_eq!(summary, before);
     }
 }

@@ -749,7 +749,9 @@ fn codebase_indexer_preference_side_panel_and_actions(cx: &mut TestAppContext) {
             let _ = window;
         });
     });
-    d.settle();
+    d.wait("codebase index row", 30, |d| {
+        d.cx.debug_bounds("codebase-index-eligible").is_some()
+    });
     assert!(
         d.cx.debug_bounds("codebase-index-eligible").is_some()
             && d.cx.debug_bounds("codebase-index-action").is_some()
@@ -3672,8 +3674,17 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
     let ws = d.ws.clone();
     let seeded = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert!(
-        seeded.contains("Next task: "),
-        "fresh thread composer is seeded with the handoff digest: {seeded:?}"
+        seeded.trim().is_empty(),
+        "fresh thread composer stays empty for the next task: {seeded:?}"
+    );
+    let has_pending_handoff = d.read(|s| {
+        s.pending_handoff_seed
+            .as_ref()
+            .is_some_and(|(id, digest)| *id == new_id && digest.contains("Completed first task."))
+    });
+    assert!(
+        has_pending_handoff,
+        "fresh thread attaches the handoff digest as pending context"
     );
     let old_has_notice = d.read(|s| {
         s.current_project()

@@ -21,6 +21,8 @@ const PARSE_CACHE_BUCKETS: usize = 32;
 const PARSE_CACHE_ENTRIES_PER_BUCKET: usize = 8;
 const PARSE_CACHE_BYTES_PER_BUCKET: usize = 16 * 1024;
 const CACHEABLE_MARKDOWN_BYTES: usize = 64 * 1024;
+const TEXT_CACHE_ENTRIES: usize = 32;
+const TEXT_CACHE_BYTES: usize = 128 * 1024;
 
 struct ParsedMarkdown {
     id: SharedString,
@@ -34,33 +36,109 @@ impl ParsedMarkdown {
     }
 }
 
+struct TextCacheEntry {
+    hash: u64,
+    text: String,
+    ast: Rc<Node>,
+}
+
 struct ParseCache {
     buckets: Vec<VecDeque<ParsedMarkdown>>,
+    by_text: VecDeque<TextCacheEntry>,
 }
 
 impl Default for ParseCache {
     fn default() -> Self {
         Self {
             buckets: (0..PARSE_CACHE_BUCKETS).map(|_| VecDeque::new()).collect(),
+            by_text: VecDeque::new(),
         }
     }
 }
 
-fn cache_bucket(id: &str) -> usize {
-    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+impl ParseCache {
+    fn get_by_text(&mut self, hash: u64, text: &str) -> Option<Rc<Node>> {
+        let index = self
+            .by_text
+            .iter()
+            .position(|entry| entry.hash == hash && entry.text == text)?;
+        let entry = self
+            .by_text
+            .remove(index)
+            .expect("matching text cache entry exists");
+        let ast = entry.ast.clone();
+        self.by_text.push_back(entry);
+        Some(ast)
+    }
+
+    fn put_by_text(&mut self, hash: u64, text: &str, ast: Rc<Node>) {
+        if let Some(index) = self
+            .by_text
+            .iter()
+            .position(|entry| entry.hash == hash && entry.text == text)
+        {
+            let entry = self
+                .by_text
+                .remove(index)
+                .expect("matching text cache entry exists");
+            self.by_text.push_back(entry);
+            return;
+        }
+        self.by_text.push_back(TextCacheEntry {
+            hash,
+            text: text.to_string(),
+            ast,
+        });
+        while self.by_text.len() > TEXT_CACHE_ENTRIES
+            || (self.by_text.len() > 1
+                && self.by_text.iter().map(|e| e.text.len()).sum::<usize>() > TEXT_CACHE_BYTES)
+        {
+            self.by_text
+                .pop_front()
+                .expect("text cache has an entry while over budget");
+        }
+    }
+}
+
+fn fnv1a_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    });
-    (hash as usize) % PARSE_CACHE_BUCKETS
+    })
+}
+
+fn cache_bucket(id: &str) -> usize {
+    (fnv1a_hash(id) as usize) % PARSE_CACHE_BUCKETS
 }
 
 thread_local! {
     static PARSE_CACHE: RefCell<ParseCache> = RefCell::default();
+    #[cfg(test)]
+    static PARSE_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 fn parse_markdown(text: &str) -> Result<Rc<Node>, ()> {
+    #[cfg(test)]
+    PARSE_COUNT.with(|count| count.set(count.get() + 1));
     markdown::to_mdast(text, &markdown::ParseOptions::gfm())
         .map(Rc::new)
         .map_err(|_| ())
+}
+
+fn parsed_markdown_by_text(text: &str) -> Result<Rc<Node>, ()> {
+    if text.len() > CACHEABLE_MARKDOWN_BYTES {
+        return parse_markdown(text);
+    }
+
+    let hash = fnv1a_hash(text);
+    PARSE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(ast) = cache.get_by_text(hash, text) {
+            return Ok(ast);
+        }
+        let ast = parse_markdown(text)?;
+        cache.put_by_text(hash, text, ast.clone());
+        Ok(ast)
+    })
 }
 
 fn parsed_markdown(id: &SharedString, text: &str) -> Result<Rc<Node>, ()> {
@@ -68,33 +146,47 @@ fn parsed_markdown(id: &SharedString, text: &str) -> Result<Rc<Node>, ()> {
         return parse_markdown(text);
     }
 
+    let hash = fnv1a_hash(text);
     PARSE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let entries = &mut cache.buckets[cache_bucket(id)];
-        if let Some(index) = entries
+        let bucket = cache_bucket(id);
+        if let Some(index) = cache.buckets[bucket]
             .iter()
             .position(|entry| entry.id == *id && entry.text == text)
         {
-            let entry = entries.remove(index).expect("matching cache entry exists");
+            let entry = cache.buckets[bucket]
+                .remove(index)
+                .expect("matching cache entry exists");
             let ast = entry.ast.clone();
-            entries.push_back(entry);
+            cache.buckets[bucket].push_back(entry);
             return Ok(ast);
         }
 
         // Streaming text only needs its newest source under a render id; old
         // prefixes can never be shown again and would otherwise consume the
         // complete cache budget.
-        while let Some(index) = entries.iter().position(|entry| entry.id == *id) {
-            entries.remove(index).expect("matching render id exists");
+        while let Some(index) = cache.buckets[bucket]
+            .iter()
+            .position(|entry| entry.id == *id)
+        {
+            cache.buckets[bucket]
+                .remove(index)
+                .expect("matching render id exists");
         }
 
-        let ast = parse_markdown(text)?;
+        let ast = if let Some(ast) = cache.get_by_text(hash, text) {
+            ast
+        } else {
+            let ast = parse_markdown(text)?;
+            cache.put_by_text(hash, text, ast.clone());
+            ast
+        };
         let entry = ParsedMarkdown {
             id: id.clone(),
             text: text.to_string(),
-            ast,
+            ast: ast.clone(),
         };
-        let ast = entry.ast.clone();
+        let entries = &mut cache.buckets[bucket];
         entries.push_back(entry);
 
         while entries.len() > PARSE_CACHE_ENTRIES_PER_BUCKET
@@ -113,6 +205,12 @@ fn parsed_markdown(id: &SharedString, text: &str) -> Result<Rc<Node>, ()> {
 #[cfg(test)]
 fn clear_parse_cache() {
     PARSE_CACHE.with(|cache| *cache.borrow_mut() = ParseCache::default());
+    PARSE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn parse_count() -> usize {
+    PARSE_COUNT.with(Cell::get)
 }
 
 /// How source newlines inside a paragraph read: Markdown files treat them as
@@ -537,6 +635,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                 .w_full()
                 .pt(px(if h.depth <= 2 { 6. } else { 2. }))
                 .text_size(px(size))
+                .line_height(relative(if h.depth <= 2 { 1.25 } else { 1.35 }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(h.depth <= 2, |d| d.pb(px(6.)).border_b_1().border_color(rgb(colors.row_border)))
                 .child(inline(&h.children, cx))
@@ -730,6 +829,7 @@ pub fn render(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
 ) -> AnyElement {
+    super::syntax::set_dark(colors.dark);
     let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link };
     match parsed_markdown(&cx.id, text) {
         Ok(ast) => match ast.as_ref() {
@@ -755,7 +855,7 @@ pub fn render(
 /// layouts. Virtual transcript rows use this to keep find and copy complete
 /// before a row has ever been mounted.
 pub fn logical_segments(text: &str, breaks: Breaks) -> Vec<SharedString> {
-    let Ok(ast) = parse_markdown(text) else {
+    let Ok(ast) = parsed_markdown_by_text(text) else {
         return vec![text.to_string().into()];
     };
 
@@ -938,8 +1038,8 @@ mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
     use super::{
         Breaks, Inline, Node, PARSE_CACHE_BUCKETS, PARSE_CACHE_ENTRIES_PER_BUCKET, Style,
-        clear_parse_cache, logical_segments, mentioned_paths, parsed_markdown, path_spans,
-        strip_tags,
+        clear_parse_cache, logical_segments, mentioned_paths, parse_count, parsed_markdown,
+        path_spans, strip_tags,
     };
 
     #[test]
@@ -1086,6 +1186,27 @@ mod tests {
         assert_eq!(flatten("one\ntwo", Breaks::Soft).text, "one two");
         assert_eq!(flatten("one\ntwo", Breaks::Hard).text, "one\ntwo");
     }
+    #[test]
+    fn logical_segments_and_render_share_parse_cache() {
+        clear_parse_cache();
+        let id: SharedString = "streaming-row-1".into();
+        let text = "Streaming **markdown** block\n\n```rs\nlet x = 1;\n```";
+
+        let segments = logical_segments(text, Breaks::Hard);
+        assert_eq!(parse_count(), 1);
+        assert_eq!(
+            segments.iter().map(AsRef::<str>::as_ref).collect::<Vec<_>>(),
+            ["Streaming markdown block", "let x = 1;"]
+        );
+
+        let _ast = parsed_markdown(&id, text).unwrap();
+        assert_eq!(
+            parse_count(),
+            1,
+            "parsed_markdown should reuse the AST parsed by logical_segments"
+        );
+    }
+
     #[test]
     fn strips_html_tags() {
         assert_eq!(strip_tags("<details><summary>More</summary> info</details>"), "More info");

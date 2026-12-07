@@ -78,9 +78,10 @@ pub struct Snapshot {
     pub git_dir: PathBuf,
     pub branch: String,
     pub entries: Vec<Entry>,
-    /// The branch's upstream, if it tracks one, and how many commits it is ahead of it.
+    /// The branch's upstream, if it tracks one, and how many commits it is ahead/behind.
     pub upstream: Option<String>,
     pub ahead: usize,
+    pub behind: usize,
     /// The commit `HEAD` points at; `None` before the first commit.
     pub last_commit: Option<LastCommit>,
     /// Every checkout of the repository, the main one first.
@@ -169,6 +170,10 @@ impl Snapshot {
     pub fn can_push(&self) -> bool {
         self.last_commit.is_some() && (self.upstream.is_none() || self.ahead > 0)
     }
+    /// Whether the current branch tracks an upstream we can pull from.
+    pub fn can_pull(&self) -> bool {
+        self.upstream.is_some()
+    }
 }
 #[derive(Clone, Debug)]
 pub enum Diff {
@@ -188,6 +193,8 @@ pub enum Operation {
     Commit(String),
     /// Push the branch, setting its upstream on the first remote if it has none.
     Push,
+    /// Pull from the tracked upstream (merge or rebase).
+    Pull { rebase: bool },
     /// Undo the last commit, keeping its changes staged.
     UndoCommit,
     /// Put changes aside: everything, untracked files included, or only what is staged.
@@ -205,6 +212,21 @@ pub enum Operation {
     SwitchRemote(String),
     /// Start a new branch at `HEAD` and check it out.
     CreateBranch(String),
+    /// Add a linked worktree at `path`, optionally creating `branch`.
+    CreateWorktree {
+        path: PathBuf,
+        branch: String,
+        new_branch: bool,
+    },
+    /// Remove a linked worktree at `path`.
+    RemoveWorktree {
+        path: PathBuf,
+        force: bool,
+    },
+    /// Merge `branch` into the current worktree's `HEAD`.
+    MergeWorktree {
+        branch: String,
+    },
 }
 
 /// A single, user-visible phase reported by `git push --progress`.
@@ -281,10 +303,11 @@ struct Status {
     entries: Vec<Entry>,
     upstream: Option<String>,
     ahead: usize,
+    behind: usize,
 }
 fn parse_status(bytes: &[u8]) -> Status {
     let mut records = bytes.split(|b| *b == 0).filter(|r| !r.is_empty());
-    let (mut head, mut oid, mut upstream, mut ahead) = (None, None, None, 0);
+    let (mut head, mut oid, mut upstream, mut ahead, mut behind) = (None, None, None, 0, 0);
     let mut entries = Vec::new();
     while let Some(record) = records.next() {
         // Fields before the path: ordinary 8, renamed or copied 9, unmerged 10.
@@ -298,7 +321,13 @@ fn parse_status(bytes: &[u8]) -> Status {
                 } else if let Some(name) = text.strip_prefix("# branch.upstream ") {
                     upstream = Some(name.to_owned());
                 } else if let Some(ab) = text.strip_prefix("# branch.ab +") {
-                    ahead = ab.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let mut parts = ab.split(' ');
+                    ahead = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    behind = parts
+                        .next()
+                        .and_then(|s| s.strip_prefix('-'))
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
                 }
                 continue;
             }
@@ -340,7 +369,7 @@ fn parse_status(bytes: &[u8]) -> Status {
         Some("(detached)") | None => oid.map(|o| o.chars().take(7).collect()).unwrap_or_default(),
         Some(name) => name.to_owned(),
     };
-    Status { branch, entries, upstream, ahead }
+    Status { branch, entries, upstream, ahead, behind }
 }
 pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let dirs = run(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
@@ -348,7 +377,7 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let (Some(root), Some(git_dir)) = (dirs.next().map(path), dirs.next().map(path)) else {
         return Err("Not a working tree.".into());
     };
-    let Status { branch, mut entries, upstream, ahead } = parse_status(&run(
+    let Status { branch, mut entries, upstream, ahead, behind } = parse_status(&run(
         &root,
         &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
     )?);
@@ -380,7 +409,7 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let stashes = run(&root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"]).map(|out| parse_stashes(&out)).unwrap_or_default();
     let (local_branches, remote_branches) = branch_lists(&root);
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, local_branches, remote_branches })
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, behind, last_commit, worktrees, stashes, local_branches, remote_branches })
 }
 
 /// Local branches, most recently committed to first, then remote-tracking ones by name.
@@ -690,6 +719,17 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         Operation::Push => {
             push(root, |_| {})?;
         }
+        Operation::Pull { rebase } => {
+            let mut cmd = command(root);
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            cmd.arg("pull");
+            if rebase {
+                cmd.arg("--rebase");
+            } else {
+                cmd.arg("--no-rebase");
+            }
+            checked(cmd.output())?;
+        }
         Operation::Stash { staged_only } => {
             let mode = if staged_only { "--staged" } else { "--include-untracked" };
             checked(stash_command(root).args(["stash", "push", "-q", mode]).output())?;
@@ -726,8 +766,121 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
                 run(root, &["update-ref", "-d", "HEAD"])?;
             }
         }
+        Operation::CreateWorktree { path, branch, new_branch } => {
+            let branch = branch.trim();
+            if !valid_branch_name(branch) {
+                return Err(format!("\"{branch}\" isn't a valid branch name."));
+            }
+            let mut cmd = command(root);
+            cmd.args(["worktree", "add"]);
+            if new_branch {
+                cmd.args(["-b", branch]);
+            }
+            cmd.arg("--").arg(&path);
+            if !new_branch {
+                cmd.arg(branch);
+            }
+            checked(cmd.output())?;
+        }
+        Operation::RemoveWorktree { path, force } => {
+            let mut cmd = command(root);
+            cmd.args(["worktree", "remove"]);
+            if force {
+                cmd.arg("--force");
+            }
+            cmd.arg("--").arg(&path);
+            checked(cmd.output())?;
+        }
+        Operation::MergeWorktree { branch } => {
+            let branch = branch.trim();
+            if !valid_branch_name(branch) {
+                return Err(format!("\"{branch}\" isn't a valid branch name."));
+            }
+            run(root, &["merge", "--no-edit", "--end-of-options", branch])?;
+        }
     }
     Ok(())
+}
+
+/// Capture the working tree and index into a Git tree object without
+/// modifying `HEAD`, the real index, or the stash.
+pub fn create_tree_checkpoint(root: &Path) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let temp_index = std::env::temp_dir().join(format!(
+        "chat-checkpoint-{}-{}.idx",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    struct TempIndexGuard(PathBuf);
+    impl Drop for TempIndexGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TempIndexGuard(temp_index.clone());
+
+    checked(
+        command(root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["add", "-A"])
+            .output(),
+    )?;
+    let out = checked(
+        command(root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .arg("write-tree")
+            .output(),
+    )?;
+    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+/// Restore the index and working tree to a previously captured tree SHA
+/// without modifying `HEAD`.
+pub fn restore_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), String> {
+    let sha = tree_sha.trim();
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("\"{sha}\" isn't a valid tree SHA."));
+    }
+    run(root, &["read-tree", "--reset", "-u", sha])?;
+    Ok(())
+}
+
+fn apply_patch(root: &Path, args: &[&str], patch: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = command(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    checked(child.wait_with_output())?;
+    Ok(())
+}
+
+/// Stage a single unified-diff hunk into the index.
+pub fn stage_hunk(root: &Path, patch: &str) -> Result<(), String> {
+    apply_patch(root, &["apply", "--cached", "--unidiff-zero", "-"], patch)
+}
+
+/// Discard a single unified-diff hunk from the working tree.
+pub fn discard_hunk(root: &Path, patch: &str) -> Result<(), String> {
+    apply_patch(root, &["apply", "-R", "--unidiff-zero", "-"], patch)
+}
+
+/// Return the diff of the current branch against the merge-base with `base`.
+pub fn branch_diff(root: &Path, base: &str) -> Result<String, String> {
+    let base = base.trim();
+    if base.is_empty() || base.starts_with('-') {
+        return Err(format!("\"{base}\" isn't a valid base ref."));
+    }
+    let merge_base_out = run(root, &["merge-base", "HEAD", base])?;
+    let merge_base = String::from_utf8_lossy(&merge_base_out).trim().to_owned();
+    let diff_out = run(root, &["diff", &merge_base])?;
+    Ok(String::from_utf8_lossy(&diff_out).into_owned())
 }
 
 /// Push while reporting Git's machine-readable-in-practice progress messages.
@@ -1432,5 +1585,119 @@ mod tests {
         assert_eq!(s.entries.len(), 1);
         assert_eq!(s.entries[0].path, Path::new("b"));
         assert_eq!(std::fs::read_to_string(r.0.join("a")).unwrap(), "base\n");
+    }
+
+    #[test]
+    fn tree_checkpoint_captures_and_restores_working_tree_without_touching_head() {
+        let r = Repo::new();
+        r.write("a", "one\n");
+        r.stage("a");
+        r.commit();
+        let head_before = String::from_utf8_lossy(&run(&r.0, &["rev-parse", "HEAD"]).unwrap())
+            .trim()
+            .to_owned();
+
+        r.write("a", "two\n");
+        r.write("b", "untracked\n");
+        let tree = create_tree_checkpoint(&r.0).unwrap();
+        assert!(!tree.is_empty());
+        // Working tree + real index + HEAD must remain untouched by checkpoint creation.
+        assert_eq!(
+            String::from_utf8_lossy(&run(&r.0, &["rev-parse", "HEAD"]).unwrap()).trim(),
+            head_before
+        );
+        assert!(snapshot(&r.0).unwrap().entries.iter().any(|e| e.untracked() && e.path == Path::new("b")));
+
+        // Mutate working tree after checkpoint, then restore.
+        r.write("a", "three\n");
+        std::fs::remove_file(r.0.join("b")).unwrap();
+        restore_tree_checkpoint(&r.0, &tree).unwrap();
+        assert_eq!(std::fs::read_to_string(r.0.join("a")).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(r.0.join("b")).unwrap(), "untracked\n");
+        assert_eq!(
+            String::from_utf8_lossy(&run(&r.0, &["rev-parse", "HEAD"]).unwrap()).trim(),
+            head_before
+        );
+    }
+
+    #[test]
+    fn stage_and_discard_hunk_apply_patches() {
+        let r = Repo::new();
+        r.write("a", "line1\nline2\nline3\nline4\nline5\n");
+        r.stage("a");
+        r.commit();
+
+        r.write("a", "line1-mod\nline2\nline3\nline4\nline5-mod\n");
+        let patch1 = "\
+--- a/a
++++ b/a
+@@ -1 +1 @@
+-line1
++line1-mod
+";
+        stage_hunk(&r.0, patch1).unwrap();
+        let diff_staged = String::from_utf8_lossy(&run(&r.0, &["diff", "--cached"]).unwrap()).into_owned();
+        assert!(diff_staged.contains("+line1-mod"));
+        assert!(!diff_staged.contains("+line5-mod"));
+
+        let patch2 = "\
+--- a/a
++++ b/a
+@@ -5 +5 @@
+-line5
++line5-mod
+";
+        discard_hunk(&r.0, patch2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.0.join("a")).unwrap(),
+            "line1-mod\nline2\nline3\nline4\nline5\n"
+        );
+    }
+
+    #[test]
+    fn worktree_create_merge_and_remove_and_branch_diff() {
+        let r = Repo::new();
+        r.write("a", "base\n");
+        r.stage("a");
+        r.commit();
+        let main_branch = snapshot(&r.0).unwrap().branch;
+
+        let wt_dir = r.0.parent().unwrap().join(format!(
+            "chat-wt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        operate(
+            &r.0,
+            Operation::CreateWorktree {
+                path: wt_dir.clone(),
+                branch: "feat/wt".into(),
+                new_branch: true,
+            },
+        )
+        .unwrap();
+        assert!(wt_dir.join("a").exists());
+
+        std::fs::write(wt_dir.join("b"), "from worktree\n").unwrap();
+        operate(&wt_dir, Operation::Stage(vec!["b".into()])).unwrap();
+        operate(&wt_dir, Operation::Commit("wt commit".into())).unwrap();
+
+        let bdiff = branch_diff(&wt_dir, &main_branch).unwrap();
+        assert!(bdiff.contains("from worktree"));
+
+        operate(&r.0, Operation::MergeWorktree { branch: "feat/wt".into() }).unwrap();
+        assert_eq!(std::fs::read_to_string(r.0.join("b")).unwrap(), "from worktree\n");
+
+        operate(
+            &r.0,
+            Operation::RemoveWorktree {
+                path: wt_dir.clone(),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(!wt_dir.exists());
     }
 }

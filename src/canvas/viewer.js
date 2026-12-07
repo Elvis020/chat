@@ -13,6 +13,10 @@
   let board = null;           // what the app last served
   const boards = new Map();   // id → { el, iframe, data, links }
   let selected = null, live = null;
+  let pinMode = false, pinCount = 0;
+  const pinHighlight = document.createElement("div");
+  pinHighlight.className = "pin-highlight";
+  world.append(pinHighlight);
 
   // ── Where the board is ───────────────────────────────────────────────────
   const apply = () => {
@@ -26,6 +30,9 @@
       const label = el.querySelector(".label");
       label.style.transform = `scale(${1 / view.z})`;
       label.style.width = data.frame.width * view.z + "px";
+    }
+    for (const badge of world.querySelectorAll(".pin-badge")) {
+      badge.style.transform = `translate(-50%, -50%) scale(${1 / view.z})`;
     }
     try { sessionStorage.setItem(saved, JSON.stringify(view)); } catch (_) {}
     // Rings and arrowheads keep their size on screen at any zoom.
@@ -101,6 +108,14 @@
   $("zoom").onclick = () => zoomCentre(1 / view.z);
   $("fit").onclick = fit;
   $("refresh").onclick = () => location.reload();
+  const setPinMode = (on) => {
+    pinMode = !!on;
+    $("pin-toggle").classList.toggle("on", pinMode);
+    stage.classList.toggle("pinning", pinMode);
+    if (pinMode) leave();
+    else pinHighlight.style.display = "none";
+  };
+  $("pin-toggle").onclick = () => setPinMode(!pinMode);
   $("flows-toggle").onclick = () => {
     flows.classList.toggle("off");
     $("flows-toggle").classList.toggle("on", !flows.classList.contains("off"));
@@ -133,9 +148,58 @@
     $("hint").style.display = "none";
   };
   $("done").onclick = leave;
+  const selectorOf = (el) => {
+    if (!el || !el.tagName) return "el";
+    const tag = el.tagName.toLowerCase();
+    if (el.id) return `${tag}#${el.id}`;
+    const classes = [...(el.classList || [])].filter((c) => c && !c.startsWith("__chat")).slice(0, 2);
+    if (classes.length) return `${tag}.${classes.join(".")}`;
+    const parent = el.parentElement;
+    if (parent) {
+      const same = [...parent.children].filter((c) => c.tagName === el.tagName);
+      if (same.length > 1) return `${tag}:nth-of-type(${same.indexOf(el) + 1})`;
+    }
+    return tag;
+  };
+  const pinTargetAt = (clientX, clientY) => {
+    const hit = document.elementsFromPoint(clientX, clientY).find((node) => node.classList?.contains("artboard"));
+    if (!hit) return null;
+    const entry = boards.get(hit.dataset.id);
+    if (!entry || !entry.data.exists) return null;
+    let doc;
+    try { doc = entry.iframe.contentDocument; } catch (_) { return null; }
+    if (!doc) return null;
+    const frameRect = entry.iframe.getBoundingClientRect();
+    const ix = (clientX - frameRect.left) / view.z;
+    const iy = (clientY - frameRect.top) / view.z;
+    if (ix < 0 || iy < 0 || ix > entry.data.frame.width || iy > entry.data.frame.height) return null;
+    const target = doc.elementFromPoint(ix, iy);
+    if (!target) return null;
+    const r = target.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return null;
+    return { entry, target, rect: r };
+  };
+  stage.addEventListener("pointermove", (e) => {
+    if (!pinMode || drag) return;
+    const hit = pinTargetAt(e.clientX, e.clientY);
+    if (!hit) { pinHighlight.style.display = "none"; return; }
+    const { entry, rect } = hit;
+    const unit = 1 / Math.max(view.z, 0.05);
+    Object.assign(pinHighlight.style, {
+      display: "block",
+      left: entry.data.x + rect.left + "px",
+      top: entry.data.y + rect.top + "px",
+      width: rect.width + "px",
+      height: rect.height + "px",
+      borderWidth: 1.5 * unit + "px",
+    });
+  });
+  stage.addEventListener("pointerleave", () => { pinHighlight.style.display = "none"; });
+
   addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (playing()) stop();
+      if (pinMode) setPinMode(false);
       leave();
       $("problem-list").style.display = "none";
     }
@@ -269,8 +333,38 @@
       } catch (_) {}
     });
     el.querySelector(".screen").append(iframe);
-    el.addEventListener("pointerdown", (e) => { if (live !== el.dataset.id) select(el.dataset.id); e.stopPropagation(); });
-    el.addEventListener("dblclick", () => enter(el.dataset.id));
+    el.addEventListener("pointerdown", (e) => {
+      if (pinMode && e.button === 0) {
+        e.stopPropagation();
+        e.preventDefault();
+        const hit = pinTargetAt(e.clientX, e.clientY);
+        if (!hit) return;
+        const { entry, target, rect } = hit;
+        pinCount += 1;
+        const badge = document.createElement("div");
+        badge.className = "pin-badge";
+        badge.textContent = String(pinCount);
+        Object.assign(badge.style, {
+          left: entry.data.x + rect.left + rect.width + "px",
+          top: entry.data.y + rect.top + "px",
+          transform: `translate(-50%, -50%) scale(${1 / view.z})`,
+        });
+        world.append(badge);
+        const text = (target.innerText || target.getAttribute("aria-label") || target.getAttribute("placeholder") || "").trim().replace(/\s+/g, " ").slice(0, 80);
+        const payload = {
+          type: "pin",
+          selector: selectorOf(target),
+          tag: target.tagName.toLowerCase(),
+          text,
+          rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
+        };
+        try { window.ipc?.postMessage(JSON.stringify(payload)); } catch (_) {}
+        return;
+      }
+      if (live !== el.dataset.id) select(el.dataset.id);
+      e.stopPropagation();
+    });
+    el.addEventListener("dblclick", () => { if (!pinMode) enter(el.dataset.id); });
     world.append(el);
     return { el, iframe, data, links: [] };
   };

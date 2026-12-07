@@ -109,6 +109,7 @@ impl Item {
 #[allow(clippy::large_enum_variant)]
 pub enum Entry {
     Label(SharedString),
+    Section(Icon, SharedString),
     Separator,
     Item(Item),
     /// An item made from the search text (such as "Create branch …").
@@ -410,6 +411,19 @@ impl Render for Menu {
                     .pb(px(3.))
                     .text_size(px(crate::theme::scaled_ui(12.)))
                     .text_color(rgb(colors.muted))
+                    .child(text)
+                    .into_any_element(),
+                Entry::Section(section_icon, text) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .pt(px(if i == 0 { 2. } else { 6. }))
+                    .pb(px(3.))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.muted))
+                    .child(section_icon.size(px(12.)).text_color(rgb(colors.quiet)))
                     .child(text)
                     .into_any_element(),
                 // Resolved (or dropped) by `visible`.

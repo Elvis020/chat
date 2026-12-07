@@ -19,6 +19,7 @@ use gpui_component::{
 
 /// Monospace families worth offering first, where installed.
 const SUGGESTED_MONO: &[&str] = &[
+    "Geist Mono",
     "Google Sans Mono",
     "SF Mono",
     "Menlo",
@@ -29,7 +30,6 @@ const SUGGESTED_MONO: &[&str] = &[
     "IBM Plex Mono",
     "Cascadia Code",
     "Source Code Pro",
-    "Geist Mono",
     "Commit Mono",
     "Iosevka",
     "Hack",
@@ -42,7 +42,7 @@ const CONTROL: f32 = 220.;
 const GAP: f32 = 24.;
 
 /// Interface families worth offering first, where installed.
-const SUGGESTED_UI: &[&str] = &["Google Sans", "SF Pro", "Inter", "Helvetica Neue", "IBM Plex Sans", "Avenir Next", "Geist"];
+const SUGGESTED_UI: &[&str] = &["Geist", "Google Sans", "SF Pro", "Inter", "Helvetica Neue", "IBM Plex Sans", "Avenir Next"];
 
 const SAMPLE: &str = "fn open(&mut self, kind: TabKind) -> usize {\n\t// Focus the tab if it's already open.\n\tself.tabs.iter().position(|t| t.kind == kind).unwrap_or(0)\n}";
 
@@ -90,12 +90,14 @@ struct Row {
     section: Section,
     group: &'static str,
     title: &'static str,
-    description: &'static str,
+    description: SharedString,
     control: AnyElement,
 }
 impl Row {
     fn matches(&self, query: &str) -> bool {
-        [self.title, self.description, self.group, self.section.title()].iter().any(|t| t.to_lowercase().contains(query))
+        [self.title, self.description.as_ref(), self.group, self.section.title()]
+            .iter()
+            .any(|t| t.to_lowercase().contains(query))
     }
 }
 
@@ -1577,6 +1579,52 @@ impl Workspace {
         }))
     }
 
+    fn format_token_cap(tokens: u64) -> String {
+        if tokens.is_multiple_of(1_000) {
+            format!("{}K", tokens / 1_000)
+        } else {
+            tokens.to_string()
+        }
+    }
+
+    fn set_auto_handoff_tokens(&mut self, tokens: Option<u64>, cx: &mut Context<Self>) {
+        self.settings.auto_handoff_tokens = tokens;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn auto_handoff_tokens_picker(&self, cx: &mut Context<Self>) -> Div {
+        const CAPS: &[u64] = &[100_000, 150_000, 200_000, 250_000, 350_000, 500_000];
+        let colors = palette(cx);
+        let current = self.settings.effective_auto_handoff_tokens();
+        let label = Self::format_token_cap(current);
+        self.popover_trigger(
+            "pref-auto-handoff-tokens",
+            picker(colors, "pref-auto-handoff-tokens-button", crate::theme::ui_font(), label.into()),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                let active = s.settings.effective_auto_handoff_tokens();
+                CAPS.iter()
+                    .map(|&cap| {
+                        let weak = weak.clone();
+                        let label = if cap == crate::settings::DEFAULT_AUTO_HANDOFF_TOKENS {
+                            format!("{} (Default)", Self::format_token_cap(cap))
+                        } else {
+                            Self::format_token_cap(cap)
+                        };
+                        let stored = (cap != crate::settings::DEFAULT_AUTO_HANDOFF_TOKENS).then_some(cap);
+                        MenuEntry::Item(Item::new(label).checked(active == cap).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.set_auto_handoff_tokens(stored, cx));
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
     pub(super) fn toggle_snow(&mut self, cx: &mut Context<Self>) {
         self.set_snow(!self.snow_on(), cx);
     }
@@ -1669,11 +1717,19 @@ impl Workspace {
                 None => item,
             })
         };
+        let (def_ui, def_mono) = crate::theme::default_fonts(cx);
         let (default, default_family, suggested) = match role {
-            FontRole::Ui => ("System default", SYSTEM_UI, SUGGESTED_UI),
-            FontRole::Mono => ("Menlo (default)", DEFAULT_MONO, SUGGESTED_MONO),
+            FontRole::Ui => (
+                if def_ui == SYSTEM_UI { "System default".to_string() } else { format!("{def_ui} (default)") },
+                def_ui,
+                SUGGESTED_UI,
+            ),
+            FontRole::Mono => (format!("{def_mono} (default)"), def_mono, SUGGESTED_MONO),
         };
-        let mut out = vec![item(default.into(), None, Some(default_family.into()))];
+        let mut out = vec![item(default, None, Some(default_family.into()))];
+        if role == FontRole::Ui && def_ui != SYSTEM_UI {
+            out.push(item("System (SF Pro)".into(), Some(SYSTEM_UI.into()), Some(SYSTEM_UI.into())));
+        }
         let installed: Vec<&str> = suggested.iter().copied().filter(|f| *f != default_family && names.iter().any(|n| n == f)).collect();
         if !installed.is_empty() {
             out.push(MenuEntry::Label("Suggested".into()));
@@ -1687,18 +1743,21 @@ impl Workspace {
 
     fn font_picker(&self, role: FontRole, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
+        let (def_ui, def_mono) = crate::theme::default_fonts(cx);
         let (anchor, id, family, label) = match role {
             FontRole::Ui => (
                 "pref-ui-font",
                 "pref-ui-font-button",
                 crate::theme::ui_font(),
-                self.settings.ui_font.clone().unwrap_or_else(|| "System default".into()),
+                self.settings.ui_font.clone().unwrap_or_else(|| {
+                    if def_ui == SYSTEM_UI { "System default".into() } else { format!("{def_ui} (default)") }
+                }),
             ),
             FontRole::Mono => (
                 "pref-mono-font",
                 "pref-mono-font-button",
                 mono(),
-                self.settings.mono_font.clone().unwrap_or_else(|| DEFAULT_MONO.into()),
+                self.settings.mono_font.clone().unwrap_or_else(|| format!("{def_mono} (default)")),
             ),
         };
         self.popover_trigger(
@@ -1753,7 +1812,17 @@ impl Workspace {
     /// Every setting, in the order the pages list them.
     fn pref_rows(&self, cx: &mut Context<Self>) -> Vec<Row> {
         use Section::*;
-        let row = |section, group, title, description, control: AnyElement| Row { section, group, title, description, control };
+        let row = |section, group, title, description: &str, control: AnyElement| Row {
+            section,
+            group,
+            title,
+            description: description.to_string().into(),
+            control,
+        };
+        let handoff_cap = Self::format_token_cap(self.settings.effective_auto_handoff_tokens());
+        let handoff_note = format!(
+            "Hands off to a fresh thread with a compact digest at {handoff_cap} tokens or 75% of the context window, whichever comes first."
+        );
         vec![
             row(
                 Appearance,
@@ -1836,8 +1905,15 @@ impl Workspace {
                 Chat,
                 "Context",
                 "Auto-handoff at context limit",
-                "Hands off to a fresh thread with a compact digest at 250K tokens or 75% of the context window, whichever comes first.",
+                &handoff_note,
                 self.auto_handoff_switch(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Context",
+                "Auto-handoff token cap",
+                "Maximum context tokens before auto-handoff triggers (clamped between 50K and 1000K).",
+                self.auto_handoff_tokens_picker(cx).into_any_element(),
             ),
             row(
                 Chat,
@@ -1922,7 +1998,7 @@ impl Workspace {
                     last = Some(r.section);
                     page = page.child(group(colors, &format!("{} · {}", r.section.title(), r.group)));
                 }
-                page = page.child(setting(colors, r.title, r.description, r.control));
+                page = page.child(setting(colors, r.title, &r.description, r.control));
             }
         } else {
             let section = self.prefs_section;
@@ -1933,7 +2009,7 @@ impl Workspace {
                     last = Some(r.group);
                     page = page.child(group(colors, r.group));
                 }
-                page = page.child(setting(colors, r.title, r.description, r.control));
+                page = page.child(setting(colors, r.title, &r.description, r.control));
             }
             if section == Section::Appearance {
                 let customised = self.settings.ui_font.is_some()

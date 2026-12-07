@@ -15,10 +15,48 @@ const SHOWN: usize = 40;
 /// Threads offered with nothing typed.
 const RECENT_THREADS: usize = 6;
 
+/// Category filter pills for the Spotlight CommandMenu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum LauncherCategory {
+    #[default]
+    All,
+    Threads,
+    Files,
+    Actions,
+    Git,
+}
+
+impl LauncherCategory {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Threads,
+        Self::Files,
+        Self::Actions,
+        Self::Git,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Threads => "Threads",
+            Self::Files => "Files",
+            Self::Actions => "Actions",
+            Self::Git => "Git",
+        }
+    }
+
+    pub fn cycle(self, step: isize) -> Self {
+        let idx = Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as isize;
+        let next = (idx + step).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+}
+
 pub(super) struct Launcher {
     pub input: Entity<InputState>,
     restore_focus: Option<FocusHandle>,
     pub open: bool,
+    pub category: LauncherCategory,
     pub selected: usize,
     pub scroll: ScrollHandle,
 }
@@ -26,7 +64,7 @@ pub(super) struct Launcher {
 impl Launcher {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search tabs, threads and commands…")
+            InputState::new(window, cx).placeholder("Search tabs, threads, files and commands…")
         });
         cx.subscribe(&input, |s, _, e: &gpui_component::input::InputEvent, cx| {
             if let gpui_component::input::InputEvent::Change = e {
@@ -40,6 +78,7 @@ impl Launcher {
             input,
             restore_focus: None,
             open: false,
+            category: LauncherCategory::All,
             selected: 0,
             scroll: ScrollHandle::new(),
         }
@@ -56,11 +95,18 @@ enum Target {
     IndexCodebase,
     /// Start a fresh thread to incrementally update `.codebase-indexer/docs/`.
     UpdateCodebaseIndex,
+    UpdateCodebaseIndexInCurrentSession,
     /// A tab of the current project, by its id.
     Tab(usize),
     /// A thread by its project's index and its own id.
     Thread(usize, usize),
     Project(usize),
+    /// Open a project file in a tab.
+    File(PathBuf),
+    /// Open a Git diff for a changed file.
+    GitDiff(PathBuf, bool),
+    /// Open the native commit graph for a repository root.
+    Commits(PathBuf),
 }
 
 struct Item {
@@ -76,9 +122,24 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
     vec![
         ("New Thread", Glyph::Compose.into(), Box::new(NewThread)),
         (
+            "New Thread in Worktree",
+            Glyph::Graph.into(),
+            Box::new(NewWorktreeThread),
+        ),
+        (
             "Open Terminal",
             Glyph::Terminal.into(),
             Box::new(OpenTerminal),
+        ),
+        (
+            "New Terminal",
+            Glyph::Terminal.into(),
+            Box::new(NewTerminalSession),
+        ),
+        (
+            "Toggle Split Pane",
+            Glyph::Columns.into(),
+            Box::new(ToggleSplitPane),
         ),
         ("Go to File", IconName::Search.into(), Box::new(FindInFiles)),
         (
@@ -177,8 +238,15 @@ fn commands() -> Vec<Item> {
     items.push(Item {
         icon: Glyph::RotateCcw.into(),
         name: "Update Codebase Index".into(),
-        detail: "Incrementally update codebase index docs for recent changes".into(),
+        detail: "Incrementally update codebase index docs in a new thread".into(),
         target: Target::UpdateCodebaseIndex,
+        section: "Commands",
+    });
+    items.push(Item {
+        icon: Glyph::RotateCcw.into(),
+        name: "Update Codebase Index (Current Session)".into(),
+        detail: "Incrementally update codebase index docs in the active thread".into(),
+        target: Target::UpdateCodebaseIndexInCurrentSession,
         section: "Commands",
     });
     for phase in PStackPhase::ALL {
@@ -232,8 +300,10 @@ impl Workspace {
         }
         self.launcher.restore_focus = window.focused(cx);
         self.launcher.open = true;
+        self.launcher.category = LauncherCategory::All;
         self.launcher.selected = 0;
         self.launcher.scroll.scroll_to_item(0);
+        self.ensure_mention_index(cx);
         self.launcher.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -251,35 +321,25 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Everything the panel offers for what's typed, best first.
-    fn launcher_items(&self, cx: &App) -> Vec<Item> {
-        let query: Vec<char> = self
-            .launcher
-            .input
-            .read(cx)
-            .value()
-            .to_lowercase()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let many_projects = self.projects.len() > 1;
-        let mut items = Vec::new();
-        for t in self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| *i != self.active && t.kind != TabKind::Chat)
-            .map(|(_, t)| t)
-        {
-            let (name, detail) = self.tab_name(&t.kind);
-            items.push(Item {
-                icon: chrome::tab_glyph(&t.kind),
-                name,
-                detail,
-                target: Target::Tab(t.id),
-                section: "Open tabs",
-            });
+    pub(super) fn set_launcher_category(
+        &mut self,
+        category: LauncherCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.launcher.category == category {
+            return;
         }
+        self.launcher.category = category;
+        self.launcher.selected = 0;
+        self.launcher.scroll.scroll_to_item(0);
+        if category == LauncherCategory::Files {
+            self.ensure_mention_index(cx);
+        }
+        cx.notify();
+    }
+
+    fn thread_launcher_items(&self, query_empty: bool, limit: Option<usize>) -> Vec<Item> {
+        let many_projects = self.projects.len() > 1;
         let mut threads: Vec<(Option<i64>, usize, &Thread)> = self
             .projects
             .iter()
@@ -295,40 +355,147 @@ impl Workspace {
             })
             .collect();
         threads.sort_by(|a, b| b.0.cmp(&a.0));
-        if query.is_empty() {
-            threads.truncate(RECENT_THREADS);
+        if query_empty
+            && let Some(cap) = limit
+        {
+            threads.truncate(cap);
         }
-        for (_, p, t) in threads {
-            let detail = if many_projects {
-                self.projects[p].name.clone()
-            } else {
-                String::new()
-            };
-            let icon = chrome::agent_glyph(self.settings.agents.get(t.agent));
-            items.push(Item {
-                icon,
-                name: t.title.to_string(),
-                detail,
-                target: Target::Thread(p, t.id),
-                section: "Recent threads",
-            });
-        }
-        items.extend(commands());
-        if !query.is_empty() {
-            for (i, project) in self
-                .projects
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != self.project && self.project_visible(*i))
-            {
+        threads
+            .into_iter()
+            .map(|(_, p, t)| {
+                let detail = if many_projects {
+                    self.projects[p].name.clone()
+                } else {
+                    String::new()
+                };
+                let icon = chrome::agent_glyph(self.settings.agents.get(t.agent));
+                Item {
+                    icon,
+                    name: t.title.to_string(),
+                    detail,
+                    target: Target::Thread(p, t.id),
+                    section: "Recent threads",
+                }
+            })
+            .collect()
+    }
+
+    fn git_launcher_items(&self) -> Vec<Item> {
+        let mut items = Vec::new();
+        if let Some(snapshot) = self.git_snapshot() {
+            for entry in &snapshot.entries {
+                let staged = entry.index != b' ' && entry.index != b'?';
+                let status = entry.status(staged);
+                let status_label = match status {
+                    b'?' => "Untracked",
+                    b'A' => "Added",
+                    b'D' => "Deleted",
+                    b'U' => "Conflict",
+                    b'R' | b'C' => "Renamed",
+                    _ if staged => "Staged",
+                    _ => "Modified",
+                };
+                let name = entry
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let detail = format!("{status_label} · {}", entry.path.display());
                 items.push(Item {
-                    icon: IconName::Folder.into(),
-                    name: project.name.clone(),
-                    detail: "Project".into(),
-                    target: Target::Project(i),
-                    section: "Projects",
+                    icon: Glyph::FileDiff.into(),
+                    name,
+                    detail,
+                    target: Target::GitDiff(snapshot.root.join(&entry.path), staged),
+                    section: "Git changes",
                 });
             }
+            items.push(Item {
+                icon: Glyph::Graph.into(),
+                name: "View Commit Graph".into(),
+                detail: snapshot.branch.clone(),
+                target: Target::Commits(snapshot.root.clone()),
+                section: "Git actions",
+            });
+        }
+        items.push(Item {
+            icon: Glyph::Branch.into(),
+            name: "Show Changes".into(),
+            detail: "Open Git changes panel".into(),
+            target: Target::Command(Box::new(ShowChanges)),
+            section: "Git actions",
+        });
+        items
+    }
+
+    /// Everything the panel offers for what's typed, best first.
+    fn launcher_items(&self, cx: &App) -> Vec<Item> {
+        let raw_query = self.launcher.input.read(cx).value();
+        let query: Vec<char> = raw_query
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let mut items = match self.launcher.category {
+            LauncherCategory::Files => {
+                return self
+                    .file_matches(&raw_query, SHOWN)
+                    .into_iter()
+                    .map(|c| {
+                        let (glyph, _) = super::file_kind::file_kind(&c.path);
+                        Item {
+                            icon: Icon::empty().path(glyph),
+                            name: c.label.clone(),
+                            detail: c.detail.clone(),
+                            target: Target::File(c.path.clone()),
+                            section: "Files",
+                        }
+                    })
+                    .collect();
+            }
+            LauncherCategory::Threads => self.thread_launcher_items(query.is_empty(), Some(SHOWN)),
+            LauncherCategory::Actions => commands(),
+            LauncherCategory::Git => self.git_launcher_items(),
+            LauncherCategory::All => {
+                let mut all = Vec::new();
+                for t in self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i != self.active && t.kind != TabKind::Chat)
+                    .map(|(_, t)| t)
+                {
+                    let (name, detail) = self.tab_name(&t.kind);
+                    all.push(Item {
+                        icon: chrome::tab_glyph(&t.kind),
+                        name,
+                        detail,
+                        target: Target::Tab(t.id),
+                        section: "Open tabs",
+                    });
+                }
+                all.extend(self.thread_launcher_items(query.is_empty(), Some(RECENT_THREADS)));
+                all.extend(commands());
+                if !query.is_empty() {
+                    for (i, project) in self
+                        .projects
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != self.project && self.project_visible(*i))
+                    {
+                        all.push(Item {
+                            icon: IconName::Folder.into(),
+                            name: project.name.clone(),
+                            detail: "Project".into(),
+                            target: Target::Project(i),
+                            section: "Projects",
+                        });
+                    }
+                }
+                all
+            }
+        };
+        if !query.is_empty() {
             let mut ranked: Vec<(i32, Item)> = items
                 .into_iter()
                 .filter_map(|item| score(&query, &item.name).map(|s| (s, item)))
@@ -374,6 +541,9 @@ impl Workspace {
             Target::CompactAndContinue => self.compact_and_continue(window, cx),
             Target::IndexCodebase => self.index_codebase(window, cx),
             Target::UpdateCodebaseIndex => self.update_codebase_index(window, cx),
+            Target::UpdateCodebaseIndexInCurrentSession => {
+                self.update_codebase_index_in_current_session(window, cx);
+            }
             Target::Tab(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.active = i;
@@ -392,6 +562,9 @@ impl Workspace {
                 }
             }
             Target::Project(project) => self.select_project(project, cx),
+            Target::File(path) => self.open(TabKind::File(path), cx),
+            Target::GitDiff(path, staged) => self.open(TabKind::GitDiff(path, staged), cx),
+            Target::Commits(root) => self.open(TabKind::Commits(root), cx),
         }
         cx.notify();
     }
@@ -402,6 +575,11 @@ impl Workspace {
         let typed = !self.launcher.input.read(cx).value().trim().is_empty();
         let selected = self.launcher.selected.min(items.len().saturating_sub(1));
         let small = px(crate::theme::scaled_ui(11.));
+        let active_pill_bg = if colors.dark {
+            colors.selected
+        } else {
+            colors.background
+        };
         let mut list = col().py_1();
         let mut section = "";
         for (i, item) in items.iter().enumerate() {
@@ -418,12 +596,6 @@ impl Workspace {
                 Target::Command(action) => Kbd::binding_for_action(action.as_ref(), None, window),
                 _ => None,
             };
-            let detail = (!item.detail.is_empty()).then(|| {
-                (
-                    SharedString::from(item.detail.clone()),
-                    Hsla::from(rgb(colors.quiet)),
-                )
-            });
             let row = row()
                 .id(("launcher-item", i))
                 .h(px(30.))
@@ -434,26 +606,111 @@ impl Workspace {
                 .cursor_pointer()
                 .when(i == selected, |s| s.bg(rgb(colors.selected)))
                 .when(i != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
-                .child(icon(item.icon.clone()).text_color(rgb(colors.muted)))
+                .child(icon(item.icon.clone()).flex_shrink_0().text_color(rgb(colors.muted)))
                 .child(
-                    line_with_detail(item.name.clone(), detail, 18.)
+                    row()
                         .flex_1()
-                        .min_w_0(),
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(crate::theme::scaled_ui(13.)))
+                                .text_color(rgb(colors.text))
+                                .child(item.name.clone()),
+                        )
+                        .when(!item.detail.is_empty(), |s| {
+                            s.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                                    .text_color(rgb(colors.quiet))
+                                    .child(item.detail.clone()),
+                            )
+                        }),
                 )
-                .when_some(shortcut, |s, kbd| s.child(kbd))
+                .when_some(shortcut, |s, kbd| {
+                    s.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(crate::theme::mono())
+                            .child(kbd),
+                    )
+                })
                 .on_click(
                     cx.listener(move |s, _, window, cx| s.launcher_pick(Some(i), window, cx)),
                 );
             list = list.child(col().children(heading).child(row));
         }
         if items.is_empty() {
+            let empty_msg = if self.launcher.category == LauncherCategory::Files
+                && self.mention_indexing
+            {
+                "Indexing project files…"
+            } else {
+                "Nothing matches."
+            };
             list = list.child(
-                label(colors, "Nothing matches.")
+                label(colors, empty_msg)
                     .px_3()
                     .py_2()
                     .text_color(rgb(colors.muted)),
             );
         }
+        let mut category_bar = row()
+            .flex_shrink_0()
+            .px_3()
+            .py(px(6.))
+            .gap(px(4.))
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(colors.row_border));
+        for (i, cat) in LauncherCategory::ALL.into_iter().enumerate() {
+            let active = self.launcher.category == cat;
+            let pill = row()
+                .id(("launcher-cat", i))
+                .debug_selector(move || format!("launcher-cat-{}", cat.label().to_lowercase()))
+                .h(px(22.))
+                .px(px(8.))
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .when(active, |s| {
+                    s.bg(rgb(active_pill_bg))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text))
+                        .shadow_xs()
+                })
+                .when(!active, |s| {
+                    s.text_color(rgb(colors.muted))
+                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                })
+                .child(cat.label())
+                .on_click(cx.listener(move |s, _, _, cx| s.set_launcher_category(cat, cx)));
+            category_bar = category_bar.child(pill);
+        }
+        let footer = row()
+            .flex_shrink_0()
+            .h(px(28.))
+            .px_3()
+            .gap(px(12.))
+            .items_center()
+            .border_t_1()
+            .border_color(rgb(colors.row_border))
+            .bg(rgb(colors.panel))
+            .child(legend_chip(colors, "↑↓", "Select"))
+            .child(legend_chip(colors, "Tab", "Filter"))
+            .child(legend_chip(colors, "↵", "Open"))
+            .child(legend_chip(colors, "Esc", "Close"));
         div()
             .absolute()
             .inset_0()
@@ -471,7 +728,7 @@ impl Workspace {
                     .id("launcher")
                     .key_context("Launcher")
                     .w(px(560.))
-                    .max_h(px(440.))
+                    .max_h(px(460.))
                     .bg(rgb(colors.popover))
                     .border_1()
                     .border_color(rgb(colors.popover_border))
@@ -479,6 +736,23 @@ impl Workspace {
                     .shadow_lg()
                     .overflow_hidden()
                     .debug_selector(|| "launcher".into())
+                    .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                        let key = e.keystroke.key.as_str();
+                        if key == "tab" {
+                            let step = if e.keystroke.modifiers.shift { -1 } else { 1 };
+                            s.set_launcher_category(s.launcher.category.cycle(step), cx);
+                            cx.stop_propagation();
+                        } else if (key == "left" || key == "right")
+                            && s.launcher.input.read(cx).value().is_empty()
+                            && !e.keystroke.modifiers.platform
+                            && !e.keystroke.modifiers.control
+                            && !e.keystroke.modifiers.alt
+                        {
+                            let step = if key == "left" { -1 } else { 1 };
+                            s.set_launcher_category(s.launcher.category.cycle(step), cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     // Clicks inside stay inside.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -495,6 +769,7 @@ impl Workspace {
                                     .prefix(icon(IconName::Search).text_color(rgb(colors.muted))),
                             ),
                     )
+                    .child(category_bar)
                     .child(
                         div()
                             .relative()
@@ -509,10 +784,36 @@ impl Workspace {
                                     .child(list),
                             )
                             .vertical_scrollbar(&self.launcher.scroll),
-                    ),
+                    )
+                    .child(footer),
             )
             .into_any_element()
     }
+}
+
+fn legend_chip(colors: Palette, keys: &'static str, label_text: &'static str) -> Div {
+    row()
+        .gap(px(4.))
+        .items_center()
+        .child(
+            div()
+                .px(px(4.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(rgb(colors.background))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .font_family(crate::theme::mono())
+                .text_size(px(crate::theme::scaled_ui(10.5)))
+                .text_color(rgb(colors.muted))
+                .child(keys),
+        )
+        .child(
+            div()
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(colors.quiet))
+                .child(label_text),
+        )
 }
 
 #[cfg(test)]
@@ -608,5 +909,19 @@ mod tests {
             .collect();
         assert!(score(&update_q, &update.name).is_some());
         assert!(score(&update_q, &index.name).is_none());
+    }
+
+    #[test]
+    fn category_pills_cycle_and_wrap() {
+        use super::LauncherCategory;
+
+        assert_eq!(LauncherCategory::default(), LauncherCategory::All);
+        assert_eq!(
+            LauncherCategory::ALL.map(LauncherCategory::label),
+            ["All", "Threads", "Files", "Actions", "Git"]
+        );
+        assert_eq!(LauncherCategory::All.cycle(1), LauncherCategory::Threads);
+        assert_eq!(LauncherCategory::Git.cycle(1), LauncherCategory::All);
+        assert_eq!(LauncherCategory::All.cycle(-1), LauncherCategory::Git);
     }
 }

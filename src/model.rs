@@ -421,6 +421,12 @@ pub struct Thread {
     /// The full audit is expensive: it walks the transcript and may inspect files.
     /// Keep it with its source thread, not the UI render path.
     audit_cache: RefCell<Option<(u64, Rc<ContextAudit>)>>,
+    /// Cached `Thread::changes()` keyed by `(transcript_revision, blocks.len(), done_diff_count)`.
+    changes_cache: RefCell<Option<((u64, usize, usize), Vec<Change>)>>,
+    /// `transcript_revision` when `saved` block hashes were last synced by `Store::plan`.
+    pub(crate) saved_revision: Option<u64>,
+    /// Per-turn git tree checkpoints recorded as `(block_index, git_tree_sha)`.
+    pub(crate) turn_checkpoints: Vec<(usize, String)>,
     /// Changes whenever transcript-derived UI needs a new row plan.
     transcript_revision: Cell<u64>,
 }
@@ -465,6 +471,7 @@ impl QueuedMessage {
 }
 
 /// A file's net change across a thread: its text before the first edit and after the last.
+#[derive(Clone)]
 pub struct Change {
     pub path: PathBuf,
     pub old: Option<String>,
@@ -522,6 +529,9 @@ impl Thread {
             turn_history: Vec::new(),
             latest_audit: None,
             audit_cache: RefCell::new(None),
+            changes_cache: RefCell::new(None),
+            saved_revision: None,
+            turn_checkpoints: Vec::new(),
             transcript_revision: Cell::new(0),
         }
     }
@@ -1273,28 +1283,45 @@ impl Thread {
         self.turn_start = self.blocks.len();
     }
 
+    fn done_diff_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Tool(t) if t.status == Status::Done => Some(t.diffs.len()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Lightweight badge counts for the sidebar header: `(loaded_skills_count, context_pct)`
+    /// computed from cached/O(1) fields without running `compute_context_audit`.
+    pub(crate) fn side_badge_counts(&self) -> (usize, Option<u32>) {
+        let (used_tokens, window_size) = self.usage.unwrap_or((0, 0));
+        let pct = (window_size > 0 && used_tokens > 0).then(|| {
+            ((used_tokens as f64 / window_size as f64) * 100.0)
+                .min(100.0)
+                .round() as u32
+        });
+        let loaded_skills = if let Some((_, audit)) = self.audit_cache.borrow().as_ref() {
+            audit.loaded_skills.len()
+        } else if let Some(snapshot) = self.latest_audit.as_ref() {
+            snapshot.loaded_skills.len()
+        } else {
+            0
+        };
+        (loaded_skills, pct)
+    }
+
     /// Every file the agent's finished edits touched, in the order first touched.
     pub fn changes(&self) -> Vec<Change> {
-        let mut changes: Vec<Change> = Vec::new();
-        let done = self.blocks.iter().filter_map(|b| match b {
-            Block::Tool(t) if t.status == Status::Done => Some(&t.diffs),
-            _ => None,
-        });
-        for diff in done.flatten() {
-            match changes.iter_mut().find(|c| c.path == diff.path) {
-                Some(change) => change.new = diff.new.clone(),
-                None => changes.push(Change {
-                    path: diff.path.clone(),
-                    old: diff.old.clone(),
-                    new: diff.new.clone(),
-                    adds: 0,
-                    dels: 0,
-                }),
-            }
+        let key = (self.transcript_revision(), self.blocks.len(), self.done_diff_count());
+        if let Some((cached_key, cached)) = self.changes_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached.clone();
         }
-        for change in &mut changes {
-            (change.adds, change.dels) = count(change.old.as_deref().unwrap_or(""), &change.new);
-        }
+        let changes = changes_in(&self.blocks);
+        *self.changes_cache.borrow_mut() = Some((key, changes.clone()));
         changes
     }
 }
@@ -1494,7 +1521,15 @@ fn summarize_turn_blocks(blocks: &[Block]) -> (String, usize) {
     let primary = tools
         .iter()
         .copied()
-        .find(|t| tool_file_name(t).is_some())
+        .max_by_key(|t| {
+            let diff_bytes: usize = t
+                .diffs
+                .iter()
+                .map(|d| d.old.as_deref().map_or(d.new.len(), |old| changed_diff_bytes(old, &d.new)))
+                .sum();
+            let weight = t.output.len() + diff_bytes + t.title.len();
+            (weight, tool_file_name(t).is_some())
+        })
         .unwrap_or(tools[0]);
     let verb = tool_verb(primary);
     let target = tool_target(primary, verb);
@@ -1995,9 +2030,16 @@ impl ContextAudit {
             }
         ));
         let total_shell = self.raw_shell_commands + self.ztk_shell_commands;
+        let (raw_shell_commands, ztk_shell_commands) = match ztk.filter(|z| z.thread.runs > 0) {
+            Some(z) if self.ztk_shell_commands == 0 && total_shell > 0 => {
+                let ztk_runs = z.thread.runs.min(total_shell);
+                (total_shell.saturating_sub(ztk_runs), ztk_runs)
+            }
+            _ => (self.raw_shell_commands, self.ztk_shell_commands),
+        };
         let shell_ratio = if total_shell > 0 {
-            let ztk_pct = (self.ztk_shell_commands as f64 / total_shell as f64) * 100.0;
-            format!("{} raw / {} ztk ({ztk_pct:.0}% ztk)", self.raw_shell_commands, self.ztk_shell_commands)
+            let ztk_pct = (ztk_shell_commands as f64 / total_shell as f64) * 100.0;
+            format!("{raw_shell_commands} raw / {ztk_shell_commands} ztk ({ztk_pct:.0}% ztk)")
         } else {
             "0 raw / 0 ztk".into()
         };
@@ -2437,7 +2479,10 @@ impl Thread {
                     let diff_tok: u64 = t
                         .diffs
                         .iter()
-                        .map(|d| est_tokens_str(&d.new) + d.old.as_deref().map_or(0, est_tokens_str))
+                        .map(|d| match d.old.as_deref() {
+                            Some(old) => est_tokens_bytes(changed_diff_bytes(old, &d.new) as u64),
+                            None => est_tokens_str(&d.new),
+                        })
                         .sum();
                     let title_tok = est_tokens_str(&t.title);
                     let (kind, kind_key, tok) = if !t.diffs.is_empty() || t.kind == Kind::Edit {
@@ -2474,7 +2519,9 @@ impl Thread {
                         }
                         (DepletionKind::ToolRead, 0u8, tok)
                     } else if t.kind == Kind::Execute {
-                        if crate::ztk::is_ztk_command(&t.title) {
+                        if crate::ztk::is_ztk_command(&t.title)
+                            || t.output.contains("A pre-tool hook changed the arguments")
+                        {
                             ztk_shell_commands += 1;
                         } else {
                             raw_shell_commands += 1;
@@ -2525,6 +2572,17 @@ impl Thread {
         let static_sum = instructions_tokens + skills_loaded_tokens + skills_frontmatter_tokens;
         let dynamic_sum = tool_read_tokens + tool_run_tokens + tool_edit_tokens + tool_search_tokens + conversation_tokens;
         let raw_total = static_sum + dynamic_sum;
+        let analytics = self.analytics();
+        let used_tokens = if used_tokens > 0 {
+            used_tokens
+        } else {
+            analytics
+                .timeline
+                .last()
+                .map(|p| p.total)
+                .unwrap_or(0)
+                .max(raw_total)
+        };
         let mut system_residual_tokens = 0;
         let mut scaled_to_window = false;
         let mut dynamic_scale = 1.0f64;
@@ -2618,7 +2676,6 @@ impl Thread {
 
         // Build concise, data-driven workflow observations.
         let mut insights = Vec::new();
-        let analytics = self.analytics();
         if window_size > 0 && used_tokens.saturating_mul(2) >= window_size {
             let pct = (used_tokens as f64 / window_size as f64) * 100.0;
             insights.push(format!(
@@ -2725,6 +2782,17 @@ impl Thread {
             tokens_per_turn,
         }
     }
+}
+
+/// Byte length of only the inserted and deleted lines between two texts so
+/// edit-token estimates reflect the diff hunk rather than the whole file twice.
+fn changed_diff_bytes(old: &str, new: &str) -> usize {
+    use similar::ChangeTag;
+    similar::TextDiff::from_lines(old, new)
+        .iter_all_changes()
+        .filter(|c| matches!(c.tag(), ChangeTag::Insert | ChangeTag::Delete))
+        .map(|c| c.value().len())
+        .sum()
 }
 
 /// Lines added and removed between two texts.
@@ -3028,7 +3096,169 @@ pub fn note_brief(note: &str, from: &str, to: &str, resumed: bool) -> String {
     )
 }
 
+/// Structured working-memory snapshot extracted from a thread for handoffs and
+/// context compaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkingMemory {
+    pub objective: String,
+    pub invariants: Vec<String>,
+    pub changed_files: Vec<(PathBuf, usize, usize)>,
+    pub diff_summary: String,
+    pub last_prove: Option<String>,
+    pub plan_progress: Vec<(Step, String)>,
+}
+
+const WORKING_MEMORY_DIFF_BYTES: usize = 1_500;
+const WORKING_MEMORY_BRIEF_LIMIT: usize = 4_000;
+const MAX_COMBINED_DIFF_BYTES: usize = 64 * 1024;
+
+impl WorkingMemory {
+    /// Extract structured working memory from transcript `blocks` and `plan`.
+    fn from_blocks_and_plan(blocks: &[Block], plan: &[(Step, String)], root: Option<&Path>) -> Self {
+        let objective = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::User(msg) if !msg.text.trim().is_empty() => Some(handoff_text(&msg.text, 500)),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let changes = changes_in(blocks);
+        let mut changed_files = Vec::with_capacity(changes.len());
+        let mut combined_diff = String::new();
+        for change in &changes {
+            let display_path = root
+                .and_then(|r| change.path.strip_prefix(r).ok())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| change.path.clone());
+            changed_files.push((display_path.clone(), change.adds, change.dels));
+
+            if combined_diff.len() < MAX_COMBINED_DIFF_BYTES {
+                let rel = display_path.to_string_lossy();
+                let old_text = change.old.as_deref().unwrap_or("");
+                let unified = similar::TextDiff::from_lines(old_text, &change.new)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                    .to_string();
+                let remaining = MAX_COMBINED_DIFF_BYTES.saturating_sub(combined_diff.len());
+                if unified.len() <= remaining {
+                    combined_diff.push_str(&unified);
+                } else {
+                    combined_diff.push_str(clip(&unified, remaining).as_str());
+                }
+            }
+        }
+
+        let diff_summary = if combined_diff.is_empty() {
+            String::new()
+        } else {
+            redact(&crate::codebase_index::summarize_unified_diff(
+                &combined_diff,
+                WORKING_MEMORY_DIFF_BYTES,
+            ))
+        };
+
+        let last_prove = blocks.iter().rev().find_map(|block| match block {
+            Block::Tool(tool) if tool.kind == Kind::Execute => {
+                let status = match tool.status {
+                    Status::Done => "passed",
+                    Status::Failed => "failed",
+                    Status::Running | Status::Pending => "running",
+                };
+                let title = handoff_text(&tool.title, 160);
+                if tool.status == Status::Failed && !tool.output.trim().is_empty() {
+                    let tail = clip_tail(&redact(&tool.output), 200);
+                    Some(format!("{title} ({status}): {tail}"))
+                } else {
+                    Some(format!("{title} ({status})"))
+                }
+            }
+            _ => None,
+        });
+
+        let plan_progress = plan
+            .iter()
+            .map(|(step, text)| (*step, handoff_text(text, 200)))
+            .collect();
+
+        Self {
+            objective,
+            invariants: Vec::new(),
+            changed_files,
+            diff_summary,
+            last_prove,
+            plan_progress,
+        }
+    }
+
+    /// Format this working memory snapshot as a bounded, redacted handoff brief.
+    pub fn to_handoff_brief(&self) -> String {
+        if self.objective.is_empty()
+            && self.invariants.is_empty()
+            && self.changed_files.is_empty()
+            && self.diff_summary.is_empty()
+            && self.last_prove.is_none()
+            && self.plan_progress.is_empty()
+        {
+            return String::new();
+        }
+
+        let mut out = String::from("## Working Memory");
+        if !self.objective.trim().is_empty() {
+            out.push_str(&format!("\nObjective: {}", handoff_text(&self.objective, 500)));
+        }
+        if !self.invariants.is_empty() {
+            out.push_str("\nInvariants:");
+            for inv in self.invariants.iter().take(8) {
+                out.push_str(&format!("\n- {}", handoff_text(inv, 240)));
+            }
+        }
+        if !self.changed_files.is_empty() {
+            out.push_str("\nChanged files:");
+            for (path, adds, dels) in self.changed_files.iter().take(12) {
+                out.push_str(&format!(
+                    "\n- {} (+{adds} -{dels})",
+                    handoff_text(&path.to_string_lossy(), 200)
+                ));
+            }
+            if self.changed_files.len() > 12 {
+                out.push_str(&format!("\n- (+{} others)", self.changed_files.len() - 12));
+            }
+        }
+        if !self.diff_summary.trim().is_empty() {
+            out.push_str(&format!(
+                "\nDiff summary:\n{}",
+                handoff_text(&self.diff_summary, WORKING_MEMORY_DIFF_BYTES)
+            ));
+        }
+        if let Some(prove) = &self.last_prove {
+            out.push_str(&format!("\nLast prove: {}", handoff_text(prove, 400)));
+        }
+        if !self.plan_progress.is_empty() {
+            out.push_str("\nPlan progress:");
+            for (step, text) in self.plan_progress.iter().take(12) {
+                let mark = match step {
+                    Step::Done => "[x]",
+                    Step::Doing => "[~]",
+                    Step::Todo => "[ ]",
+                };
+                out.push_str(&format!("\n- {mark} {}", handoff_text(text, 200)));
+            }
+            if self.plan_progress.len() > 12 {
+                out.push_str(&format!("\n- (+{} others)", self.plan_progress.len() - 12));
+            }
+        }
+        clip(&out, WORKING_MEMORY_BRIEF_LIMIT)
+    }
+}
+
 impl Thread {
+    /// Extract structured working memory for handoffs and compaction.
+    pub fn working_memory(&self, root: Option<&Path>) -> WorkingMemory {
+        WorkingMemory::from_blocks_and_plan(&self.blocks, &self.plan, root)
+    }
+
     /// Effective token limit for the context kill switch on this thread, if
     /// context usage has been reported.
     pub fn context_handoff_limit(&self, token_cap: u64) -> Option<(u64, u64, u64)> {
@@ -3060,6 +3290,14 @@ impl Thread {
 }
 
 fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String, files_heading: &str) -> String {
+    let wm_brief = WorkingMemory::from_blocks_and_plan(blocks, plan, None).to_handoff_brief();
+    if !wm_brief.is_empty() {
+        if let Some(rest) = out.strip_prefix("<handoff>\n") {
+            out = format!("<handoff>\n{wm_brief}\n\n{rest}");
+        } else {
+            out = format!("{wm_brief}\n\n{out}");
+        }
+    }
     let mut by: Vec<&str> = vec![from; blocks.len()];
     let mut current = from;
     for (i, block) in blocks.iter().enumerate().rev() {
@@ -3161,7 +3399,8 @@ fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str, mut out: String
     if entries.is_empty() {
         entries.push("Nothing new was said.".into());
     }
-    let conversation_budget = BRIEF_BUDGET - BRIEF_PLAN - BRIEF_FILES - BRIEF_FAILURE - out.len() - 256;
+    let conversation_budget = BRIEF_BUDGET
+        .saturating_sub(BRIEF_PLAN + BRIEF_FILES + BRIEF_FAILURE + out.len() + 256);
     let mut total: usize = entries.iter().map(|entry| entry.len() + 2).sum();
     let mut dropped = 0;
     while total > conversation_budget && dropped + 2 < entries.len() {
@@ -4368,6 +4607,160 @@ mod tests {
             assert!(is_image_path(Path::new(&format!("shot.{ext}"))));
         }
         assert!(!is_image_path(Path::new("src/main.rs")));
+    }
+
+    #[test]
+    fn changes_cache_hits_on_same_revision_and_invalidates_on_mutation() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.apply(Event::Tool {
+            id: "t1".into(),
+            patch: crate::agent::ToolPatch {
+                title: Some("Edit a.rs".into()),
+                kind: Some(crate::agent::Kind::Edit),
+                status: Some(crate::agent::Status::Done),
+                diffs: Some(vec![crate::agent::FileDiff {
+                    path: PathBuf::from("a.rs"),
+                    old: Some("one\n".into()),
+                    new: "one\ntwo\n".into(),
+                }]),
+                ..Default::default()
+            },
+        });
+
+        let first = t.changes();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].adds, 1);
+        assert!(t.changes_cache.borrow().is_some());
+
+        // Repeated read hits cache with same transcript_revision.
+        let second = t.changes();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].adds, 1);
+
+        // Mutating via apply increments transcript_revision and invalidates cache.
+        t.apply(Event::Tool {
+            id: "t2".into(),
+            patch: crate::agent::ToolPatch {
+                title: Some("Edit a.rs again".into()),
+                kind: Some(crate::agent::Kind::Edit),
+                status: Some(crate::agent::Status::Done),
+                diffs: Some(vec![crate::agent::FileDiff {
+                    path: PathBuf::from("a.rs"),
+                    old: Some("one\ntwo\n".into()),
+                    new: "one\ntwo\nthree\n".into(),
+                }]),
+                ..Default::default()
+            },
+        });
+
+        let updated = t.changes();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].adds, 2);
+    }
+
+    #[test]
+    fn side_badge_counts_uses_cached_fields_without_computing_audit() {
+        let mut t = Thread::new(1, 0);
+        assert_eq!(t.side_badge_counts(), (0, None));
+
+        t.usage = Some((50_000, 200_000));
+        assert_eq!(t.side_badge_counts(), (0, Some(25)));
+        assert!(t.audit_cache.borrow().is_none(), "side_badge_counts must not populate audit_cache");
+    }
+
+    #[test]
+    fn working_memory_extracts_objective_diffs_prove_and_plan() {
+        let mut t = Thread::new(1, 0);
+        assert!(t.turn_checkpoints.is_empty());
+
+        t.blocks.push(Block::User(Message::now("Fix auth token refresh in src/auth.rs")));
+        t.apply(Event::Tool {
+            id: "edit-1".into(),
+            patch: ToolPatch {
+                title: Some("Edit src/auth.rs".into()),
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff {
+                    path: PathBuf::from("/repo/src/auth.rs"),
+                    old: Some("fn refresh() {\n    old_call();\n}\n".into()),
+                    new: "fn refresh() {\n    new_call();\n}\n".into(),
+                }]),
+                ..Default::default()
+            },
+        });
+        t.apply(Event::Tool {
+            id: "test-1".into(),
+            patch: ToolPatch {
+                title: Some("cargo test auth".into()),
+                kind: Some(Kind::Execute),
+                status: Some(Status::Done),
+                ..Default::default()
+            },
+        });
+        t.plan = vec![
+            (Step::Done, "Inspect token refresh".into()),
+            (Step::Doing, "Update refresh logic".into()),
+        ];
+
+        let wm = t.working_memory(Some(Path::new("/repo")));
+        assert_eq!(wm.objective, "Fix auth token refresh in src/auth.rs");
+        assert_eq!(wm.changed_files, vec![(PathBuf::from("src/auth.rs"), 1, 1)]);
+        assert!(wm.diff_summary.contains("src/auth.rs"));
+        assert!(wm.diff_summary.contains("new_call"));
+        assert_eq!(wm.last_prove.as_deref(), Some("cargo test auth (passed)"));
+        assert_eq!(wm.plan_progress.len(), 2);
+
+        let handoff = wm.to_handoff_brief();
+        assert!(handoff.contains("## Working Memory"));
+        assert!(handoff.contains("Objective: Fix auth token refresh in src/auth.rs"));
+        assert!(handoff.contains("src/auth.rs (+1 -1)"));
+        assert!(handoff.contains("Last prove: cargo test auth (passed)"));
+        assert!(handoff.contains("[x] Inspect token refresh"));
+
+        let compacted = t.compact_digest("Claude");
+        assert!(compacted.contains("## Working Memory"));
+        assert!(compacted.contains("Objective: Fix auth token refresh in src/auth.rs"));
+    }
+
+    #[test]
+    fn working_memory_redacts_secrets_in_brief_and_diffs() {
+        let mut t = Thread::new(1, 0);
+        t.blocks.push(Block::User(Message::now("Rotate api_key=super-secret-value")));
+        t.apply(Event::Tool {
+            id: "edit-1".into(),
+            patch: ToolPatch {
+                title: Some("Edit .env".into()),
+                kind: Some(Kind::Edit),
+                status: Some(Status::Done),
+                diffs: Some(vec![FileDiff {
+                    path: PathBuf::from(".env"),
+                    old: Some("TOKEN=old\n".into()),
+                    new: "TOKEN=ghp_verysecret123456\n".into(),
+                }]),
+                ..Default::default()
+            },
+        });
+
+        let wm = t.working_memory(None);
+        assert!(!wm.objective.contains("super-secret-value"));
+        assert!(!wm.diff_summary.contains("ghp_verysecret123456"));
+
+        let manual = WorkingMemory {
+            objective: "Use api_key=manual-secret".into(),
+            invariants: vec!["Never expose ghp_anothersecret".into()],
+            changed_files: vec![(PathBuf::from("src/lib.rs"), 2, 1)],
+            diff_summary: "added token=inline-secret-token".into(),
+            last_prove: Some("cargo test (failed): api_key=leaked-in-log".into()),
+            plan_progress: vec![(Step::Todo, "Remove api_key=plan-secret".into())],
+        };
+        let brief = manual.to_handoff_brief();
+        assert!(!brief.contains("manual-secret"));
+        assert!(!brief.contains("ghp_anothersecret"));
+        assert!(!brief.contains("inline-secret-token"));
+        assert!(!brief.contains("leaked-in-log"));
+        assert!(!brief.contains("plan-secret"));
+        assert!(brief.contains(REDACTED));
     }
 }
 

@@ -9,7 +9,7 @@ use gpui_component::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
@@ -80,6 +80,20 @@ pub fn language(name: &str) -> Option<&'static str> {
 
 /// Highlight `lines` (already tab-expanded) as `lang`, for both themes.
 pub fn highlight(lang: &str, lines: &[SharedString]) -> Option<Highlights> {
+    highlight_with_themes(lang, lines, true, true)
+}
+
+/// Highlight `lines` (already tab-expanded) as `lang`, for only the active theme.
+fn highlight_theme(lang: &str, lines: &[SharedString], dark: bool) -> Option<Highlights> {
+    highlight_with_themes(lang, lines, !dark, dark)
+}
+
+fn highlight_with_themes(
+    lang: &str,
+    lines: &[SharedString],
+    want_light: bool,
+    want_dark: bool,
+) -> Option<Highlights> {
     if lines.len() > MAX_LINES {
         return None;
     }
@@ -98,8 +112,8 @@ pub fn highlight(lang: &str, lines: &[SharedString]) -> Option<Highlights> {
     let whole = 0..text.len();
     let split = |theme: &HighlightTheme| per_line(&highlighter.styles(&whole, theme), &starts, lines);
     Some(Highlights {
-        light: split(&ONE_LIGHT),
-        dark: split(&ONE_DARK),
+        light: if want_light { split(&ONE_LIGHT) } else { Vec::new() },
+        dark: if want_dark { split(&ONE_DARK) } else { Vec::new() },
     })
 }
 
@@ -110,6 +124,16 @@ thread_local! {
     /// guides are drawn. Kept here, like the fonts, because views read them deep
     /// inside list closures; everything that draws runs on the one UI thread.
     static INDENTATION: Cell<(usize, bool)> = const { Cell::new((DEFAULT_TAB_WIDTH, true)) };
+    /// Active appearance for `cached` so Tree-sitter only styles the visible theme.
+    static DARK_MODE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Set whether the active UI theme is dark.
+pub fn set_dark(dark: bool) {
+    DARK_MODE.set(dark);
+}
+pub fn is_dark() -> bool {
+    DARK_MODE.get()
 }
 
 /// Set the tab width (clamped to 1–8) and whether indent guides show.
@@ -223,30 +247,81 @@ pub fn indent_guides<S: AsRef<str>>(lines: &[S]) -> (usize, Vec<u16>) {
     (unit, out)
 }
 
-/// How many highlighted texts to keep before starting over.
+/// How many highlighted texts to keep in the bounded LRU cache.
 const CACHE: usize = 256;
 
-/// Highlight a whole text by its `lines`, remembering the result. Views are
-/// rebuilt on every frame, and a code block or a diff side must not be parsed
-/// again each time. `None` when no grammar fits or the text is too large.
-pub fn cached(name: &str, text: &str) -> Option<Rc<Highlights>> {
-    thread_local! {
-        static SEEN: RefCell<HashMap<u64, Option<Rc<Highlights>>>> = RefCell::default();
+#[derive(Default)]
+struct SyntaxCache {
+    map: HashMap<u64, Option<Rc<Highlights>>>,
+    order: VecDeque<u64>,
+}
+
+impl SyntaxCache {
+    fn get(&mut self, key: u64) -> Option<Option<Rc<Highlights>>> {
+        let hit = self.map.get(&key)?.clone();
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(hit)
     }
+
+    fn insert(&mut self, key: u64, value: Option<Rc<Highlights>>) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
+            return;
+        }
+        while self.map.len() >= CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+thread_local! {
+    static SEEN: RefCell<SyntaxCache> = RefCell::default();
+}
+
+/// Highlight a whole text by its `lines`, remembering the result for the active
+/// theme. Views are rebuilt on every frame, and a code block or a diff side
+/// must not be parsed again each time. `None` when no grammar fits or the text
+/// is too large.
+pub fn cached(name: &str, text: &str) -> Option<Rc<Highlights>> {
+    cached_for(name, text, is_dark())
+}
+
+/// Highlight a whole text for a specific theme (`dark` vs `light`), using the
+/// bounded LRU cache.
+pub fn cached_for(name: &str, text: &str, dark: bool) -> Option<Rc<Highlights>> {
     let lang = language(name)?;
     let mut hasher = DefaultHasher::new();
-    // Ranges index the tab-expanded lines, so the width is part of the key.
-    (lang, tab_width(), text).hash(&mut hasher);
+    // Ranges index the tab-expanded lines, so the width and theme are part of the key.
+    (lang, tab_width(), dark, text).hash(&mut hasher);
     let key = hasher.finish();
     SEEN.with_borrow_mut(|seen| {
-        if let Some(hit) = seen.get(&key) {
-            return hit.clone();
+        if let Some(hit) = seen.get(key) {
+            return hit;
         }
-        // A streaming code block leaves one entry per chunk behind.
-        if seen.len() >= CACHE {
-            seen.clear();
-        }
-        let made = highlight(lang, &lines(text)).map(Rc::new);
+        let made = highlight_theme(lang, &lines(text), dark).map(Rc::new);
         seen.insert(key, made.clone());
         made
     })
@@ -370,8 +445,11 @@ fn per_line(styles: &[(Range<usize>, HighlightStyle)], starts: &[usize], lines: 
 
 #[cfg(test)]
 mod tests {
-    use super::{cached, expand_tabs_to, highlight, indent_guides, language, lines};
+    use super::{
+        CACHE, SEEN, cached, cached_for, expand_tabs_to, highlight, indent_guides, language, lines,
+    };
     use gpui::SharedString;
+    use std::rc::Rc;
     #[test]
     fn picks_languages_by_name() {
         assert_eq!(language("src/main.rs"), Some("rust"));
@@ -421,5 +499,47 @@ mod tests {
         assert_eq!(super::source_span_to("\tlet x", 4, 7, 4), "let");
         assert_eq!(super::source_span_to("a\tb", 0, 2, 4), "a\t");
         assert_eq!(super::source_span_to("café", 0, 5, 4), "café");
+    }
+
+    #[test]
+    fn highlights_only_the_active_theme() {
+        SEEN.with_borrow_mut(|s| s.clear());
+        let text = "fn main() {\n    let x = 1;\n}\n";
+        let dark = cached_for("rust", text, true).expect("rust grammar");
+        assert_eq!(dark.dark.len(), 3);
+        assert!(dark.light.is_empty(), "light theme should not be computed when dark is active");
+
+        let light = cached_for("rust", text, false).expect("rust grammar");
+        assert_eq!(light.light.len(), 3);
+        assert!(light.dark.is_empty(), "dark theme should not be computed when light is active");
+    }
+
+    #[test]
+    fn lru_evicts_oldest_without_clearing_cache() {
+        SEEN.with_borrow_mut(|s| s.clear());
+        let first_src = "let x0 = 0;";
+        let second_src = "let x1 = 1;";
+        let first = cached_for("rust", first_src, true).unwrap();
+        let second = cached_for("rust", second_src, true).unwrap();
+
+        for i in 2..CACHE {
+            let src = format!("let x{i} = {i};");
+            cached_for("rust", &src, true).unwrap();
+        }
+        assert_eq!(SEEN.with_borrow(|s| s.len()), CACHE);
+
+        // Touch `first` so it becomes MRU and `second` becomes LRU.
+        let first_again = cached_for("rust", first_src, true).unwrap();
+        assert!(Rc::ptr_eq(&first, &first_again));
+
+        // Inserting one more entry must evict only `second`, keeping `CACHE` entries.
+        cached_for("rust", "let extra = 999;", true).unwrap();
+        assert_eq!(SEEN.with_borrow(|s| s.len()), CACHE);
+
+        let first_after = cached_for("rust", first_src, true).unwrap();
+        assert!(Rc::ptr_eq(&first, &first_after), "recently accessed entry should remain cached");
+
+        let second_after = cached_for("rust", second_src, true).unwrap();
+        assert!(!Rc::ptr_eq(&second, &second_after), "least-recently-used entry should be evicted");
     }
 }

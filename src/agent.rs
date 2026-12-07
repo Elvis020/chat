@@ -1027,10 +1027,30 @@ fn should_inject_codebase_index_guidance(root: &Path, options: &LaunchOptions) -
     codebase_index_session_text(root, options).is_some()
 }
 
-/// Session `_meta` for the agent. The Claude adapter appends
-/// `systemPrompt.append` to Claude Code's own prompt on new, resumed and
-/// loaded sessions alike; Antigravity receives codebase index guidance only
-/// when `.codebase-indexer/docs/` exists and has not reached 100% drift.
+fn project_priming_text(
+    root: &Path,
+    options: &LaunchOptions,
+    is_fresh_thread: bool,
+) -> (Option<String>, Option<String>) {
+    if options.measurement_read_only {
+        return (None, None);
+    }
+    let codebase_index = codebase_index_session_text(root, options);
+    if codebase_index.is_some() {
+        return (codebase_index, None);
+    }
+    if is_fresh_thread {
+        let pack = crate::context_pack::cached_context_pack(root);
+        if !pack.summary.trim().is_empty() {
+            return (None, Some(pack.summary));
+        }
+    }
+    (None, None)
+}
+
+/// Session `_meta` for the agent. Both Claude and Antigravity adapters append
+/// `systemPrompt.append` on new, resumed and loaded sessions alike with
+/// `PLANNING_PROMPT`, `GIT_PR_GUIDANCE` (when enabled), and project priming.
 #[cfg(test)]
 fn session_meta(
     spec: &AgentSpec,
@@ -1053,16 +1073,16 @@ fn session_meta_with_guidance(
     ztk_fallback_guidance: bool,
     revisit_guidance: bool,
     git_pr_guidance: bool,
-    codebase_index_text: Option<&str>,
+    project_priming_text: Option<&str>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    if spec.uses_claude_adapter() {
+    if spec.uses_claude_adapter() || spec.uses_antigravity_adapter() {
         let mut meta = serde_json::Map::new();
         let mut prompt = PLANNING_PROMPT.to_string();
-        if ztk_fallback_guidance {
+        if ztk_fallback_guidance && spec.uses_claude_adapter() {
             prompt.push_str("\n\n");
             prompt.push_str(crate::ztk::FALLBACK_GUIDANCE);
         }
-        if revisit_guidance {
+        if revisit_guidance && !spec.uses_antigravity_adapter() {
             prompt.push_str("\n\n");
             prompt.push_str(crate::revisit::GUIDANCE);
         }
@@ -1070,19 +1090,11 @@ fn session_meta_with_guidance(
             prompt.push_str("\n\n");
             prompt.push_str(GIT_PR_GUIDANCE);
         }
-        if let Some(guidance) = codebase_index_text {
+        if let Some(guidance) = project_priming_text {
             prompt.push_str("\n\n");
             prompt.push_str(guidance);
         }
         meta.insert("systemPrompt".into(), serde_json::json!({ "append": prompt }));
-        Some(meta)
-    } else if spec.uses_antigravity_adapter() {
-        let guidance = codebase_index_text?;
-        let mut meta = serde_json::Map::new();
-        meta.insert(
-            "systemPrompt".into(),
-            serde_json::json!({ "append": guidance }),
-        );
         Some(meta)
     } else {
         None
@@ -1145,10 +1157,11 @@ async fn run(
     let revisit_mcp = (options.revisit_ui && !spec.uses_antigravity_adapter())
         .then(|| crate::revisit::detect(path.as_deref(), options.revisit_ui_script.as_deref()).mcp_launch())
         .flatten();
-    let codebase_index_text = codebase_index_session_text(&cwd, &options);
+    let (codebase_index_text, context_pack_text) = project_priming_text(&cwd, &options, previous.is_none());
+    let git_pr_enabled = options.allow_git_push_pr && !options.measurement_read_only;
     // The adapter forwards CODEX_CONFIG with thread/resume and new sessions.
-    // Restoring the model happens on resume; when ztk compression or Revisit UI
-    // is enabled, also attach concise guidance for Codex sessions.
+    // Restoring the model happens on resume; when ztk compression, Revisit UI,
+    // planning, git/PR, or project priming is enabled, attach developer_instructions.
     if spec.uses_codex_adapter() {
         let inherited = std::env::var_os("CODEX_CONFIG");
         let resume_picks = previous.is_some().then_some(picks.as_slice());
@@ -1157,8 +1170,10 @@ async fn run(
             resume_picks,
             ztk_bin.is_some(),
             revisit_mcp.is_some(),
-            options.allow_git_push_pr && !options.measurement_read_only,
+            git_pr_enabled,
+            !options.measurement_read_only,
             codebase_index_text.as_deref(),
+            context_pack_text.as_deref(),
             &options.disabled_skills,
             options.measurement_read_only,
         )
@@ -1187,8 +1202,8 @@ async fn run(
         &spec,
         claude_ztk_fallback,
         revisit_mcp.is_some(),
-        options.allow_git_push_pr && !options.measurement_read_only,
-        codebase_index_text.as_deref(),
+        git_pr_enabled,
+        codebase_index_text.as_deref().or(context_pack_text.as_deref()),
     );
     let mut agent = AcpAgent::new(config);
     if std::env::var_os("CHAT_ACP_LOG").is_some() {
@@ -1504,7 +1519,9 @@ pub fn codex_config_with_options(
         ztk_enabled,
         revisit_enabled,
         git_pr_enabled,
+        false,
         codebase_index_enabled.then_some(crate::codebase_index::SESSION_GUIDANCE),
+        None,
         disabled_skills,
         measurement_read_only,
     )
@@ -1517,7 +1534,9 @@ fn codex_config_with_guidance(
     ztk_enabled: bool,
     revisit_enabled: bool,
     git_pr_enabled: bool,
+    planning_enabled: bool,
     codebase_index_text: Option<&str>,
+    context_pack_text: Option<&str>,
     disabled_skills: &[PathBuf],
     measurement_read_only: bool,
 ) -> Result<Option<String>, String> {
@@ -1528,7 +1547,9 @@ fn codex_config_with_guidance(
         && !ztk_enabled
         && !revisit_enabled
         && !git_pr_enabled
+        && !planning_enabled
         && codebase_index_text.is_none()
+        && context_pack_text.is_none()
         && disabled_skills.is_empty()
         && !measurement_read_only
     {
@@ -1555,6 +1576,13 @@ fn codex_config_with_guidance(
             config.insert("model_reasoning_effort".into(), effort.as_str().into());
         }
     }
+    if planning_enabled {
+        append_developer_instruction(
+            &mut config,
+            "You are running inside a chat app that shows your task list",
+            PLANNING_PROMPT,
+        );
+    }
     if ztk_enabled {
         append_developer_instruction(&mut config, "ztk run", crate::ztk::CODEX_GUIDANCE);
     }
@@ -1570,6 +1598,8 @@ fn codex_config_with_guidance(
             ".codebase-indexer/docs/",
             guidance,
         );
+    } else if let Some(pack) = context_pack_text {
+        append_developer_instruction(&mut config, "Project:", pack);
     }
     if measurement_read_only {
         // Measurement sessions never need to make changes. Codex's read-only
@@ -2558,7 +2588,83 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(".codebase-indexer/docs/"));
-        assert!(session_meta(&antigravity, false, false, false, false).is_none());
+        let agy_off = session_meta(&antigravity, false, false, false, false).unwrap();
+        let agy_off_prompt = agy_off["systemPrompt"]["append"].as_str().unwrap();
+        assert!(agy_off_prompt.contains("TodoWrite"));
+        assert!(!agy_off_prompt.contains(".codebase-indexer/docs/"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cross_provider_parity_planning_git_pr_and_context_pack() {
+        let root = std::env::temp_dir().join(format!(
+            "chat-agent-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let unindexed = root.join("unindexed");
+        let indexed = root.join("indexed");
+        std::fs::create_dir_all(unindexed.join("src")).unwrap();
+        std::fs::write(unindexed.join("Cargo.toml"), "[package]\nname = \"parity-demo\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(unindexed.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        std::fs::create_dir_all(indexed.join(".codebase-indexer/docs")).unwrap();
+        std::fs::write(indexed.join(".codebase-indexer/docs/architecture.md"), "# Arch\n").unwrap();
+
+        let opts = LaunchOptions {
+            allow_git_push_pr: true,
+            codebase_indexer: true,
+            ..Default::default()
+        };
+
+        // Fresh unindexed thread: context_pack summary is produced, codebase_index is None.
+        let (idx_none, pack_some) = project_priming_text(&unindexed, &opts, true);
+        assert!(idx_none.is_none());
+        let pack_summary = pack_some.expect("fresh unindexed thread should get context pack");
+        assert!(pack_summary.contains("Project: parity-demo"));
+
+        // Resumed unindexed thread: neither codebase_index nor context_pack is injected.
+        let (idx_resumed, pack_resumed) = project_priming_text(&unindexed, &opts, false);
+        assert!(idx_resumed.is_none());
+        assert!(pack_resumed.is_none());
+
+        // Fresh indexed thread: codebase_index guidance is injected, context_pack is skipped.
+        let (idx_some, pack_skipped) = project_priming_text(&indexed, &opts, true);
+        assert!(idx_some.as_deref().is_some_and(|s| s.contains(".codebase-indexer/docs/")));
+        assert!(pack_skipped.is_none());
+
+        let [claude, _codex, antigravity] = AgentSpec::defaults().try_into().unwrap();
+        for spec in [&claude, &antigravity] {
+            let meta = session_meta_with_guidance(spec, false, false, true, Some(&pack_summary)).unwrap();
+            let append = meta["systemPrompt"]["append"].as_str().unwrap();
+            assert!(append.contains(PLANNING_PROMPT), "{} missing PLANNING_PROMPT", spec.name);
+            assert!(append.contains("Git & PR workflow in Chat:"), "{} missing GIT_PR_GUIDANCE", spec.name);
+            assert!(append.contains("Project: parity-demo"), "{} missing context pack", spec.name);
+        }
+
+        let codex_cfg = codex_config_with_guidance(
+            None,
+            None,
+            false,
+            false,
+            true,
+            true,
+            None,
+            Some(&pack_summary),
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&codex_cfg).unwrap();
+        let dev = val["developer_instructions"].as_str().unwrap();
+        assert!(dev.contains(PLANNING_PROMPT));
+        assert!(dev.contains("Git & PR workflow in Chat:"));
+        assert!(dev.contains("Project: parity-demo"));
 
         let _ = std::fs::remove_dir_all(root);
     }

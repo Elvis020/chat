@@ -119,6 +119,16 @@ impl Store {
         for file in imported {
             let _ = std::fs::rename(&file, file.with_extension("json.old"));
         }
+        writer.execute_batch(
+            "CREATE TABLE IF NOT EXISTS project_memory (
+                project_root TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (project_root, kind, key)
+            );",
+        )?;
         // Past any thread a turn still names, so a new thread doesn't take a deleted one's turns.
         let next_id = writer.query_row(
             "SELECT max(coalesce((SELECT max(id) FROM threads), 0), coalesce((SELECT max(thread) FROM turns), 0)) + 1",
@@ -223,11 +233,17 @@ impl Store {
             }
         };
         thread.saved = bodies.iter().map(|b| hash(b)).collect();
+        let mut all_parsed = true;
         thread.blocks = bodies
             .iter()
             // A block this build can't read takes its place as a notice; it's
             // written back as that, the rest of the thread still readable.
-            .map(|b| serde_json::from_str(b).unwrap_or_else(|_| Block::Notice("Part of this thread couldn't be read.".into())))
+            .map(|b| {
+                serde_json::from_str(b).unwrap_or_else(|_| {
+                    all_parsed = false;
+                    Block::Notice("Part of this thread couldn't be read.".into())
+                })
+            })
             .collect();
         thread.turn_history = self.read_thread_turns(id).unwrap_or_else(|e| {
             eprintln!("chat: can't read turns for thread {id}: {e}");
@@ -235,6 +251,7 @@ impl Store {
         });
         thread.unloaded = false;
         thread.invalidate_context_audit();
+        thread.saved_revision = all_parsed.then_some(thread.transcript_revision());
     }
 
     fn read_thread_turns(&self, thread_id: i64) -> rusqlite::Result<Vec<TurnRecord>> {
@@ -404,6 +421,52 @@ impl Store {
             AuditHistorySummary::default()
         })
     }
+
+    /// Insert or update a verified memory entry for `root`.
+    pub fn save_project_memory(&self, root: &Path, kind: &str, key: &str, value: &str) -> rusqlite::Result<()> {
+        let project_root = root.to_string_lossy();
+        let updated_at = crate::model::now_ms();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "INSERT INTO project_memory (project_root, kind, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project_root, kind, key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at",
+            params![project_root.as_ref(), kind, key, value, updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Load up to `limit` most recently updated memory entries for `root` as `(kind, key, value)`.
+    pub fn load_project_memory(&self, root: &Path, limit: usize) -> rusqlite::Result<Vec<(String, String, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let project_root = root.to_string_lossy();
+        let mut stmt = self.read.prepare_cached(
+            "SELECT kind, key, value
+             FROM project_memory
+             WHERE project_root = ?1
+             ORDER BY updated_at DESC, kind ASC, key ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_root.as_ref(), limit as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Delete a specific memory entry for `root`.
+    pub fn delete_project_memory(&self, root: &Path, kind: &str, key: &str) -> rusqlite::Result<()> {
+        let project_root = root.to_string_lossy();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "DELETE FROM project_memory WHERE project_root = ?1 AND kind = ?2 AND key = ?3",
+            params![project_root.as_ref(), kind, key],
+        )?;
+        Ok(())
+    }
 }
 
 fn read_audit_summary(conn: &Connection) -> rusqlite::Result<AuditHistorySummary> {
@@ -491,6 +554,13 @@ pub fn write_mission(conn: &Mutex<Connection>, mission: &Mission) -> rusqlite::R
 /// The blocks of `thread` that differ from what was last saved, and how many
 /// there are now; the saved hashes move up to match.
 fn changed_blocks(thread: &mut Thread) -> BlockChanges {
+    let rev = thread.transcript_revision();
+    if thread.saved_revision == Some(rev) && thread.saved.len() == thread.blocks.len() {
+        return BlockChanges {
+            len: thread.blocks.len() as i64,
+            writes: Vec::new(),
+        };
+    }
     let mut writes = Vec::new();
     let mut saved = Vec::with_capacity(thread.blocks.len());
     for (seq, block) in thread.blocks.iter().enumerate() {
@@ -502,6 +572,7 @@ fn changed_blocks(thread: &mut Thread) -> BlockChanges {
         saved.push(h);
     }
     thread.saved = saved;
+    thread.saved_revision = Some(rev);
     BlockChanges { len: thread.blocks.len() as i64, writes }
 }
 
@@ -1409,6 +1480,42 @@ mod tests {
         assert_eq!(summary.avg_instructions_tokens, 2_000);
         assert_eq!(summary.avg_tool_output_tokens, 20_000);
         assert_eq!(summary.top_skills[0], ("ui-animations".to_string(), 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_memory_saves_loads_updates_and_deletes() {
+        let dir = temp("project-memory");
+        let store = Store::open_in(&dir).unwrap();
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+
+        store.save_project_memory(&repo_a, "command", "test", "cargo test --lib").unwrap();
+        store.save_project_memory(&repo_a, "fact", "ui", "Uses GPUI").unwrap();
+        store.save_project_memory(&repo_b, "fact", "ui", "Other repo").unwrap();
+
+        let loaded = store.load_project_memory(&repo_a, 10).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&("command".into(), "test".into(), "cargo test --lib".into())));
+        assert!(loaded.contains(&("fact".into(), "ui".into(), "Uses GPUI".into())));
+
+        // Updating an existing (project_root, kind, key) overwrites its value without duplicating rows.
+        store.save_project_memory(&repo_a, "command", "test", "cargo test --workspace").unwrap();
+        let updated = store.load_project_memory(&repo_a, 10).unwrap();
+        assert_eq!(updated.len(), 2);
+        assert!(updated.contains(&("command".into(), "test".into(), "cargo test --workspace".into())));
+
+        // Respects limit and leaves other projects untouched.
+        assert_eq!(store.load_project_memory(&repo_a, 1).unwrap().len(), 1);
+        assert_eq!(store.load_project_memory(&repo_a, 0).unwrap().len(), 0);
+        assert_eq!(store.load_project_memory(&repo_b, 10).unwrap().len(), 1);
+
+        // Delete removes only the targeted key.
+        store.delete_project_memory(&repo_a, "command", "test").unwrap();
+        let after_delete = store.load_project_memory(&repo_a, 10).unwrap();
+        assert_eq!(after_delete, vec![("fact".into(), "ui".into(), "Uses GPUI".into())]);
+        assert_eq!(store.load_project_memory(&repo_b, 10).unwrap().len(), 1);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

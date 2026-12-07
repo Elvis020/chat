@@ -60,6 +60,89 @@ pub(super) struct Servers {
     pub(super) sampling: bool,
 }
 
+impl Servers {
+    pub(super) fn diagnostics_for_path(&self, path: &Path) -> Vec<lsp_types::Diagnostic> {
+        let mut out = Vec::new();
+        for server in self.all.values() {
+            out.extend(server.diagnostics_for_path(path).iter().cloned());
+        }
+        out
+    }
+
+    pub(super) fn diagnostic_counts_for_root(&self, root: &Path) -> (usize, usize) {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        for server in self.all.values() {
+            if server.root == root {
+                let (e, w) = server.diagnostic_counts();
+                errors += e;
+                warnings += w;
+                continue;
+            }
+            for (uri, diags) in server.diagnostics() {
+                if lsp::path(uri).is_some_and(|p| p.starts_with(root)) {
+                    for diag in diags {
+                        match diag.severity {
+                            Some(lsp_types::DiagnosticSeverity::ERROR) => errors += 1,
+                            Some(lsp_types::DiagnosticSeverity::WARNING) => warnings += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    pub(super) fn format_diagnostics_for_prompt(&self, root: &Path, max_items: usize) -> String {
+        if max_items == 0 {
+            return String::new();
+        }
+        let mut items: Vec<(u8, String, u32, u32, &'static str, String)> = Vec::new();
+        for server in self.all.values() {
+            for (uri, diags) in server.diagnostics() {
+                let Some(path) = lsp::path(uri) else { continue };
+                if !path.starts_with(root) {
+                    continue;
+                }
+                let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+                for diag in diags {
+                    let (rank, label) = match diag.severity {
+                        Some(lsp_types::DiagnosticSeverity::ERROR) => (0, "error"),
+                        Some(lsp_types::DiagnosticSeverity::WARNING) => (1, "warning"),
+                        Some(lsp_types::DiagnosticSeverity::INFORMATION) => (2, "info"),
+                        Some(lsp_types::DiagnosticSeverity::HINT) => (3, "hint"),
+                        _ => (4, "diagnostic"),
+                    };
+                    let msg = diag.message.split_whitespace().collect::<Vec<_>>().join(" ");
+                    items.push((
+                        rank,
+                        rel.clone(),
+                        diag.range.start.line + 1,
+                        diag.range.start.character + 1,
+                        label,
+                        msg,
+                    ));
+                }
+            }
+        }
+        if items.is_empty() {
+            return String::new();
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)));
+        let total = items.len();
+        let mut lines: Vec<String> = items
+            .into_iter()
+            .take(max_items)
+            .map(|(_, rel, line, col, label, msg)| format!("- [{label}] {rel}:{line}:{col}: {msg}"))
+            .collect();
+        if total > max_items {
+            lines.push(format!("... and {} more diagnostic(s)", total - max_items));
+        }
+        lines.join("\n")
+    }
+}
+
 /// A word drawn as a link to its definition.
 #[derive(Clone, PartialEq)]
 pub(super) struct Link {
@@ -528,6 +611,36 @@ impl Workspace {
             Status::Stopped => (format!("{name} stopped"), false, Some("Restart it from the ⚡ menu in the status bar.".to_string())),
         };
         Some(Badge { text: text.into(), warn, tooltip: tooltip.map(Into::into) })
+    }
+
+    /// Diagnostics published for `path` across active language servers.
+    #[allow(dead_code)]
+    pub(super) fn diagnostics_for_path(&self, path: &Path) -> Vec<lsp_types::Diagnostic> {
+        self.servers.diagnostics_for_path(path)
+    }
+
+    /// Total `(errors, warnings)` across language servers for `root`.
+    #[allow(dead_code)]
+    pub(super) fn diagnostic_counts_for_root(&self, root: &Path) -> (usize, usize) {
+        self.servers.diagnostic_counts_for_root(root)
+    }
+
+    /// Total `(errors, warnings)` for `root`, or across all active servers when `root` is `None`.
+    #[allow(dead_code)]
+    pub(super) fn diagnostic_summary(&self, root: Option<&Path>) -> (usize, usize) {
+        match root {
+            Some(root) => self.servers.diagnostic_counts_for_root(root),
+            None => self.servers.all.values().fold((0, 0), |(e, w), server| {
+                let (se, sw) = server.diagnostic_counts();
+                (e + se, w + sw)
+            }),
+        }
+    }
+
+    /// Format up to `max_items` diagnostics under `root` for inclusion in a prompt.
+    #[allow(dead_code)]
+    pub(super) fn format_diagnostics_for_prompt(&self, root: &Path, max_items: usize) -> String {
+        self.servers.format_diagnostics_for_prompt(root, max_items)
     }
 }
 
@@ -1172,5 +1285,78 @@ mod tests {
     fn signatures_get_syntax_colours() {
         let marks = super::super::syntax::cached("rust", "pub fn twice(x: i32) -> i32").expect("rust is bundled");
         assert!(marks.line(true, 0).is_some_and(|l| !l.is_empty()));
+    }
+
+    #[test]
+    fn servers_aggregate_diagnostics_for_path_and_root() {
+        use super::Servers;
+        use crate::lsp::{self, Server, ServerSpec, Status};
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from("/tmp/ws_diag_root");
+        let file = root.join("src/lib.rs");
+        let uri = lsp::uri(&file).unwrap();
+        let spec = ServerSpec::defaults().remove(0);
+        let mut srv = Server::new(spec, root.clone(), Status::Ready, None);
+        srv.notified(
+            "textDocument/publishDiagnostics",
+            json!({
+                "uri": uri.as_str(),
+                "diagnostics": [
+                    { "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "severity": 1, "message": "err" },
+                    { "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 1 } }, "severity": 2, "message": "warn" }
+                ]
+            }),
+        );
+
+        let mut servers = Servers::default();
+        servers.all.insert(1, srv);
+        assert_eq!(servers.diagnostics_for_path(&file).len(), 2);
+        assert_eq!(servers.diagnostic_counts_for_root(&root), (1, 1));
+    }
+
+    #[test]
+    fn servers_format_diagnostics_for_prompt_orders_and_caps() {
+        use super::Servers;
+        use crate::lsp::{self, Server, ServerSpec, Status};
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from("/tmp/ws_prompt_diag_root");
+        let file = root.join("src/main.rs");
+        let outside = PathBuf::from("/tmp/other_project/lib.rs");
+        let spec = ServerSpec::defaults().remove(0);
+        let mut srv = Server::new(spec, root.clone(), Status::Ready, None);
+        srv.notified(
+            "textDocument/publishDiagnostics",
+            json!({
+                "uri": lsp::uri(&file).unwrap().as_str(),
+                "diagnostics": [
+                    { "range": { "start": { "line": 4, "character": 2 }, "end": { "line": 4, "character": 5 } }, "severity": 2, "message": "unused var" },
+                    { "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 3 } }, "severity": 1, "message": "type\nmismatch" },
+                    { "range": { "start": { "line": 8, "character": 0 }, "end": { "line": 8, "character": 1 } }, "severity": 3, "message": "consider inline" }
+                ]
+            }),
+        );
+        srv.notified(
+            "textDocument/publishDiagnostics",
+            json!({
+                "uri": lsp::uri(&outside).unwrap().as_str(),
+                "diagnostics": [
+                    { "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "severity": 1, "message": "outside error" }
+                ]
+            }),
+        );
+
+        let mut servers = Servers::default();
+        servers.all.insert(1, srv);
+
+        assert_eq!(servers.format_diagnostics_for_prompt(&root, 0), "");
+        let formatted = servers.format_diagnostics_for_prompt(&root, 2);
+        assert_eq!(
+            formatted,
+            "- [error] src/main.rs:2:1: type mismatch\n- [warning] src/main.rs:5:3: unused var\n... and 1 more diagnostic(s)"
+        );
     }
 }

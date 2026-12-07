@@ -4,22 +4,251 @@
 use crate::canvas::{self, Canvas, Platform};
 use crate::theme::{Palette, mono, palette, ui_font, ui_size};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Window, div,
+    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_component::webview::WebView;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 use wry::http::{Request, Response, StatusCode, header::CONTENT_TYPE};
 
 const SCHEME: &str = "chat-prototype";
 
+const LOCALHOST_PIN_SCRIPT: &str = r##"(() => {
+  if (window.__chatSetPinMode) return;
+  let pinMode = false, pinCount = 0;
+  let highlight = null;
+  const ensureHighlight = () => {
+    if (highlight) return highlight;
+    highlight = document.createElement("div");
+    highlight.setAttribute("data-chat-pin-ui", "1");
+    Object.assign(highlight.style, {
+      position: "fixed", pointerEvents: "none", zIndex: "2147483646",
+      border: "1.5px solid #2563eb", borderRadius: "3px",
+      background: "rgba(37, 99, 235, 0.08)", display: "none", boxSizing: "border-box"
+    });
+    document.documentElement.appendChild(highlight);
+    return highlight;
+  };
+  const selectorOf = (el) => {
+    if (!el || !el.tagName) return "el";
+    const tag = el.tagName.toLowerCase();
+    if (el.id) return `${tag}#${el.id}`;
+    const classes = [...(el.classList || [])].filter((c) => c && !c.startsWith("__chat")).slice(0, 2);
+    if (classes.length) return `${tag}.${classes.join(".")}`;
+    const parent = el.parentElement;
+    if (parent) {
+      const same = [...parent.children].filter((c) => c.tagName === el.tagName);
+      if (same.length > 1) return `${tag}:nth-of-type(${same.indexOf(el) + 1})`;
+    }
+    return tag;
+  };
+  const onMove = (e) => {
+    if (!pinMode) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    if (!el || el.closest?.("[data-chat-pin-ui]")) {
+      if (highlight) highlight.style.display = "none";
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    const box = ensureHighlight();
+    Object.assign(box.style, {
+      display: "block", left: r.left + "px", top: r.top + "px",
+      width: r.width + "px", height: r.height + "px"
+    });
+  };
+  const onClick = (e) => {
+    if (!pinMode) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    if (!el || el.closest?.("[data-chat-pin-ui]")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    pinCount += 1;
+    const badge = document.createElement("div");
+    badge.setAttribute("data-chat-pin-ui", "1");
+    badge.textContent = String(pinCount);
+    Object.assign(badge.style, {
+      position: "fixed", zIndex: "2147483647", pointerEvents: "none",
+      left: (r.left + r.width) + "px", top: r.top + "px",
+      transform: "translate(-50%, -50%)", minWidth: "18px", height: "18px",
+      padding: "0 5px", borderRadius: "999px", background: "#2563eb", color: "#fff",
+      font: "600 11px/18px -apple-system, system-ui, sans-serif", textAlign: "center",
+      boxShadow: "0 2px 6px rgba(0, 0, 0, 0.28)"
+    });
+    document.documentElement.appendChild(badge);
+    const text = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "")
+      .trim().replace(/\s+/g, " ").slice(0, 80);
+    const payload = {
+      type: "pin",
+      selector: selectorOf(el),
+      tag: el.tagName.toLowerCase(),
+      text,
+      rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+    };
+    try { window.ipc?.postMessage(JSON.stringify(payload)); } catch (_) {}
+  };
+  window.addEventListener("mousemove", onMove, true);
+  window.addEventListener("click", onClick, true);
+  window.__chatSetPinMode = (enabled) => {
+    pinMode = !!enabled;
+    document.documentElement.style.cursor = pinMode ? "crosshair" : "";
+    if (!pinMode && highlight) highlight.style.display = "none";
+  };
+})();"##;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PreviewKind {
+    Canvas { dir: PathBuf },
+    Localhost { url: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ViewportPreset {
+    #[default]
+    Desktop,
+    Tablet,
+    Mobile,
+}
+
+impl ViewportPreset {
+    pub(super) const ALL: [Self; 3] = [Self::Desktop, Self::Tablet, Self::Mobile];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Tablet => "Tablet",
+            Self::Mobile => "Mobile",
+        }
+    }
+
+    pub(super) fn width(self) -> Option<f32> {
+        match self {
+            Self::Desktop => None,
+            Self::Tablet => Some(768.0),
+            Self::Mobile => Some(390.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub(super) struct PinRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub(super) struct PinMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub selector: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub text: String,
+    pub rect: PinRect,
+}
+
+impl PinMessage {
+    pub(super) fn format_chip(&self) -> String {
+        let tag = if self.tag.is_empty() {
+            "el"
+        } else {
+            self.tag.as_str()
+        };
+        let selector = if self.selector.is_empty() {
+            tag
+        } else {
+            self.selector.as_str()
+        };
+        let w = self.rect.w.round() as i64;
+        let h = self.rect.h.round() as i64;
+        let normalized = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: String = normalized.chars().take(60).collect();
+        if snippet.is_empty() {
+            format!("[Visual Pin · {tag} {selector} ({w}×{h})]")
+        } else {
+            format!("[Visual Pin · {tag} {selector} ({w}×{h}) \"{snippet}\"]")
+        }
+    }
+}
+
+pub(super) fn parse_ipc_pin(raw: &str) -> Option<PinMessage> {
+    let msg: PinMessage = serde_json::from_str(raw).ok()?;
+    (msg.kind == "pin").then_some(msg)
+}
+
+pub(super) fn is_allowed_localhost_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://127.0.0.1")
+        .or_else(|| url.strip_prefix("http://localhost"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+        return true;
+    }
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let port_digits = after_colon
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if port_digits == 0 {
+            return false;
+        }
+        let after_port = &after_colon[port_digits..];
+        return after_port.is_empty() || after_port.starts_with(['/', '?', '#']);
+    }
+    false
+}
+
+fn canvas_fingerprint(dir: &Path) -> Option<u64> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    let mut entries = Vec::new();
+    for folder in [dir.to_path_buf(), dir.join("screens")] {
+        let Ok(read) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                entries.push((path, meta.len(), modified));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 #[derive(Default)]
 pub(super) struct PrototypeState {
     views: HashMap<usize, Entity<PrototypeView>>,
+    pin_tx: Option<futures::channel::mpsc::UnboundedSender<PinMessage>>,
+}
+
+impl PrototypeState {
+    pub(super) fn set_pin_sender(&mut self, tx: futures::channel::mpsc::UnboundedSender<PinMessage>) {
+        self.pin_tx = Some(tx);
+    }
 }
 
 const PAGE: &str = include_str!("../canvas/viewer.html");
@@ -119,61 +348,115 @@ pub(super) fn board(dir: &Path) -> String {
     serde_json::to_string(&board).unwrap_or_default()
 }
 
-/// A single native WebView constrained to one canvas. It has no address bar,
-/// arbitrary navigation, JavaScript bridge, or access to project files.
+/// A single native WebView constrained to one canvas or localhost dev server.
 pub(super) struct PrototypeView {
     webview: Entity<WebView>,
+    kind: PreviewKind,
+    viewport: ViewportPreset,
+    pin_mode: bool,
     shown: bool,
+    fingerprint: Option<u64>,
 }
 
 impl PrototypeView {
     fn build(
-        dir: PathBuf,
+        kind: PreviewKind,
         theme: String,
+        pin_tx: Option<futures::channel::mpsc::UnboundedSender<PinMessage>>,
         window: &mut Window,
-    ) -> anyhow::Result<(PathBuf, wry::WebView)> {
-        let dir = dir.canonicalize()?;
-        if !dir.join(canvas::MANIFEST).is_file() {
-            anyhow::bail!("{} is not a canvas", dir.display());
-        }
-        let served_dir = dir.clone();
-        let served_theme = theme.clone();
-        let raw = wry::WebViewBuilder::new()
+    ) -> anyhow::Result<(PreviewKind, wry::WebView)> {
+        let mut builder = wry::WebViewBuilder::new()
             .with_incognito(true)
-            .with_url(&canvas_url(""))
-            // Prototype links stay on this one local origin. Real sign-in is
-            // intentionally an OS-browser/dev-app concern, never this view.
-            .with_navigation_handler(|url| {
-                url.strip_prefix("chat-prototype://canvas/")
-                    .is_some_and(|path| {
-                        let path = path.split(['?', '#']).next().unwrap_or_default();
-                        path.is_empty() || mime(Path::new(path)).starts_with("text/html")
-                    })
-            })
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_clipboard(false)
-            .with_custom_protocol(SCHEME.into(), move |_, request| {
-                serve(&served_dir, &served_theme, request)
-            })
-            .build_as_child(window)?;
-        Ok((dir, raw))
+            .with_ipc_handler(move |request| {
+                if let Some(pin) = parse_ipc_pin(request.body())
+                    && let Some(tx) = &pin_tx
+                {
+                    let _ = tx.unbounded_send(pin);
+                }
+            });
+
+        let resolved_kind = match kind {
+            PreviewKind::Canvas { dir } => {
+                let dir = dir.canonicalize()?;
+                if !dir.join(canvas::MANIFEST).is_file() {
+                    anyhow::bail!("{} is not a canvas", dir.display());
+                }
+                let served_dir = dir.clone();
+                let served_theme = theme;
+                builder = builder
+                    .with_url(&canvas_url(""))
+                    // Prototype links stay on this one local origin. Real sign-in is
+                    // intentionally an OS-browser/dev-app concern, never this view.
+                    .with_navigation_handler(|url| {
+                        url.strip_prefix("chat-prototype://canvas/")
+                            .is_some_and(|path| {
+                                let path = path.split(['?', '#']).next().unwrap_or_default();
+                                path.is_empty() || mime(Path::new(path)).starts_with("text/html")
+                            })
+                    })
+                    .with_custom_protocol(SCHEME.into(), move |_, request| {
+                        serve(&served_dir, &served_theme, request)
+                    });
+                PreviewKind::Canvas { dir }
+            }
+            PreviewKind::Localhost { url } => {
+                if !is_allowed_localhost_url(&url) {
+                    anyhow::bail!("disallowed dev preview url: {url}");
+                }
+                builder = builder
+                    .with_url(&url)
+                    .with_navigation_handler(|nav| is_allowed_localhost_url(&nav))
+                    .with_initialization_script(LOCALHOST_PIN_SCRIPT);
+                PreviewKind::Localhost { url }
+            }
+        };
+
+        let raw = builder.build_as_child(window)?;
+        Ok((resolved_kind, raw))
     }
 
     fn from_raw(
-        _dir: PathBuf,
+        kind: PreviewKind,
         raw: wry::WebView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let fingerprint = match &kind {
+            PreviewKind::Canvas { dir } => canvas_fingerprint(dir),
+            PreviewKind::Localhost { .. } => None,
+        };
         let webview = cx.new(|cx| WebView::new(raw, window, cx));
         Self {
             webview,
+            kind,
+            viewport: ViewportPreset::Desktop,
+            pin_mode: false,
             shown: true,
+            fingerprint,
         }
     }
 
     fn reload(&self, cx: &App) {
         let _ = self.webview.read(cx).raw().reload();
+    }
+
+    fn set_viewport(&mut self, preset: ViewportPreset, cx: &mut Context<Self>) {
+        if self.viewport != preset {
+            self.viewport = preset;
+            cx.notify();
+        }
+    }
+
+    fn toggle_pin_mode(&mut self, cx: &mut Context<Self>) {
+        self.pin_mode = !self.pin_mode;
+        let _ = self
+            .webview
+            .read(cx)
+            .raw()
+            .evaluate_script(&format!("window.__chatSetPinMode?.({});", self.pin_mode));
+        cx.notify();
     }
 
     pub(super) fn set_shown(&mut self, shown: bool, cx: &mut App) {
@@ -186,8 +469,121 @@ impl PrototypeView {
 }
 
 impl Render for PrototypeView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.webview.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let PreviewKind::Localhost { url } = &self.kind else {
+            return div().size_full().child(self.webview.clone()).into_any_element();
+        };
+
+        let colors = palette(cx);
+        let url_label = url.clone();
+        let toolbar = div()
+            .h(px(36.))
+            .w_full()
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .bg(rgb(colors.chrome))
+            .border_b_1()
+            .border_color(rgb(colors.border))
+            .child(
+                div()
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.muted))
+                    .truncate()
+                    .child(url_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(ViewportPreset::ALL.into_iter().map(|preset| {
+                        let active = self.viewport == preset;
+                        div()
+                            .id(("dev-viewport", preset as usize))
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .bg(rgb(if active { colors.selected } else { colors.chrome }))
+                            .text_color(rgb(if active { colors.text } else { colors.muted }))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                            .on_click(cx.listener(move |s, _, _, cx| s.set_viewport(preset, cx)))
+                            .child(preset.label())
+                    }))
+                    .child(
+                        div()
+                            .id("dev-pin-toggle")
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .bg(rgb(if self.pin_mode {
+                                colors.selected
+                            } else {
+                                colors.chrome
+                            }))
+                            .text_color(rgb(if self.pin_mode {
+                                colors.blue
+                            } else {
+                                colors.muted
+                            }))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                            .on_click(cx.listener(|s, _, _, cx| s.toggle_pin_mode(cx)))
+                            .child("Pin"),
+                    )
+                    .child(
+                        div()
+                            .id("dev-reload")
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .text_color(rgb(colors.muted))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                            .on_click(cx.listener(|s, _, _, cx| s.reload(cx)))
+                            .child("Reload"),
+                    ),
+            );
+
+        let body = if let Some(width) = self.viewport.width() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .bg(rgb(colors.chrome))
+                .child(
+                    div()
+                        .w(px(width))
+                        .h_full()
+                        .border_x_1()
+                        .border_color(rgb(colors.border))
+                        .child(self.webview.clone()),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.webview.clone())
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
     }
 }
 
@@ -212,18 +608,56 @@ impl super::Workspace {
         }
         if !self.prototypes.views.contains_key(&tab_id) {
             let theme = theme_css(&palette(cx), &ui_font(), &mono(), ui_size());
-            let built = PrototypeView::build(dir.to_path_buf(), theme, window);
-            let Ok((dir, raw)) = built else {
+            let kind = match dir.to_str() {
+                Some(url) if is_allowed_localhost_url(url) => PreviewKind::Localhost {
+                    url: url.to_string(),
+                },
+                _ => PreviewKind::Canvas {
+                    dir: dir.to_path_buf(),
+                },
+            };
+            let built = PrototypeView::build(kind, theme, self.prototypes.pin_tx.clone(), window);
+            let Ok((kind, raw)) = built else {
                 return div()
                     .size_full()
                     .p_4()
                     .child("This local prototype could not be opened.")
                     .into_any_element();
             };
-            let view = cx.new(|cx| PrototypeView::from_raw(dir, raw, window, cx));
+            let view = cx.new(|cx| PrototypeView::from_raw(kind, raw, window, cx));
             self.prototypes.views.insert(tab_id, view);
         }
         self.prototypes.views[&tab_id].clone().into_any_element()
+    }
+
+    /// Open a localhost dev server preview tab when `url` is a local loopback origin.
+    pub(super) fn open_dev_preview(&mut self, url: String, cx: &mut Context<Self>) {
+        if !is_allowed_localhost_url(&url) {
+            return;
+        }
+        self.open(super::TabKind::Prototype(PathBuf::from(url)), cx);
+        if let Some(tab) = self.tabs.get(self.active)
+            && let Some(view) = self.prototypes.views.get(&tab.id)
+        {
+            view.read(cx).reload(cx);
+        }
+    }
+
+    /// Reload any open canvas prototype views whose `.chat/canvases/<name>/` files changed.
+    pub(super) fn reload_changed_canvases(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<Entity<PrototypeView>> = self.prototypes.views.values().cloned().collect();
+        for view in views {
+            view.update(cx, |v, cx| {
+                let PreviewKind::Canvas { dir } = &v.kind else {
+                    return;
+                };
+                let next = canvas_fingerprint(dir);
+                if next.is_some() && next != v.fingerprint {
+                    v.fingerprint = next;
+                    v.reload(cx);
+                }
+            });
+        }
     }
 
     /// Native child webviews are not part of GPUI's tab stack, so hide each
@@ -592,5 +1026,55 @@ mod tests {
                 .contains("isn't a canvas")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn localhost_url_validation() {
+        assert!(is_allowed_localhost_url("http://127.0.0.1:3000"));
+        assert!(is_allowed_localhost_url("http://127.0.0.1:5173/dashboard?tab=1"));
+        assert!(is_allowed_localhost_url("http://localhost:8080/"));
+        assert!(is_allowed_localhost_url("http://localhost"));
+        assert!(is_allowed_localhost_url("http://127.0.0.1/app"));
+
+        assert!(!is_allowed_localhost_url("http://localhost.evil.com:3000"));
+        assert!(!is_allowed_localhost_url("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_localhost_url("http://127.0.0.1:abc"));
+        assert!(!is_allowed_localhost_url("https://example.com"));
+        assert!(!is_allowed_localhost_url("file:///etc/passwd"));
+        assert!(!is_allowed_localhost_url("chat-prototype://canvas/"));
+    }
+
+    #[test]
+    fn ipc_pin_parsing_and_formatting() {
+        let raw = r#"{"type":"pin","selector":"button.primary","tag":"button","text":"  Save\n  Changes  ","rect":{"x":12,"y":24,"w":120.4,"h":36.2}}"#;
+        let pin = parse_ipc_pin(raw).expect("valid pin message");
+        assert_eq!(
+            pin.format_chip(),
+            "[Visual Pin · button button.primary (120×36) \"Save Changes\"]"
+        );
+
+        let empty_text = r#"{"type":"pin","selector":"div#hero","tag":"div","text":"","rect":{"x":0,"y":0,"w":800,"h":400}}"#;
+        let pin2 = parse_ipc_pin(empty_text).expect("valid pin without text");
+        assert_eq!(pin2.format_chip(), "[Visual Pin · div div#hero (800×400)]");
+
+        assert!(parse_ipc_pin(r#"{"type":"other"}"#).is_none());
+        assert!(parse_ipc_pin("not json").is_none());
+    }
+
+    #[test]
+    fn viewport_presets_and_fingerprint() {
+        assert_eq!(ViewportPreset::Desktop.width(), None);
+        assert_eq!(ViewportPreset::Tablet.width(), Some(768.0));
+        assert_eq!(ViewportPreset::Mobile.width(), Some(390.0));
+
+        let root = std::env::temp_dir().join(format!("chat-canvas-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("screens")).unwrap();
+        std::fs::write(root.join("canvas.json"), "{}").unwrap();
+        let fp1 = canvas_fingerprint(&root).unwrap();
+        std::fs::write(root.join("screens/home.html"), "<p>hi</p>").unwrap();
+        let fp2 = canvas_fingerprint(&root).unwrap();
+        assert_ne!(fp1, fp2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

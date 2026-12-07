@@ -10,6 +10,91 @@ pub(super) const OPEN_WITH: &str = "open-with";
 /// Unchanged lines kept around each change in a diff.
 const CONTEXT: usize = 3;
 
+thread_local! {
+    static DIFF_SIDE_BY_SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SideBySideRow {
+    Hunk(usize),
+    Pair { old: Option<usize>, new: Option<usize> },
+}
+
+fn side_by_side_rows(lines: &[CachedDiffLine], start: usize) -> Vec<SideBySideRow> {
+    let mut rows = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        match lines[i].kind {
+            LineKind::Hunk => {
+                rows.push(SideBySideRow::Hunk(i));
+                i += 1;
+            }
+            LineKind::Context => {
+                rows.push(SideBySideRow::Pair { old: Some(i), new: Some(i) });
+                i += 1;
+            }
+            LineKind::Del | LineKind::Add => {
+                let del_start = i;
+                while i < lines.len() && lines[i].kind == LineKind::Del {
+                    i += 1;
+                }
+                let del_end = i;
+                let add_start = i;
+                while i < lines.len() && lines[i].kind == LineKind::Add {
+                    i += 1;
+                }
+                let add_end = i;
+                let count = (del_end - del_start).max(add_end - add_start);
+                for k in 0..count {
+                    rows.push(SideBySideRow::Pair {
+                        old: (del_start + k < del_end).then_some(del_start + k),
+                        new: (add_start + k < add_end).then_some(add_start + k),
+                    });
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn build_hunk_patch(rel_path: &Path, old: &str, new: &str, hunk_idx: usize) -> Option<String> {
+    let lines = diff_lines(old, new);
+    let hunk = lines.get(hunk_idx).filter(|l| l.kind == LineKind::Hunk)?;
+    let old_raw: Vec<&str> = old.lines().collect();
+    let new_raw: Vec<&str> = new.lines().collect();
+    let rel = rel_path.to_string_lossy().replace('\\', "/");
+    let mut out = format!("--- a/{rel}\n+++ b/{rel}\n{}\n", hunk.text);
+    let mut body_len = 0usize;
+    for line in &lines[hunk_idx + 1..] {
+        if line.kind == LineKind::Hunk {
+            break;
+        }
+        match line.kind {
+            LineKind::Context => {
+                let raw = line.old.and_then(|n| old_raw.get(n - 1).copied()).unwrap_or(&line.text);
+                out.push(' ');
+                out.push_str(raw);
+                out.push('\n');
+            }
+            LineKind::Del => {
+                let raw = line.old.and_then(|n| old_raw.get(n - 1).copied()).unwrap_or(&line.text);
+                out.push('-');
+                out.push_str(raw);
+                out.push('\n');
+            }
+            LineKind::Add => {
+                let raw = line.new.and_then(|n| new_raw.get(n - 1).copied()).unwrap_or(&line.text);
+                out.push('+');
+                out.push_str(raw);
+                out.push('\n');
+            }
+            LineKind::Hunk => break,
+        }
+        body_len += 1;
+    }
+    (body_len > 0).then_some(out)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LineKind {
     Hunk,
@@ -238,21 +323,90 @@ pub(super) fn pane_header(colors: Palette, glyph: impl Into<Icon>, path: &str, t
 /// A file's change drawn as Zed draws one: hunks of the new file with the removed
 /// lines among them, a coloured bar down the gutter beside each change, line
 /// numbers, syntax colours, and a quiet gap between hunks instead of `@@` lines.
-/// Returns the rows, the longest line in characters, and the gutter's width.
-#[allow(clippy::too_many_arguments)]
-fn diff_body(
-    colors: Palette,
-    name: &str,
-    old: &str,
-    new: &str,
-    offset: Pixels,
-    select: Option<Select>,
-    decor: Decor,
-    code_text: &select::Shared,
-    cursor: Option<Cursor>,
-    window: &Window,
-) -> Option<(Div, usize, f32)> {
-    let (before, after) = (syntax::cached(name, old), syntax::cached(name, new));
+#[derive(Clone, Copy)]
+enum BarKind {
+    Add,
+    Del,
+    Replace,
+}
+
+struct CachedDiffLine {
+    kind: LineKind,
+    old: Option<usize>,
+    new: Option<usize>,
+    text: SharedString,
+}
+
+struct CachedDiff {
+    lines: Vec<CachedDiffLine>,
+    bars: Vec<Option<BarKind>>,
+    unit: usize,
+    levels: Vec<u16>,
+    longest: usize,
+    width: f32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiffCacheKey {
+    source_key: String,
+    old_hash: u64,
+    new_hash: u64,
+    old_len: usize,
+    new_len: usize,
+}
+
+const DIFF_CACHE_MAX: usize = 64;
+
+#[derive(Default)]
+struct DiffCache {
+    entries: std::collections::VecDeque<(DiffCacheKey, Option<Rc<CachedDiff>>)>,
+}
+
+impl DiffCache {
+    fn get(&mut self, key: &DiffCacheKey) -> Option<Option<Rc<CachedDiff>>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos).expect("matching diff cache entry");
+        let val = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: DiffCacheKey, val: Option<Rc<CachedDiff>>) {
+        if self.entries.len() >= DIFF_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, val));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+thread_local! {
+    static DIFF_CACHE: std::cell::RefCell<DiffCache> = std::cell::RefCell::default();
+}
+
+fn cached_diff(source_key: &str, old: &str, new: &str) -> Option<Rc<CachedDiff>> {
+    let key = DiffCacheKey {
+        source_key: source_key.to_string(),
+        old_hash: hash_text(old),
+        new_hash: hash_text(new),
+        old_len: old.len(),
+        new_len: new.len(),
+    };
+    DIFF_CACHE.with_borrow_mut(|cache| {
+        if let Some(hit) = cache.get(&key) {
+            return hit;
+        }
+        let computed = compute_cached_diff(old, new).map(Rc::new);
+        cache.insert(key, computed.clone());
+        computed
+    })
+}
+
+fn compute_cached_diff(old: &str, new: &str) -> Option<CachedDiff> {
     let lines = diff_lines(old, new);
     if lines.is_empty() {
         return None;
@@ -271,73 +425,29 @@ fn diff_body(
             let run = &lines[start..i];
             let adds = run.iter().any(|l| l.kind == LineKind::Add);
             let dels = run.iter().any(|l| l.kind == LineKind::Del);
-            let hue = match (adds, dels) {
-                (true, true) => colors.amber,
-                (true, false) => colors.green,
-                _ => colors.red,
+            let kind = match (adds, dels) {
+                (true, true) => BarKind::Replace,
+                (true, false) => BarKind::Add,
+                _ => BarKind::Del,
             };
-            bars[start..i].fill(Some(hue));
+            bars[start..i].fill(Some(kind));
         } else {
             i += 1;
         }
     }
-    let (unit, levels) = syntax::indent_guides(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
-    let guides = Guides::new(colors, window, unit);
+    let text_refs: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    let (unit, levels) = syntax::indent_guides(&text_refs);
     let width = lines.iter().filter_map(|l| l.new.or(l.old)).max().unwrap_or(1).to_string().len() as f32 * 8. + 20.;
-    let mut rows = col().w_full().pb_4().font_family(mono()).text_size(px(crate::theme::mono_size()));
-    for (n, line) in lines.into_iter().enumerate() {
-        if line.kind == LineKind::Hunk {
-            if n > 0 {
-                rows = rows.child(div().h(px(14.)).bg(rgb(colors.chrome)).border_y_1().border_color(rgb(colors.row_border)));
-            }
-            continue;
-        }
-        let side = match line.kind {
-            LineKind::Del => before.as_ref().zip(line.old),
-            _ => after.as_ref().zip(line.new),
-        };
-        let marks = side
-            .and_then(|(styles, n)| styles.line(colors.dark, n - 1))
-            // A line that doesn't match its source can't take that source's ranges.
-            .filter(|marks| marks.iter().all(|(r, _)| r.end <= line.text.len() && line.text.is_char_boundary(r.end)))
-            .cloned()
-            .unwrap_or_default();
-        let row_marks = select.as_ref().map(|(_, source, _)| decor.row(source, n));
-        let linked = row_marks.as_ref().is_some_and(|m| m.link.is_some());
-        let marks = match row_marks {
-            Some(row_marks) => symbols::overlay(marks, &line.text, row_marks, decor.tints),
-            None => marks,
-        };
-        let selected = select.as_ref().and_then(|(_, _, rows)| rows.as_ref()).is_some_and(|rows| rows.contains(&n));
-        let here = cursor.as_ref().filter(|c| c.row == n);
-        let bg = match line.kind {
-            _ if selected => Some(colors.selected),
-            LineKind::Add => Some(colors.green_tint),
-            LineKind::Del => Some(colors.red_tint),
-            _ if here.is_some() => Some(colors.hover),
-            _ => None,
-        };
-        // A removed line was last written in the old side; the rest, in the new.
-        let note = here.and_then(|c| {
-            let blame = c.blame.as_ref()?;
-            let (side, at) = match line.kind {
-                LineKind::Del => (blame.old.as_deref()?, line.old?),
-                _ => (blame.new.as_deref()?, line.new?),
-            };
-            blame_note(colors, side, at - 1, c.now)
-        });
-        let text = SharedString::from(line.text);
-        let pick = select.as_ref().map(|(this, source, _)| Pick { this: (*this).clone(), source: (*source).clone(), line: text.clone(), row: n, linked, text: code_text.clone(), tint: text_tint(colors) });
-        let cells = code_row(colors, select.as_ref(), n)
-            .when_some(bg, |s, bg| s.bg(rgb(bg)))
-            .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(bars[n], |s, hue| s.bg(rgb(hue))))
-            // Removed lines have no place in the new file, so no number.
-            .child(number(colors, if line.kind == LineKind::Del { None } else { line.new }, width).pr_3())
-            .child(code_cell(offset, StyledText::new(text.clone()).with_highlights(marks), guides.at(levels[n]), pick, note));
-        rows = rows.child(cells);
-    }
-    let gutter = if select.is_some() { GUTTER } else { 0. };
-    Some((rows, longest, gutter + 3. + width + 12.))
+    let lines = lines
+        .into_iter()
+        .map(|l| CachedDiffLine {
+            kind: l.kind,
+            old: l.old,
+            new: l.new,
+            text: SharedString::from(l.text),
+        })
+        .collect();
+    Some(CachedDiff { lines, bars, unit, levels, longest, width })
 }
 
 /// Vertical indent guides for one code row: how many, the gap between them
@@ -494,7 +604,7 @@ pub(super) struct Sideways {
     content: Pixels,
     viewport: Pixels,
     /// Up-and-down scroll of a view that has no handle of its own, for its scrollbar.
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     /// The axis the current trackpad swipe is held to.
     axis: Option<Axis>,
     /// Where a drag on the sideways scrollbar began, and the offset then.
@@ -553,6 +663,27 @@ fn blame_note(colors: Palette, git: &crate::git::FileInfo, i: usize, now: i64) -
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .into_any_element(),
     )
+}
+
+fn diag_note(colors: Palette, severity: lsp_types::DiagnosticSeverity, message: &str) -> AnyElement {
+    let (hue, tint, label_prefix) = if severity == lsp_types::DiagnosticSeverity::ERROR {
+        (colors.red, colors.red_tint, "error")
+    } else {
+        (colors.amber, colors.amber_tint, "warning")
+    };
+    row()
+        .ml(px(24.))
+        .px(px(6.))
+        .py(px(1.))
+        .gap_1()
+        .rounded(px(4.))
+        .flex_shrink_0()
+        .bg(rgb(tint))
+        .font_family(crate::theme::ui_font())
+        .text_size(px(crate::theme::scaled_ui(11.)))
+        .text_color(rgb(hue))
+        .child(format!("{label_prefix}: {message}"))
+        .into_any_element()
 }
 
 /// A span of seconds as a short "how long ago".
@@ -642,6 +773,30 @@ impl Workspace {
         let now = chrono::Utc::now().timestamp();
         let code_text = self.code_text_for(&source);
         let file_path = path.clone();
+        let mut diag_by_line: HashMap<usize, (lsp_types::DiagnosticSeverity, String)> = HashMap::new();
+        for diag in self.diagnostics_for_path(&path) {
+            let sev = match diag.severity {
+                Some(lsp_types::DiagnosticSeverity::ERROR) => lsp_types::DiagnosticSeverity::ERROR,
+                Some(lsp_types::DiagnosticSeverity::WARNING) => lsp_types::DiagnosticSeverity::WARNING,
+                _ => continue,
+            };
+            let line_idx = diag.range.start.line as usize;
+            let msg = diag.message.lines().next().unwrap_or("").trim().to_string();
+            match diag_by_line.get_mut(&line_idx) {
+                Some((existing_sev, existing_msg)) => {
+                    if sev == lsp_types::DiagnosticSeverity::ERROR && *existing_sev != lsp_types::DiagnosticSeverity::ERROR {
+                        *existing_sev = sev;
+                        *existing_msg = msg;
+                    } else if !msg.is_empty() && !existing_msg.contains(&msg) {
+                        existing_msg.push_str("; ");
+                        existing_msg.push_str(&msg);
+                    }
+                }
+                None => {
+                    diag_by_line.insert(line_idx, (sev, msg));
+                }
+            }
+        }
         // Only the lines on screen are built, so long files stay cheap.
         let list = uniform_list(key.clone(), count, move |range, _, _| {
             // Rows paint themselves back in; ones scrolled away must not answer the pointer.
@@ -655,7 +810,28 @@ impl Workspace {
                     let linked = row_marks.link.is_some();
                     let marks = symbols::overlay(marks, &line, row_marks, tints);
                     let pick = Pick { this: this.clone(), source: source.clone(), line: line.clone(), row: i, linked, text: code_text.clone(), tint: text_tint(colors) };
+                    let diag = diag_by_line.get(&i).cloned();
+                    let is_selected = selected.as_ref().is_some_and(|rows| rows.contains(&i));
+                    let show_diag_inline = (cursor == Some(i) || is_selected) && diag.is_some();
+                    let blame_el = blame.as_ref().filter(|(_, at)| *at == i).and_then(|(g, _)| blame_note(colors, g, i, now));
+                    let after_el = match (show_diag_inline.then(|| diag.clone()).flatten(), blame_el) {
+                        (Some((sev, msg)), Some(b)) => Some(
+                            row()
+                                .gap_3()
+                                .items_center()
+                                .child(diag_note(colors, sev, &msg))
+                                .child(b)
+                                .into_any_element(),
+                        ),
+                        (Some((sev, msg)), None) => Some(diag_note(colors, sev, &msg)),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
                     code_row(colors, Some(&(&this, &source, selected.clone())), i)
+                        .when_some(diag.as_ref(), |s, (sev, _)| {
+                            let hue = if *sev == lsp_types::DiagnosticSeverity::ERROR { colors.red } else { colors.amber };
+                            s.bg(Hsla::from(rgb(hue)).opacity(0.08))
+                        })
                         .when_some(flash.as_ref().filter(|(rows, _)| rows.contains(&i)), |s, (_, k)| {
                             s.bg(Hsla::from(rgb(colors.amber)).opacity(0.22 * k))
                         })
@@ -669,7 +845,17 @@ impl Workspace {
                                 this.update(cx, |s, cx| s.code_menu(path.clone(), lines, e.position, window, cx)).ok();
                             }
                         })
-                        .when(selected.as_ref().is_some_and(|rows| rows.contains(&i)), |s| s.bg(rgb(colors.selected)))
+                        .when(is_selected, |s| s.bg(rgb(colors.selected)))
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .when_some(diag.as_ref(), |s, (sev, _)| {
+                                    let hue = if *sev == lsp_types::DiagnosticSeverity::ERROR { colors.red } else { colors.amber };
+                                    s.bg(rgb(hue))
+                                }),
+                        )
                         .child(number(colors, Some(i + 1), 44.).mr_2())
                         .child(change_bar(colors, git.as_ref().and_then(|g| g.marks.get(i).copied().flatten())))
                         .child(
@@ -678,7 +864,7 @@ impl Workspace {
                                 StyledText::new(line).with_highlights(marks),
                                 guides.at(file.guides.1[i]),
                                 Some(pick),
-                                blame.as_ref().filter(|(_, at)| *at == i).and_then(|(g, _)| blame_note(colors, g, i, now)),
+                                after_el,
                             )
                                 .text_color(rgb(colors.code)),
                         )
@@ -912,36 +1098,446 @@ impl Workspace {
         )
     }
 
-    /// A change between two texts, as `diff_body` draws it, scrolling up and down
-    /// as a whole and sideways under a fixed gutter.
+    /// A change between two texts, virtualized row-by-row while scrolling
+    /// sideways under a fixed gutter.
     pub(super) fn diff_pane(&self, key: SharedString, source: LineSource, old: &str, new: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
+        syntax::set_dark(colors.dark);
         let name = match &source {
             LineSource::File(path) | LineSource::Diff(path) | LineSource::GitDiff(path, _) => path.to_string_lossy().into_owned(),
             LineSource::Commit(_, _, path) => path.to_string_lossy().into_owned(),
         };
+        let Some(diff) = cached_diff(key.as_ref(), old, new) else {
+            return empty(colors, Glyph::FileDiff, "No changes", "The two sides are the same.").into_any_element();
+        };
+        let show_hunks = matches!(source, LineSource::GitDiff(..) | LineSource::Diff(_));
+        let row_offset = if show_hunks {
+            0
+        } else {
+            usize::from(diff.lines.first().is_some_and(|l| l.kind == LineKind::Hunk))
+        };
+        let count = diff.lines.len().saturating_sub(row_offset);
+        if count == 0 {
+            return empty(colors, Glyph::FileDiff, "No changes", "The two sides are the same.").into_any_element();
+        }
+        let side_by_side = DIFF_SIDE_BY_SIDE.with(|c| c.get());
+        let (before, after) = (syntax::cached(&name, old), syntax::cached(&name, new));
         let this = cx.weak_entity();
-        let select = Some((&this, &source, self.selected_rows(&source)));
-        let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors) };
+        let selected = self.selected_rows(&source);
+        let symbol = self.symbol.clone();
+        let link = self.servers.link.clone();
+        let tints = tints(colors);
         let cursor = self.cursor_line.get(&source).map(|&row| Cursor {
             row,
             blame: self.show_blame.then(|| self.diff_blame_for(&source, old, new, cx)).flatten(),
             now: chrono::Utc::now().timestamp(),
         });
-        let Some((rows, longest, gutter)) =
-            diff_body(colors, &name, old, new, self.sideways_offset(&key), select, decor, &self.code_text_for(&source), cursor, window)
-        else {
-            return empty(colors, Glyph::FileDiff, "No changes", "The two sides are the same.").into_any_element();
-        };
+        let offset = self.sideways_offset(&key);
+        let code_text = self.code_text_for(&source);
+        let guides = Guides::new(colors, window, diff.unit);
+        let gutter = GUTTER + 3. + diff.width + 12.;
+        let longest = diff.longest;
         let scroll = self.sideways.borrow_mut().entry(key.clone()).or_default().scroll.clone();
-        let list = div().id(key.clone()).size_full().overflow_y_scroll().track_scroll(&scroll).child(rows);
-        self.code_text.borrow_mut().forget_layout();
-        self.scroll_sideways(key, longest, gutter, window, list, cx)
-            .slim_vertical_scrollbar(&scroll)
-            .on_mouse_move(cx.listener(Self::drag_text))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
+        let can_queue = matches!(source, LineSource::Diff(_) | LineSource::GitDiff(..));
+        let has_selection = selected.is_some() || cursor.is_some() || self.code_text_lines().is_some_and(|l| l.source == source);
+
+        let hunk_bar: Rc<dyn Fn(usize, SharedString) -> AnyElement> = Rc::new({
+            let (this, source) = (this.clone(), source.clone());
+            move |hunk_idx: usize, header_text: SharedString| -> AnyElement {
+                let hunk_actions = row().gap_2().items_center().font_family(crate::theme::ui_font()).text_size(px(crate::theme::scaled_ui(11.)));
+                let hunk_actions = match &source {
+                    LineSource::GitDiff(path, staged) => {
+                        let staged = *staged;
+                        let (path_stage, path_discard) = (path.clone(), path.clone());
+                        let (this_stage, this_discard, this_queue) = (this.clone(), this.clone(), this.clone());
+                        let src_q = source.clone();
+                        if staged {
+                            hunk_actions
+                                .child(
+                                    hunk_btn(("unstage-hunk", hunk_idx), "Unstage hunk", colors.text, colors.hover)
+                                        .on_click(move |_, _, cx| {
+                                            this_stage.update(cx, |s, cx| s.apply_hunk_action(path_stage.clone(), true, false, hunk_idx, cx)).ok();
+                                        }),
+                                )
+                                .child(
+                                    hunk_btn(("queue-hunk", hunk_idx), "Queue review", colors.blue, colors.hover)
+                                        .on_click(move |_, window, cx| {
+                                            this_queue.update(cx, |s, cx| s.queue_review(&src_q, Some(hunk_idx), window, cx)).ok();
+                                        }),
+                                )
+                        } else {
+                            hunk_actions
+                                .child(
+                                    hunk_btn(("stage-hunk", hunk_idx), "Stage hunk", colors.green, colors.green_tint)
+                                        .on_click(move |_, _, cx| {
+                                            this_stage.update(cx, |s, cx| s.apply_hunk_action(path_stage.clone(), false, false, hunk_idx, cx)).ok();
+                                        }),
+                                )
+                                .child(
+                                    hunk_btn(("discard-hunk", hunk_idx), "Discard hunk", colors.red, colors.red_tint)
+                                        .on_click(move |_, _, cx| {
+                                            this_discard.update(cx, |s, cx| s.apply_hunk_action(path_discard.clone(), false, true, hunk_idx, cx)).ok();
+                                        }),
+                                )
+                                .child(
+                                    hunk_btn(("queue-hunk", hunk_idx), "Queue review", colors.blue, colors.hover)
+                                        .on_click(move |_, window, cx| {
+                                            this_queue.update(cx, |s, cx| s.queue_review(&src_q, Some(hunk_idx), window, cx)).ok();
+                                        }),
+                                )
+                        }
+                    }
+                    LineSource::Diff(_) => {
+                        let (this_q, src_q) = (this.clone(), source.clone());
+                        hunk_actions.child(
+                            hunk_btn(("queue-hunk", hunk_idx), "Queue review", colors.blue, colors.hover)
+                                .on_click(move |_, window, cx| {
+                                    this_q.update(cx, |s, cx| s.queue_review(&src_q, Some(hunk_idx), window, cx)).ok();
+                                }),
+                        )
+                    }
+                    _ => hunk_actions,
+                };
+                if !show_hunks {
+                    return div()
+                        .w_full()
+                        .h(px(LINE))
+                        .flex()
+                        .items_center()
+                        .child(div().w_full().h(px(14.)).bg(rgb(colors.chrome)).border_y_1().border_color(rgb(colors.row_border)))
+                        .into_any_element();
+                }
+                row()
+                    .w_full()
+                    .h(px(LINE))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .bg(rgb(colors.chrome))
+                    .border_y_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child(header_text))
+                    .child(hunk_actions)
+                    .into_any_element()
+            }
+        });
+
+        let body = if side_by_side {
+            let hunk_bar_sbs = hunk_bar.clone();
+            let sbs_rows = Rc::new(side_by_side_rows(&diff.lines, row_offset));
+            let sbs_count = sbs_rows.len();
+            let diff_data = diff.clone();
+            let (this_sbs, source_sbs, selected_sbs) = (this.clone(), source.clone(), selected.clone());
+            let (before_sbs, after_sbs) = (before.clone(), after.clone());
+            let (symbol_sbs, link_sbs, code_text_sbs) = (symbol.clone(), link.clone(), code_text.clone());
+            let cursor_row = cursor.as_ref().map(|c| c.row);
+            let list = uniform_list(SharedString::from(format!("{}-sbs", key)), sbs_count, move |range, _, _| {
+                code_text_sbs.borrow_mut().forget_layout();
+                range
+                    .map(|idx| match sbs_rows[idx] {
+                        SideBySideRow::Hunk(n) => hunk_bar_sbs(n, diff_data.lines[n].text.clone()),
+                        SideBySideRow::Pair { old: old_idx, new: new_idx } => {
+                            let render_side = |line_idx: Option<usize>, is_old: bool| -> AnyElement {
+                                let Some(n) = line_idx else {
+                                    return div().flex_1().min_w_0().h_full().bg(rgb(colors.chrome)).into_any_element();
+                                };
+                                let line = &diff_data.lines[n];
+                                let styles = if is_old { before_sbs.as_ref() } else { after_sbs.as_ref() };
+                                let ln = if is_old { line.old } else { line.new };
+                                let marks = styles
+                                    .zip(ln)
+                                    .and_then(|(s, l)| s.line(colors.dark, l - 1))
+                                    .filter(|marks| marks.iter().all(|(r, _)| r.end <= line.text.len() && line.text.is_char_boundary(r.end)))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let decor = Decor { symbol: symbol_sbs.as_ref(), link: link_sbs.as_ref(), tints };
+                                let row_marks = decor.row(&source_sbs, n);
+                                let linked = row_marks.link.is_some();
+                                let marks = symbols::overlay(marks, &line.text, row_marks, tints);
+                                let is_selected = selected_sbs.as_ref().is_some_and(|rows| rows.contains(&n));
+                                let is_cursor = cursor_row == Some(n);
+                                let bg = match line.kind {
+                                    _ if is_selected => Some(colors.selected),
+                                    LineKind::Del if is_old => Some(colors.red_tint),
+                                    LineKind::Add if !is_old => Some(colors.green_tint),
+                                    _ if is_cursor => Some(colors.hover),
+                                    _ => None,
+                                };
+                                let text = line.text.clone();
+                                let pick = Pick {
+                                    this: this_sbs.clone(),
+                                    source: source_sbs.clone(),
+                                    line: text.clone(),
+                                    row: n,
+                                    linked,
+                                    text: code_text_sbs.clone(),
+                                    tint: text_tint(colors),
+                                };
+                                code_row(colors, Some(&(&this_sbs, &source_sbs, selected_sbs.clone())), n)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .when_some(bg, |s, bg| s.bg(rgb(bg)))
+                                    .child(number(colors, ln, diff_data.width).pr_2())
+                                    .child(code_cell(px(0.), StyledText::new(text).with_highlights(marks), guides.at(diff_data.levels[n]), Some(pick), None))
+                                    .into_any_element()
+                            };
+                            row()
+                                .w_full()
+                                .h(px(LINE))
+                                .child(render_side(old_idx, true))
+                                .child(div().w(px(1.)).h_full().flex_shrink_0().bg(rgb(colors.row_border)))
+                                .child(render_side(new_idx, false))
+                                .into_any_element()
+                        }
+                    })
+                    .collect()
+            })
+            .track_scroll(scroll.clone())
+            .size_full()
+            .pb_4()
+            .font_family(mono())
+            .text_size(px(crate::theme::mono_size()));
+            div()
+                .relative()
+                .size_full()
+                .child(list)
+                .slim_vertical_scrollbar(&scroll)
+                .on_mouse_move(cx.listener(Self::drag_text))
+                .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
+                .into_any_element()
+        } else {
+            let hunk_bar_u = hunk_bar;
+            let diff_data = diff.clone();
+            let (this_u, source_u, selected_u) = (this.clone(), source.clone(), selected.clone());
+            let (before_u, after_u) = (before.clone(), after.clone());
+            let (symbol_u, link_u, code_text_u) = (symbol.clone(), link.clone(), code_text.clone());
+            let list = uniform_list(key.clone(), count, move |range, _, _| {
+                code_text_u.borrow_mut().forget_layout();
+                range
+                    .map(|i| {
+                        let n = i + row_offset;
+                        let line = &diff_data.lines[n];
+                        if line.kind == LineKind::Hunk {
+                            return hunk_bar_u(n, line.text.clone());
+                        }
+                        let side = match line.kind {
+                            LineKind::Del => before_u.as_ref().zip(line.old),
+                            _ => after_u.as_ref().zip(line.new),
+                        };
+                        let marks = side
+                            .and_then(|(styles, ln)| styles.line(colors.dark, ln - 1))
+                            // A line that doesn't match its source can't take that source's ranges.
+                            .filter(|marks| marks.iter().all(|(r, _)| r.end <= line.text.len() && line.text.is_char_boundary(r.end)))
+                            .cloned()
+                            .unwrap_or_default();
+                        let decor = Decor { symbol: symbol_u.as_ref(), link: link_u.as_ref(), tints };
+                        let row_marks = decor.row(&source_u, n);
+                        let linked = row_marks.link.is_some();
+                        let marks = symbols::overlay(marks, &line.text, row_marks, tints);
+                        let is_selected = selected_u.as_ref().is_some_and(|rows| rows.contains(&n));
+                        let here = cursor.as_ref().filter(|c| c.row == n);
+                        let bg = match line.kind {
+                            _ if is_selected => Some(colors.selected),
+                            LineKind::Add => Some(colors.green_tint),
+                            LineKind::Del => Some(colors.red_tint),
+                            _ if here.is_some() => Some(colors.hover),
+                            _ => None,
+                        };
+                        // A removed line was last written in the old side; the rest, in the new.
+                        let note = here.and_then(|c| {
+                            let blame = c.blame.as_ref()?;
+                            let (side, at) = match line.kind {
+                                LineKind::Del => (blame.old.as_deref()?, line.old?),
+                                _ => (blame.new.as_deref()?, line.new?),
+                            };
+                            blame_note(colors, side, at - 1, c.now)
+                        });
+                        let bar_color = diff_data.bars[n].map(|kind| match kind {
+                            BarKind::Add => colors.green,
+                            BarKind::Del => colors.red,
+                            BarKind::Replace => colors.amber,
+                        });
+                        let text = line.text.clone();
+                        let pick = Pick {
+                            this: this_u.clone(),
+                            source: source_u.clone(),
+                            line: text.clone(),
+                            row: n,
+                            linked,
+                            text: code_text_u.clone(),
+                            tint: text_tint(colors),
+                        };
+                        code_row(colors, Some(&(&this_u, &source_u, selected_u.clone())), n)
+                            .when_some(bg, |s, bg| s.bg(rgb(bg)))
+                            .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(bar_color, |s, hue| s.bg(rgb(hue))))
+                            // Removed lines have no place in the new file, so no number.
+                            .child(number(colors, if line.kind == LineKind::Del { None } else { line.new }, diff_data.width).pr_3())
+                            .child(code_cell(
+                                offset,
+                                StyledText::new(text).with_highlights(marks),
+                                guides.at(diff_data.levels[n]),
+                                Some(pick),
+                                note,
+                            ))
+                            .into_any_element()
+                    })
+                    .collect()
+            })
+            .track_scroll(scroll.clone())
+            .size_full()
+            .pb_4()
+            .font_family(mono())
+            .text_size(px(crate::theme::mono_size()));
+            self.scroll_sideways(key, longest, gutter, window, list, cx)
+                .slim_vertical_scrollbar(&scroll)
+                .on_mouse_move(cx.listener(Self::drag_text))
+                .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release_text(cx)))
+                .into_any_element()
+        };
+
+        let toolbar = row()
+            .h(px(26.))
+            .px_3()
+            .gap_2()
+            .flex_shrink_0()
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(colors.row_border))
+            .font_family(crate::theme::ui_font())
+            .text_size(px(crate::theme::scaled_ui(11.)))
+            .child(div().flex_1())
+            .when(can_queue && has_selection, |s| {
+                let src_q = source.clone();
+                s.child(
+                    hunk_btn("queue-review-selection", "Queue review", colors.blue, colors.hover)
+                        .on_click(cx.listener(move |s, _, window, cx| s.queue_review(&src_q, None, window, cx))),
+                )
+            })
+            .child(
+                hunk_btn(
+                    "diff-layout-toggle",
+                    if side_by_side { "Unified" } else { "Side-by-Side" },
+                    colors.muted,
+                    colors.hover,
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    DIFF_SIDE_BY_SIDE.with(|c| c.set(!c.get()));
+                    cx.notify();
+                })),
+            );
+
+        col()
+            .size_full()
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+
+    fn apply_hunk_action(&mut self, path: PathBuf, staged: bool, discard: bool, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some((old, new)) = self.diff_sides(&LineSource::GitDiff(path.clone(), staged)) else {
+            return;
+        };
+        let root = self
+            .git_snapshots
+            .values()
+            .filter_map(|r| r.as_ref().ok())
+            .find(|s| path.starts_with(&s.root))
+            .map(|s| s.root.clone())
+            .or_else(|| self.current_project().path.clone());
+        let Some(root) = root else { return };
+        let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
+        let Some(patch) = build_hunk_patch(&rel, &old, &new, hunk_idx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if discard {
+                        crate::git::discard_hunk(&root, &patch)
+                    } else if !staged {
+                        crate::git::stage_hunk(&root, &patch)
+                    } else {
+                        unstage_hunk(&root, &patch)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if let Err(err) = result {
+                    s.git_errors.insert(s.git_tree().unwrap_or(path), err);
+                }
+                s.refresh_git(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn queue_review(&mut self, source: &LineSource, hunk_idx: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let path = match source {
+            LineSource::Diff(p) | LineSource::GitDiff(p, _) => p,
+            _ => return,
+        };
+        let Some((old, new)) = self.diff_sides(source) else { return };
+        let all = diff_lines(&old, &new);
+        let picked: Vec<&DiffLine> = if let Some(h) = hunk_idx {
+            all.iter().skip(h + 1).take_while(|l| l.kind != LineKind::Hunk).collect()
+        } else if let Some(rows) = self.selected_rows(source) {
+            all.iter()
+                .enumerate()
+                .filter(|(i, l)| rows.contains(i) && l.kind != LineKind::Hunk)
+                .map(|(_, l)| l)
+                .collect()
+        } else if let Some(lines) = self.code_text_lines().filter(|l| &l.source == source) {
+            let rows = lines.rows();
+            all.iter()
+                .enumerate()
+                .filter(|(i, l)| rows.contains(i) && l.kind != LineKind::Hunk)
+                .map(|(_, l)| l)
+                .collect()
+        } else if let Some(&row) = self.cursor_line.get(source) {
+            all.get(row).filter(|l| l.kind != LineKind::Hunk).into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if picked.is_empty() {
+            return;
+        }
+        let rel = self.relative(path);
+        let line_nums: Vec<usize> = picked.iter().filter_map(|l| l.new.or(l.old)).collect();
+        let line_label = match (line_nums.first(), line_nums.last()) {
+            (Some(a), Some(b)) if a == b => format!("{a}"),
+            (Some(a), Some(b)) => format!("{a}-{b}"),
+            _ => "diff".to_string(),
+        };
+        let snippet: String = picked
+            .iter()
+            .map(|l| {
+                let prefix = match l.kind {
+                    LineKind::Add => '+',
+                    LineKind::Del => '-',
+                    LineKind::Context | LineKind::Hunk => ' ',
+                };
+                format!("{prefix}{}", l.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = format!("[{rel}:{line_label}]\n```diff\n{snippet}\n```\n");
+        self.composer.update(cx, |input, cx| {
+            let existing = input.value().to_string();
+            let updated = if existing.trim().is_empty() {
+                block
+            } else if existing.ends_with('\n') {
+                format!("{existing}\n{block}")
+            } else {
+                format!("{existing}\n\n{block}")
+            };
+            input.set_value(updated, window, cx);
+        });
+        cx.notify();
     }
 
     /// Put a pane's cursor on row `row`, where its blame shows.
@@ -1203,9 +1799,44 @@ impl Workspace {
     }
 }
 
+fn hunk_btn(id: impl Into<ElementId>, label: &'static str, fg: u32, hover_bg: u32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(rgb(fg))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .child(label)
+}
+
+fn unstage_hunk(root: &Path, patch: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["apply", "--cached", "--unidiff-zero", "-R", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start git apply: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes()).map_err(|e| format!("Could not write patch: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git apply failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LineKind, diff_lines, diff_span, diff_text};
+    use super::{DIFF_CACHE, LineKind, SideBySideRow, build_hunk_patch, cached_diff, diff_lines, diff_span, diff_text, side_by_side_rows};
+    use std::path::Path;
+    use std::rc::Rc;
 
     #[test]
     fn diff_snippets_mark_lines_and_span_the_new_side() {
@@ -1232,4 +1863,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cached_diff_reuses_entries_by_source_and_content() {
+        DIFF_CACHE.with_borrow_mut(|c| c.clear());
+        let first = cached_diff("diff:a.rs", "fn a() {\n  1\n}\n", "fn a() {\n  2\n}\n").unwrap();
+        let again = cached_diff("diff:a.rs", "fn a() {\n  1\n}\n", "fn a() {\n  2\n}\n").unwrap();
+        assert!(Rc::ptr_eq(&first, &again));
+
+        let changed = cached_diff("diff:a.rs", "fn a() {\n  1\n}\n", "fn a() {\n  3\n}\n").unwrap();
+        assert!(!Rc::ptr_eq(&first, &changed));
+    }
+
+    #[test]
+    fn side_by_side_pairs_deletes_and_adds() {
+        let diff = cached_diff("sbs:test", "a\nb\nc\n", "a\nB\nc\nd\n").unwrap();
+        let rows = side_by_side_rows(&diff.lines, 0);
+        assert_eq!(
+            rows,
+            vec![
+                SideBySideRow::Hunk(0),
+                SideBySideRow::Pair { old: Some(1), new: Some(1) },
+                SideBySideRow::Pair { old: Some(2), new: Some(3) },
+                SideBySideRow::Pair { old: Some(4), new: Some(4) },
+                SideBySideRow::Pair { old: None, new: Some(5) },
+            ]
+        );
+    }
+
+    #[test]
+    fn build_hunk_patch_formats_unified_patch() {
+        let patch = build_hunk_patch(Path::new("src/lib.rs"), "a\nb\nc\n", "a\nB\nc\n", 0).unwrap();
+        assert_eq!(patch, "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
+    }
 }

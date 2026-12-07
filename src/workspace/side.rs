@@ -95,13 +95,134 @@ fn compact_duration(ms: u64) -> String {
     }
 }
 
+struct CachedIndexEntry {
+    head_sha: Option<String>,
+    docs_mtime: Option<std::time::SystemTime>,
+    report: crate::codebase_index::IndexReport,
+}
+
+static CODEBASE_INDEX_UI_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, CachedIndexEntry>>,
+> = std::sync::OnceLock::new();
+static CODEBASE_INDEX_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn docs_dir_mtime(root: &Path) -> Option<std::time::SystemTime> {
+    let docs_dir = root.join(".codebase-indexer").join("docs");
+    let mut latest = std::fs::metadata(&docs_dir).ok().and_then(|m| m.modified().ok());
+    if let Ok(entries) = std::fs::read_dir(&docs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Ok(mtime) = entry.metadata().and_then(|m| m.modified())
+            {
+                latest = Some(latest.map_or(mtime, |prev| prev.max(mtime)));
+            }
+        }
+    }
+    latest
+}
+
 impl Workspace {
+    fn open_codebase_reindex_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let build: popover::Builder = Rc::new(move |_| {
+            let current = weak.clone();
+            let fresh = weak.clone();
+            vec![
+                crate::menu::Entry::Item(crate::menu::Item::new("In current session").on_click(
+                    move |window, cx| {
+                        let _ = current.update(cx, |s, cx| {
+                            s.update_codebase_index_in_current_session(window, cx);
+                        });
+                    },
+                )),
+                crate::menu::Entry::Item(crate::menu::Item::new("In new thread").on_click(
+                    move |window, cx| {
+                        let _ = fresh.update(cx, |s, cx| {
+                            s.update_codebase_index(window, cx);
+                        });
+                    },
+                )),
+            ]
+        });
+        self.open_popover(true, "codebase-reindex-menu", position, Corner::TopRight, 190., None, build, window, cx);
+    }
+
     pub(super) fn codebase_index_row(&self, cx: &mut Context<Self>) -> Option<Div> {
         if !self.codebase_indexer_on() {
             return None;
         }
         let root = self.current_project().path.as_deref()?;
-        let report = crate::codebase_index::cached_evaluate_project(root);
+        let head_sha = crate::context_pack::read_head_sha(root);
+        let docs_mtime = docs_dir_mtime(root);
+
+        let cached_report = {
+            let cache = CODEBASE_INDEX_UI_CACHE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.get(root).and_then(|entry| {
+                (entry.head_sha == head_sha && entry.docs_mtime == docs_mtime)
+                    .then(|| entry.report.clone())
+            })
+        };
+
+        let report = match cached_report {
+            Some(report) => report,
+            None => {
+                let root_buf = root.to_path_buf();
+                let should_spawn = {
+                    let mut in_flight = CODEBASE_INDEX_IN_FLIGHT
+                        .get_or_init(Default::default)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    in_flight.insert(root_buf.clone())
+                };
+                if should_spawn {
+                    cx.spawn(async move |this, cx| {
+                        let (root_done, report, sha, mtime) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let sha = crate::context_pack::read_head_sha(&root_buf);
+                                let mtime = docs_dir_mtime(&root_buf);
+                                let rep = crate::codebase_index::cached_evaluate_project_sync(&root_buf);
+                                (root_buf, rep, sha, mtime)
+                            })
+                            .await;
+                        {
+                            let mut cache = CODEBASE_INDEX_UI_CACHE
+                                .get_or_init(Default::default)
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            cache.insert(
+                                root_done.clone(),
+                                CachedIndexEntry {
+                                    head_sha: sha,
+                                    docs_mtime: mtime,
+                                    report,
+                                },
+                            );
+                        }
+                        {
+                            let mut in_flight = CODEBASE_INDEX_IN_FLIGHT
+                                .get_or_init(Default::default)
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            in_flight.remove(&root_done);
+                        }
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
+                return None;
+            }
+        };
         let colors = palette(cx);
         let card_bg = blend(colors.background, colors.panel, 0.45);
 
@@ -164,6 +285,27 @@ impl Workspace {
                                     .text_size(px(crate::theme::scaled_ui(10.)))
                                     .text_color(rgb(if warming { colors.amber } else { colors.muted }))
                                     .child(format!("{drift_pct}%")),
+                            )
+                            .child(
+                                div()
+                                    .id("codebase-index-fresh-action")
+                                    .debug_selector(|| "codebase-index-fresh-action".into())
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.panel))
+                                    .border_1()
+                                    .border_color(rgb(colors.border))
+                                    .text_size(px(crate::theme::scaled_ui(10.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.muted))
+                                    .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                    .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                                        s.open_codebase_reindex_menu(ev.position(), window, cx);
+                                    }))
+                                    .child("Re-index"),
                             ),
                     )
                     .child(
@@ -248,9 +390,9 @@ impl Workspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(colors.amber))
                                     .hover(|h| h.bg(rgb(colors.hover)))
-                                    .on_click(
-                                        cx.listener(|s, _, window, cx| s.update_codebase_index(window, cx)),
-                                    )
+                                    .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
+                                        s.open_codebase_reindex_menu(ev.position(), window, cx);
+                                    }))
                                     .child("Re-index"),
                             ),
                     )
@@ -681,6 +823,12 @@ fn context_analytics_card(colors: Palette, a: &ThreadAnalytics) -> Div {
         )
     };
 
+    let heavy_turn = a
+        .timeline
+        .iter()
+        .filter(|p| p.tools >= 25)
+        .max_by_key(|p| p.tools)
+        .map(|p| (p.turn, p.tools));
     let timeline_section = col()
         .px(px(10.))
         .py(px(9.))
@@ -690,7 +838,30 @@ fn context_analytics_card(colors: Palette, a: &ThreadAnalytics) -> Div {
             row()
                 .justify_between()
                 .items_baseline()
-                .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Timeline"))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.text)).child("Timeline"))
+                        .when_some(heavy_turn, |r, (turn, tools)| {
+                            let tip = format!(
+                                "Turn #{turn} ran {tools} tool calls — splitting large tasks or using subagents lowers repeat prompt billing"
+                            );
+                            r.child(
+                                div()
+                                    .id("timeline-heavy-turn")
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(colors.amber_tint))
+                                    .text_size(px(crate::theme::scaled_ui(9.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.amber))
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .child(format!("{tools} tools · #{turn}")),
+                            )
+                        }),
+                )
                 .child(div().text_size(px(crate::theme::scaled_ui(10.5))).text_color(rgb(colors.muted)).child(turns_label)),
         )
         .child(timeline_body);
@@ -2562,18 +2733,30 @@ impl Workspace {
         let colors = palette(cx);
         let changes_count = self.git_snapshot().map_or(0, |s| s.entries.len());
         let has_changes = changes_count > 0;
+        let needs_audit = matches!(self.side, Side::Budget | Side::Skills | Side::Context);
         let (loaded_skills_count, context_pct) = self.current_thread().map_or((0, None), |thread| {
-            let project = self.current_project();
-            let agent_name = self.settings.agents.get(thread.agent).map_or("", |a| a.name.as_str());
-            let found = self.instructions.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
-            let skills = self.skills.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
-            let audit = thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
-            let pct = (audit.window_size > 0 && audit.used_tokens > 0).then(|| {
-                ((audit.used_tokens as f64 / audit.window_size as f64) * 100.0)
-                    .min(100.0)
-                    .round() as u32
-            });
-            (audit.loaded_skills.len(), pct)
+            if needs_audit {
+                let project = self.current_project();
+                let agent_name = self.settings.agents.get(thread.agent).map_or("", |a| a.name.as_str());
+                let found = self.instructions.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
+                let skills = self.skills.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
+                let audit = thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
+                let pct = (audit.window_size > 0 && audit.used_tokens > 0).then(|| {
+                    ((audit.used_tokens as f64 / audit.window_size as f64) * 100.0)
+                        .min(100.0)
+                        .round() as u32
+                });
+                (audit.loaded_skills.len(), pct)
+            } else {
+                let pct = thread.usage.and_then(|(used_tokens, window_size)| {
+                    (window_size > 0 && used_tokens > 0).then(|| {
+                        ((used_tokens as f64 / window_size as f64) * 100.0)
+                            .min(100.0)
+                            .round() as u32
+                    })
+                });
+                (0, pct)
+            }
         });
         let has_loaded_skills = loaded_skills_count > 0;
         let copied_audit = self.audit_copied_at.is_some();
@@ -2585,7 +2768,7 @@ impl Workspace {
             .items_center()
             .p(px(3.))
             .gap(px(2.))
-            .rounded_full()
+            .rounded(px(10.))
             .bg(rgb(colors.panel))
             .border_1()
             .border_color(rgb(colors.row_border))
@@ -2612,19 +2795,27 @@ impl Workspace {
                 Side::Skills if has_loaded_skills => {
                     format!("{} ({loaded_skills_count}) · ⌘ {}", side.title(), i + 1)
                 }
+                Side::Budget | Side::Context => match context_pct {
+                    Some(pct) => format!("{} ({pct}%) · ⌘ {}", side.title(), i + 1),
+                    None => format!("{} · ⌘ {}", side.title(), i + 1),
+                },
                 _ => format!("{} · ⌘ {}", side.title(), i + 1),
             };
+            let budget_ring = (side == Side::Budget)
+                .then_some(context_pct)
+                .flatten()
+                .map(|pct| budget_tint_color(colors, pct));
             let tab = if active {
                 row()
                     .id(("side-tab", i))
                     .debug_selector(move || format!("side-tab-{}", side.title().to_lowercase()))
                     .h(px(26.))
-                    .px(px(8.))
+                    .px(px(7.))
                     .gap(px(5.))
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .rounded_full()
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .bg(rgb(active_pill_bg))
                     .border_1()
@@ -2632,7 +2823,7 @@ impl Workspace {
                     .shadow_sm()
                     .child(
                         icon(side_glyph(side))
-                            .size(px(13.5))
+                            .size(px(15.))
                             .flex_shrink_0()
                             .text_color(rgb(colors.blue)),
                     )
@@ -2677,18 +2868,18 @@ impl Workspace {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .rounded_full()
+                    .rounded(px(7.))
                     .cursor_pointer()
                     .text_color(rgb(colors.muted))
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                    .child(icon(side_glyph(side)).size(px(14.)))
+                    .child(icon(side_glyph(side)).size(px(16.)).flex_shrink_0())
                     .when(side == Side::Changes && has_changes, |s| {
                         // The repository has staged or unstaged changes.
                         s.child(
                             div()
                                 .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
+                                .top(px(3.))
+                                .right(px(3.))
                                 .size(px(5.))
                                 .rounded_full()
                                 .bg(rgb(colors.amber)),
@@ -2699,11 +2890,24 @@ impl Workspace {
                         s.child(
                             div()
                                 .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
+                                .top(px(3.))
+                                .right(px(3.))
                                 .size(px(5.))
                                 .rounded_full()
                                 .bg(rgb(colors.green)),
+                        )
+                    })
+                    .when_some(budget_ring, |s, ring_color| {
+                        // Context window utilization ring on the inactive Budget tab.
+                        s.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(ring_color)),
                         )
                     })
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -2812,6 +3016,17 @@ impl Workspace {
                     .child(col().flex_1().min_h_0().child(animated_body)),
             )
             .into_any_element()
+    }
+}
+
+/// Semantic utilization color for the Budget tab's ring indicator.
+fn budget_tint_color(colors: Palette, pct: u32) -> u32 {
+    if pct >= 85 {
+        colors.red
+    } else if pct >= 65 {
+        colors.amber
+    } else {
+        colors.blue
     }
 }
 

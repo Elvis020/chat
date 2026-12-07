@@ -103,9 +103,14 @@ struct WalkedFile {
 type CacheKey = (PathBuf, Option<String>, Option<u64>);
 
 static REPORT_CACHE: OnceLock<Mutex<HashMap<CacheKey, IndexReport>>> = OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<HashSet<CacheKey>>> = OnceLock::new();
 
 fn report_cache() -> &'static Mutex<HashMap<CacheKey, IndexReport>> {
     REPORT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn in_flight() -> &'static Mutex<HashSet<CacheKey>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// Clear cached index evaluations for `root` (called when git watcher detects working-tree changes).
@@ -138,7 +143,7 @@ pub fn reindex_threshold_for(source_files: usize) -> usize {
 /// - `1%..99%` drift: `SESSION_GUIDANCE` + explicit list of changed files to verify directly on disk.
 /// - `100%` drift (`Stale`) or unindexed: `None` (suspends stale docs so the agent never hallucinates).
 pub fn session_guidance_for_project(root: &Path) -> Option<String> {
-    let report = cached_evaluate_project(root);
+    let report = cached_evaluate_project_sync(root);
     match report.verdict {
         IndexVerdict::Fresh { .. } => {
             if report.changed_files == 0 {
@@ -170,8 +175,94 @@ pub fn evaluate_project(root: &Path) -> IndexReport {
     evaluate_project_with_head(root, head_sha)
 }
 
-/// Cached variant of [`evaluate_project`], keyed by `(root, head_sha, latest_doc_mtime_secs)`.
+/// Non-blocking cache lookup for [`evaluate_project`].
+///
+/// Returns `Some(report)` on a cache hit for `(root, head_sha, latest_doc_mtime_secs)`.
+/// On a cache miss, schedules a deduplicated background evaluation and returns `None`
+/// immediately so UI callers never block on directory walks or git subprocesses.
+pub(crate) fn cached_report_nonblocking(root: &Path) -> Option<IndexReport> {
+    let head_sha = read_head_sha(root);
+    let doc_mtime = latest_docs_mtime_secs(root);
+    let key = (root.to_path_buf(), head_sha.clone(), doc_mtime);
+    let hit = {
+        report_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    };
+    if let Some(report) = hit {
+        return Some(report);
+    }
+
+    let should_spawn = {
+        let mut guard = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key.clone())
+    };
+    if should_spawn {
+        let root_owned = root.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("codebase-index-eval".into())
+            .spawn(move || {
+                struct InFlightGuard(CacheKey);
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        in_flight()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.0);
+                    }
+                }
+                let _guard = InFlightGuard(key.clone());
+                let report = evaluate_project_with_head(&root_owned, head_sha);
+                let mut guard = report_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(key, report);
+            });
+    }
+    None
+}
+
+/// Non-blocking cached variant of [`evaluate_project`], keyed by
+/// `(root, head_sha, latest_doc_mtime_secs)`.
+///
+/// Never blocks the UI thread: on a cache miss it kicks off a deduplicated
+/// background refresh and returns any stale cached report for `root` or a
+/// lightweight default report.
 pub fn cached_evaluate_project(root: &Path) -> IndexReport {
+    if let Some(report) = cached_report_nonblocking(root) {
+        return report;
+    }
+    if let Some(stale) = report_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|((p, _, _), _)| p == root)
+        .map(|(_, r)| r.clone())
+    {
+        return stale;
+    }
+    IndexReport {
+        verdict: IndexVerdict::Skip,
+        stats: ProjectStats {
+            source_files: 0,
+            total_bytes: 0,
+            max_depth: 0,
+            has_comprehensive_claude_md: false,
+        },
+        docs_dir: root.join(".codebase-indexer").join("docs"),
+        head_sha: read_head_sha(root),
+        drift_pct: 0,
+        changed_files: 0,
+        reindex_threshold: STALE_CHANGED_THRESHOLD,
+        changed_sample: Vec::new(),
+    }
+}
+
+/// Synchronous cached variant of [`evaluate_project`] for background callers and tests.
+pub(crate) fn cached_evaluate_project_sync(root: &Path) -> IndexReport {
     let head_sha = read_head_sha(root);
     let doc_mtime = latest_docs_mtime_secs(root);
     let key = (root.to_path_buf(), head_sha.clone(), doc_mtime);
@@ -343,7 +434,7 @@ pub fn update_prompt(root: &Path, report: &IndexReport) -> String {
         "Guidelines:\n",
         "- Read existing files in `.codebase-indexer/docs/` first.\n",
         "- Edit only sections impacted by changed files and direct dependents.\n",
-        "- Skip `decisions.md` unless an architectural choice changed; append a dated entry to `changelog.md`.\n",
+        "- Skip `decisions.md` unless an architectural choice changed; append a dated entry to `changelog.md` and cap `changelog.md` to the latest 10 entries.\n",
         "- Do not re-scan the full codebase or generate HTML/savings reports.\n"
     ));
 
@@ -1917,7 +2008,7 @@ mod tests {
         dir.set_mtime(".codebase-indexer/docs/architecture.md", doc_time);
         dir.set_mtime(".codebase-indexer/docs/patterns.md", doc_time);
 
-        let fresh = cached_evaluate_project(dir.path());
+        let fresh = cached_evaluate_project_sync(dir.path());
         assert_eq!(fresh.verdict, IndexVerdict::Fresh { docs_count: 2 });
         assert!(fresh.head_sha.is_some());
 
@@ -1935,7 +2026,7 @@ mod tests {
         );
 
         // Cached variant still returns earlier entry until HEAD moves.
-        let cached_before_commit = cached_evaluate_project(dir.path());
+        let cached_before_commit = cached_evaluate_project_sync(dir.path());
         assert_eq!(cached_before_commit, fresh);
 
         // Modify 5th source file (>= 5) and commit so HEAD changes.
@@ -1944,7 +2035,7 @@ mod tests {
         run_git(dir.path(), &["add", "src/"]);
         run_git(dir.path(), &["commit", "-m", "update 5 files"]);
 
-        let stale = cached_evaluate_project(dir.path());
+        let stale = cached_evaluate_project_sync(dir.path());
         assert_eq!(
             stale.verdict,
             IndexVerdict::Stale {
@@ -2229,5 +2320,43 @@ pub fn process(items: &[i32]) -> i32 {
         );
         assert!(polish.contains("Diff summary:"));
         assert!(polish.contains("src/search.rs"));
+    }
+
+    #[test]
+    fn cached_report_nonblocking_returns_immediately_and_populates_cache() {
+        let dir = TempDir::new("nonblocking-cache");
+        for i in 0..25 {
+            dir.write(&format!("src/m_{i}.rs"), "pub fn m() {}\n");
+        }
+        dir.write(".codebase-indexer/docs/architecture.md", "# Arch\n");
+        invalidate_cache(dir.path());
+
+        let start = std::time::Instant::now();
+        let first = cached_report_nonblocking(dir.path());
+        let elapsed = start.elapsed();
+        assert!(first.is_none(), "cold cache miss should return None immediately");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "cached_report_nonblocking blocked for {elapsed:?}"
+        );
+
+        let fallback = cached_evaluate_project(dir.path());
+        assert_eq!(fallback.verdict, IndexVerdict::Skip);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut populated = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(report) = cached_report_nonblocking(dir.path()) {
+                populated = Some(report);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let report = populated.expect("background refresh should populate cache");
+        assert_eq!(report.verdict, IndexVerdict::Fresh { docs_count: 1 });
+        assert_eq!(
+            cached_evaluate_project(dir.path()).verdict,
+            IndexVerdict::Fresh { docs_count: 1 }
+        );
     }
 }

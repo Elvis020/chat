@@ -2,7 +2,12 @@
 //! copied out of the threads and matched on a background thread; hits come
 //! back grouped by thread, each paragraph that holds the query listed once.
 use crate::model::{Block, Thread};
-use std::{collections::HashSet, ops::Range};
+use ignore::WalkBuilder;
+use std::{
+    collections::HashSet,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 /// Paragraphs listed under one thread; the rest are counted.
 pub const SHOWN: usize = 4;
@@ -206,6 +211,76 @@ fn excerpt(text: String, marks: Vec<Range<usize>>, block: usize, nth: usize) -> 
     Snippet { text: format!("{pre}{}{post}", &text[start..end]), marks, block, nth }
 }
 
+/// Maximum file size scanned by `search_project_files` (2 MiB).
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A single matching line in a project file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeMatch {
+    pub path: PathBuf,
+    pub line_number: usize,
+    pub line_text: String,
+    pub match_ranges: Vec<Range<usize>>,
+}
+
+/// Fast project-wide case-insensitive text search using `ignore::WalkBuilder`.
+/// Respects `.gitignore`, skips binary and oversized files, and stops after `max_results`.
+pub fn search_project_files(root: &Path, query: &str, max_results: usize) -> Vec<CodeMatch> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || max_results == 0 || !root.exists() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    let walker = WalkBuilder::new(root)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .hidden(true)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build();
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() > MAX_SEARCH_FILE_BYTES) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let rel_path = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_path_buf();
+
+        for (idx, line) in text.lines().enumerate() {
+            let match_ranges = find(line, &needle);
+            if !match_ranges.is_empty() {
+                results.push(CodeMatch {
+                    path: rel_path.clone(),
+                    line_number: idx + 1,
+                    line_text: line.to_owned(),
+                    match_ranges,
+                });
+                if results.len() >= max_results {
+                    return results;
+                }
+            }
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +343,41 @@ mod tests {
         let hits = run(&[doc(1, &["no", "a fox\n\nno fox here\n\nfox again", "the fox"])], "fox");
         let at = hits[0].snippets.iter().map(|s| (s.block, s.nth)).collect::<Vec<_>>();
         assert_eq!(at, [(1, 0), (1, 1), (1, 2), (2, 0)]);
+    }
+
+    #[test]
+    fn project_search_respects_gitignore_skips_binary_and_caps_results() {
+        let root = std::env::temp_dir().join(format!(
+            "chat-search-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        // `ignore` crate requires a `.git` directory for `.gitignore` to apply by default.
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+
+        std::fs::write(root.join("src/main.rs"), "fn main() {\n    let target = 1;\n    let TARGET_TWO = 2;\n}\n").unwrap();
+        std::fs::write(root.join("ignored_dir/skip.rs"), "let target = 99;\n").unwrap();
+        std::fs::write(root.join("debug.log"), "target in log\n").unwrap();
+        std::fs::write(root.join("src/bin.dat"), b"target\x00binary").unwrap();
+
+        let matches = search_project_files(&root, "target", 10);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].path, PathBuf::from("src/main.rs"));
+        assert_eq!(matches[0].line_number, 2);
+        assert_eq!(matches[0].match_ranges, [8..14]);
+        assert_eq!(matches[1].line_number, 3);
+        assert_eq!(matches[1].match_ranges, [8..14]);
+
+        let capped = search_project_files(&root, "target", 1);
+        assert_eq!(capped.len(), 1);
+        assert!(search_project_files(&root, "   ", 10).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

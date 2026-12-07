@@ -15,9 +15,11 @@ use crate::{
 };
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px, rgb,
+    Animation, AnimationExt, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, Transformation, div, prelude::FluentBuilder,
+    px, radians, rgb,
 };
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
@@ -246,20 +248,45 @@ pub(super) fn header(
     colors: Palette,
     cx: &mut Context<Workspace>,
 ) -> Div {
-    let refresh = compact_icon_button(
-        colors,
-        "usage-refresh",
-        Glyph::RotateCcw,
-        "Refresh Antigravity usage",
-    )
-    .debug_selector(|| "usage-refresh".into())
-    .when(snapshot.is_some_and(|usage| usage.refreshing), |button| {
-        button.opacity(0.55)
-    })
-    .when(!snapshot.is_some_and(|usage| usage.refreshing), |button| {
-        button.on_click(cx.listener(|workspace, _, _, cx| workspace.refresh_antigravity_usage(cx)))
-    });
     let refreshing = snapshot.is_some_and(|usage| usage.refreshing);
+    let refresh = if refreshing {
+        let icon = gpui_component::Icon::new(Glyph::RotateCcw)
+            .size(px(13.))
+            .text_color(rgb(colors.muted));
+        div()
+            .id("usage-refresh")
+            .debug_selector(|| "usage-refresh".into())
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new("Refreshing Antigravity usage")
+                    .build(window, cx)
+            })
+            .child(if crate::motion::reduced() {
+                icon.into_any_element()
+            } else {
+                icon.with_animation(
+                    "usage-refresh-spin",
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |el, delta| el.transform(Transformation::rotate(radians(-delta * std::f32::consts::TAU))),
+                )
+                .into_any_element()
+            })
+            .into_any_element()
+    } else {
+        compact_icon_button(
+            colors,
+            "usage-refresh",
+            Glyph::RotateCcw,
+            "Refresh Antigravity usage",
+        )
+        .debug_selector(|| "usage-refresh".into())
+        .on_click(cx.listener(|workspace, _, _, cx| workspace.refresh_antigravity_usage(cx)))
+        .into_any_element()
+    };
     let error = snapshot.and_then(|usage| usage.error.as_deref());
 
     col()
@@ -275,19 +302,7 @@ pub(super) fn header(
                         .text_color(rgb(colors.text))
                         .child("Gemini Models"),
                 )
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .when(refreshing, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(crate::theme::scaled_ui(10.)))
-                                    .text_color(rgb(colors.muted))
-                                    .child("Refreshing…"),
-                            )
-                        })
-                        .child(refresh),
-                ),
+                .child(refresh),
         )
         .when_some(error, |content, error| {
             content.child(

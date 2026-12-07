@@ -116,6 +116,9 @@ actions!(
         LauncherPick,
         OpenPrototypes,
         ToggleSnow,
+        ToggleSplitPane,
+        NewTerminalSession,
+        NewWorktreeThread,
     ]
 );
 
@@ -128,8 +131,13 @@ pub enum TabKind {
     GitDiff(PathBuf, bool),
     /// A repository's native commit graph, by its root.
     Commits(PathBuf),
-    /// A shell, by the folder it started in: one per project folder.
+    /// A shell, by the folder it started in: default session 0 per project folder.
     Terminal(PathBuf),
+    /// An additional named/numbered shell session in a folder or worktree.
+    TerminalSession {
+        id: usize,
+        cwd: PathBuf,
+    },
     /// A one-purpose terminal that runs an agent's login command directly.
     LoginTerminal {
         id: usize,
@@ -189,11 +197,13 @@ struct ProjectView {
     git_repo: Option<PathBuf>,
 }
 
-/// The stable key for a terminal view. Normal terminals are shared per folder;
-/// login terminals are always new, short-lived PTYs.
+/// The stable key for a terminal view. Normal terminals are shared per folder
+/// (session 0) or keyed by `(id, cwd)` for additional sessions; login
+/// terminals are always new, short-lived PTYs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TerminalKey {
     Folder(PathBuf),
+    Session(usize, PathBuf),
     Login(usize),
 }
 
@@ -309,7 +319,10 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     next_tab: usize,
+    next_terminal_id: usize,
     next_login_terminal: usize,
+    split_tab: Option<TabKind>,
+    center_split_panels: Entity<ResizableState>,
     /// The tab strip's scroll, and the tab it last brought into view (by id),
     /// so a newly active tab scrolls in once without fighting the wheel after.
     tabs_scroll: ScrollHandle,
@@ -500,6 +513,10 @@ pub struct Workspace {
     /// created only after hovering, so a growing block otherwise follows its
     /// newest line automatically.
     thought_selection: HashMap<(usize, usize), usize>,
+    /// Per-turn git tree checkpoints keyed by `(thread_id, block_idx)`.
+    turn_checkpoints: HashMap<(usize, usize), String>,
+    /// Active in-pane find state for `File`, `Diff`, and `GitDiff` tabs.
+    pane_find: Option<find::PaneFindState>,
     /// Threads with a running agent, least recently shown first.
     live: Vec<usize>,
     /// A save is already scheduled.
@@ -629,6 +646,7 @@ pub struct Workspace {
 enum GitRunning {
     Commit,
     Push,
+    Pull,
     Undo,
     Stash,
     Branch,
@@ -750,7 +768,10 @@ impl Workspace {
             tabs: vec![Tab { id: 0, kind: TabKind::Chat, pinned: false }],
             active: 0,
             next_tab: 1,
+            next_terminal_id: 1,
             next_login_terminal: 0,
+            split_tab: None,
+            center_split_panels: cx.new(|_| ResizableState::default()),
             side: Side::Context,
             threads_open: true,
             threads_exiting: false,
@@ -820,6 +841,8 @@ impl Workspace {
             transcript_summary_revision: Cell::new(0),
             #[cfg(test)]
             transcript_probe: Rc::default(),
+            turn_checkpoints: HashMap::new(),
+            pane_find: None,
             follow: true,
             holding_transcript: None,
             smooth_scroll_generation: 0,
@@ -987,6 +1010,7 @@ impl Workspace {
         }
         workspace.refresh_agent_auth();
         workspace.start_git_watch(window, cx);
+        workspace.start_prototype_pin_listener(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
         workspace.remote_init(cx);
         workspace.find_own_repo(cx);
@@ -1016,6 +1040,14 @@ impl Workspace {
 
     fn current_project(&self) -> &Project {
         &self.projects[self.project]
+    }
+
+    /// Return the current thread's active worktree checkout roots if recorded in
+    /// `thread.worktrees`, otherwise fall back to `self.current_project().roots()`.
+    pub(super) fn active_roots(&self) -> Vec<PathBuf> {
+        let roots = self.current_project().roots();
+        let worktrees = self.current_thread().map(|t| &t.worktrees);
+        resolve_active_roots(roots, worktrees)
     }
 
     fn project_visible(&self, index: usize) -> bool {
@@ -1119,6 +1151,8 @@ impl Workspace {
                 self.active = 0;
             }
         }
+        self.split_tab = None;
+        self.pane_find = None;
         let threads = &self.projects[index].threads;
         match thread.and_then(|id| threads.iter().position(|t| t.id == id)) {
             Some(at) => {
@@ -1391,7 +1425,8 @@ impl Workspace {
                     .drafts
                     .get(&thread.id)
                 .is_none_or(|draft| draft.composer.read(cx).value().trim().is_empty() && draft.images.is_empty())
-                && (self.draft_owner != Some(thread.id)
+                && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
+            && (self.draft_owner != Some(thread.id)
                     || (self.composer.read(cx).value().trim().is_empty() && self.composer_images.is_empty()))
         }) {
             return self.select_thread(blank, cx);
@@ -1475,7 +1510,7 @@ impl Workspace {
         self.start_thread(cx);
         self.focus_draft = true;
         if let Some(fresh_id) = self.current_thread().map(|t| t.id) {
-            self.pending_handoff_seed = Some((fresh_id, format!("{digest}\n\nNext task: ")));
+            self.pending_handoff_seed = Some((fresh_id, digest));
         }
     }
 
@@ -1489,12 +1524,14 @@ impl Workspace {
             return;
         }
         let digest = self.build_handoff_digest(thread);
-        let seed = format!("{digest}\n\nNext task: ");
         self.start_thread(cx);
         self.focus_draft = true;
         self.restore_draft = false;
+        if let Some(fresh_id) = self.current_thread().map(|t| t.id) {
+            self.pending_handoff_seed = Some((fresh_id, digest));
+        }
         self.composer.update(cx, |s, cx| {
-            s.set_value(seed, window, cx);
+            s.set_value("", window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -1512,12 +1549,6 @@ impl Workspace {
         }
         self.focus_draft = true;
         self.activate_pending_draft(window, cx);
-        if let Some((target_id, seed)) = self.pending_handoff_seed.take()
-            && self.current_thread().is_some_and(|t| t.id == target_id)
-            && self.composer.read(cx).value().trim().is_empty()
-        {
-            self.composer.update(cx, |s, cx| s.set_value(seed, window, cx));
-        }
         self.composer.update(cx, |s, cx| {
             s.set_value(prompt, window, cx);
             s.focus(window, cx);
@@ -1554,23 +1585,60 @@ impl Workspace {
     /// Evaluate the current project and seed a fresh thread to generate initial
     /// `.codebase-indexer/docs/` files.
     pub(super) fn index_codebase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.current_project().path.clone() else {
-            return;
-        };
-        let report = crate::codebase_index::evaluate_project(&root);
-        let prompt = crate::codebase_index::index_prompt(&root, &report);
-        self.seed_composer_prompt(prompt, true, window, cx);
+        self.seed_codebase_prompt(false, true, window, cx);
     }
 
     /// Evaluate the current project and seed a fresh thread to incrementally
     /// update `.codebase-indexer/docs/` for recent changes.
     pub(super) fn update_codebase_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.seed_codebase_prompt(true, true, window, cx);
+    }
+
+    /// Evaluate the current project and seed the current session to incrementally
+    /// update `.codebase-indexer/docs/` for recent changes.
+    pub(super) fn update_codebase_index_in_current_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.seed_codebase_prompt(true, false, window, cx);
+    }
+
+    fn seed_codebase_prompt(
+        &mut self,
+        update: bool,
+        new_thread: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.current_project().path.clone() else {
             return;
         };
-        let report = crate::codebase_index::evaluate_project(&root);
-        let prompt = crate::codebase_index::update_prompt(&root, &report);
-        self.seed_composer_prompt(prompt, true, window, cx);
+        if (new_thread && self.current_thread().is_none_or(|t| !t.is_blank()))
+            || self.current_thread().is_none()
+        {
+            self.start_thread(cx);
+        }
+        let target_thread = self.current_thread().map(|t| t.id);
+        cx.spawn_in(window, async move |this, cx| {
+            let prompt = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = crate::codebase_index::evaluate_project(&root);
+                    if update {
+                        crate::codebase_index::update_prompt(&root, &report)
+                    } else {
+                        crate::codebase_index::index_prompt(&root, &report)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                if s.current_thread().is_some_and(|t| Some(t.id) == target_thread) {
+                    s.seed_composer_prompt(prompt, false, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn can_delete_unused_thread(&self, id: usize, cx: &App) -> bool {
@@ -1942,12 +2010,69 @@ impl Workspace {
         );
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
-            while let Some(event) = events.next().await {
-                if this
-                    .update(cx, |s, cx| s.on_event(id, generation, event, cx))
-                    .is_err()
-                {
-                    break;
+            const COALESCE_WINDOW: Duration = Duration::from_millis(16);
+            let mut pending: Option<Event> = None;
+
+            loop {
+                let next = if pending.is_some() {
+                    let timer = std::pin::pin!(cx.background_executor().timer(COALESCE_WINDOW));
+                    let recv = std::pin::pin!(events.next());
+                    match futures::future::select(recv, timer).await {
+                        futures::future::Either::Left((ev, _)) => Some(ev),
+                        futures::future::Either::Right(_) => None,
+                    }
+                } else {
+                    Some(events.next().await)
+                };
+
+                match next {
+                    None => {
+                        if let Some(ev) = pending.take()
+                            && this.update(cx, |s, cx| s.on_event(id, generation, ev, cx)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(None) => {
+                        if let Some(ev) = pending.take() {
+                            let _ = this.update(cx, |s, cx| s.on_event(id, generation, ev, cx));
+                        }
+                        break;
+                    }
+                    Some(Some(first)) => {
+                        let mut current = Some(first);
+                        while let Some(ev) = current.take() {
+                            match (&mut pending, ev) {
+                                (Some(Event::Text(buf)), Event::Text(more)) => buf.push_str(&more),
+                                (Some(Event::Thought(buf)), Event::Thought(more)) => buf.push_str(&more),
+                                (None, ev @ (Event::Text(_) | Event::Thought(_))) => {
+                                    pending = Some(ev);
+                                }
+                                (_, ev) => {
+                                    if let Some(flushed) = pending.take()
+                                        && this
+                                            .update(cx, |s, cx| s.on_event(id, generation, flushed, cx))
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                    if matches!(ev, Event::Text(_) | Event::Thought(_)) {
+                                        pending = Some(ev);
+                                    } else if this
+                                        .update(cx, |s, cx| s.on_event(id, generation, ev, cx))
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            if pending.is_some()
+                                && let Ok(queued) = events.try_recv()
+                            {
+                                current = Some(queued);
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -2821,12 +2946,6 @@ impl Workspace {
 
     fn submit_composer(&mut self, steer_now: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_pending_draft(window, cx);
-        if let Some((target_id, seed)) = self.pending_handoff_seed.take()
-            && self.current_thread().is_some_and(|t| t.id == target_id)
-            && self.composer.read(cx).value().trim().is_empty()
-        {
-            self.composer.update(cx, |s, cx| s.set_value(seed, window, cx));
-        }
         let draft = self.composer.read(cx).value();
         let mentions = self.file_mentions.borrow();
         let title = chat::replace_file_mentions(draft.trim(), &mentions, chat::Mentions::Names);
@@ -2866,6 +2985,11 @@ impl Workspace {
             self.activate_pending_draft(window, cx);
             let combined = format!("{digest}\n\nNext task:\n{text}");
             (self.project, self.thread, combined)
+        } else if let Some((target_id, digest)) = self.pending_handoff_seed.take()
+            && self.current_thread().is_some_and(|t| t.id == target_id)
+            && !digest.trim().is_empty()
+        {
+            (project, index, format!("{digest}\n\nNext task:\n{text}"))
         } else {
             (project, index, text)
         };
@@ -2877,12 +3001,29 @@ impl Workspace {
         if !steer_now && thread.blocks.is_empty() {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
+        let checkpoint_target = (!steer_now).then_some((thread.id, thread.blocks.len()));
         if steer_now {
             if !thread.steer_now(shown, text) {
                 return;
             }
         } else {
             thread.submit(shown, text, false);
+        }
+        if let Some((thread_id, block_idx)) = checkpoint_target
+            && let Some(root) = self.active_roots().into_iter().next()
+        {
+            cx.spawn(async move |this, cx| {
+                let sha = cx
+                    .background_executor()
+                    .spawn(async move { crate::git::create_tree_checkpoint(&root) })
+                    .await;
+                if let Ok(sha) = sha {
+                    let _ = this.update(cx, |s, _| {
+                        s.turn_checkpoints.insert((thread_id, block_idx), sha);
+                    });
+                }
+            })
+            .detach();
         }
         // `set_value` retains input history; preserve mention metadata so an
         // undo cannot resurrect a chip without its path or snippet payload.
@@ -2909,6 +3050,16 @@ impl Workspace {
                 .map_err(|e| SharedString::from(e.to_string()));
             self.terminals
                 .insert(TerminalKey::Folder(cwd.clone()), view);
+        }
+        if let TabKind::TerminalSession { id, cwd } = &kind
+            && !self
+                .terminals
+                .contains_key(&TerminalKey::Session(*id, cwd.clone()))
+        {
+            let view = terminal::TerminalView::new(cwd.clone(), cx)
+                .map_err(|e| SharedString::from(e.to_string()));
+            self.terminals
+                .insert(TerminalKey::Session(*id, cwd.clone()), view);
         }
         if let TabKind::File(path) = &kind {
             if let Some(media) = media::kind(path) {
@@ -2975,6 +3126,7 @@ impl Workspace {
     fn focus_terminal(&self, cx: &mut Context<Self>) {
         let key = match &self.tabs[self.active].kind {
             TabKind::Terminal(cwd) => Some(TerminalKey::Folder(cwd.clone())),
+            TabKind::TerminalSession { id, cwd } => Some(TerminalKey::Session(*id, cwd.clone())),
             TabKind::LoginTerminal { id, .. } => Some(TerminalKey::Login(*id)),
             _ => None,
         };
@@ -2990,7 +3142,7 @@ impl Workspace {
     /// Open a terminal: straight away in a single-folder project, otherwise
     /// asking which folder to start it in.
     fn open_terminal(&mut self, pointer_opened: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self.current_project().roots();
+        let roots = self.active_roots();
         if roots.len() < 2 {
             let cwd = roots.into_iter().next().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
             return self.open(TabKind::Terminal(cwd), cx);
@@ -3000,7 +3152,7 @@ impl Workspace {
             let Some(w) = weak.upgrade() else { return Vec::new() };
             let s = w.read(cx);
             let mut entries = vec![crate::menu::Entry::Label("Open terminal in".into())];
-            for root in s.current_project().roots() {
+            for root in s.active_roots() {
                 let running = s
                     .terminals
                     .get(&TerminalKey::Folder(root.clone()))
@@ -3027,6 +3179,146 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Spawn a new interactive terminal session tab in the active root (or ask
+    /// which root in a multi-folder project), allowing multiple shells per folder.
+    pub(super) fn new_terminal_session(&mut self, pointer_opened: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.active_roots();
+        if roots.len() < 2 {
+            let cwd = roots
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
+            let id = self.next_terminal_id;
+            self.next_terminal_id += 1;
+            return self.open(TabKind::TerminalSession { id, cwd }, cx);
+        }
+        let weak = cx.weak_entity();
+        let build: popover::Builder = Rc::new(move |cx: &App| {
+            let Some(w) = weak.upgrade() else { return Vec::new() };
+            let s = w.read(cx);
+            let mut entries = vec![crate::menu::Entry::Label("New terminal session in".into())];
+            for root in s.active_roots() {
+                let item = crate::menu::Item::new(crate::model::folder_name(&root))
+                    .icon(gpui_component::IconName::Folder);
+                let weak = weak.clone();
+                entries.push(crate::menu::Entry::Item(item.on_click(move |_, cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        let id = s.next_terminal_id;
+                        s.next_terminal_id += 1;
+                        s.open(TabKind::TerminalSession { id, cwd: root.clone() }, cx);
+                    });
+                })));
+            }
+            entries
+        });
+        self.open_popover(
+            pointer_opened,
+            TERMINAL_BUTTON,
+            Point::default(),
+            Corner::TopRight,
+            240.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
+
+    /// Toggle a side-by-side split view in the center pane keeping Chat visible
+    /// alongside a `File`, `Diff`, `GitDiff`, `Commits`, `Prototype`, or `Terminal` tab.
+    pub(super) fn toggle_split_pane(&mut self, cx: &mut Context<Self>) {
+        if self.split_tab.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let active_kind = self.tabs.get(self.active).map(|t| t.kind.clone());
+        match active_kind {
+            Some(TabKind::Chat) => {
+                if let Some(other) = self.tabs.iter().rev().find(|t| t.kind != TabKind::Chat) {
+                    self.split_tab = Some(other.kind.clone());
+                }
+            }
+            Some(_) => {
+                self.split_tab = Some(TabKind::Chat);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Start a new thread with a dedicated git worktree checkout for isolation.
+    pub(super) fn new_worktree_thread(&mut self, cx: &mut Context<Self>) {
+        self.start_thread(cx);
+        let Some(thread) = self.current_thread() else {
+            return;
+        };
+        let thread_id = thread.id;
+        let project_idx = self.project;
+        let Some(root) = self.current_project().path.clone() else {
+            return;
+        };
+        let parent = root.parent().unwrap_or(&root).to_path_buf();
+        let wt_path = parent.join(format!("{}-wt-{thread_id}", crate::model::folder_name(&root)));
+        let branch = format!("wt/thread-{thread_id}");
+        let root_for_task = root.clone();
+        let wt_for_task = wt_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::git::operate(
+                        &root_for_task,
+                        crate::git::Operation::CreateWorktree {
+                            path: wt_for_task,
+                            branch,
+                            new_branch: true,
+                        },
+                    )
+                })
+                .await;
+            if res.is_ok() {
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(project) = s.projects.get_mut(project_idx)
+                        && let Some(thread) = project.threads.iter_mut().find(|t| t.id == thread_id)
+                    {
+                        thread.worktrees.insert(root, wt_path);
+                    }
+                    s.refresh_git(cx);
+                    s.refresh_listings(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Rewind the working tree to the git tree checkpoint captured before `block_idx`.
+    pub(super) fn rewind_to_checkpoint(&mut self, thread_id: usize, block_idx: usize, cx: &mut Context<Self>) {
+        let Some(sha) = self.turn_checkpoints.get(&(thread_id, block_idx)).cloned() else {
+            return;
+        };
+        let Some(root) = self.active_roots().into_iter().next() else {
+            return;
+        };
+        let err_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::git::restore_tree_checkpoint(&root, &sha) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if let Err(err) = result {
+                    s.git_errors.insert(err_root, err);
+                } else {
+                    s.refresh_git(cx);
+                    s.refresh_listings(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     /// Open a fresh, closable PTY that runs only this agent's structured login
     /// program. It deliberately never reuses a project's interactive shell.
@@ -3074,6 +3366,9 @@ impl Workspace {
             TabKind::Terminal(cwd) => {
                 self.terminals.remove(&TerminalKey::Folder(cwd.clone()));
             }
+            TabKind::TerminalSession { id, cwd } => {
+                self.terminals.remove(&TerminalKey::Session(*id, cwd.clone()));
+            }
             TabKind::LoginTerminal { id, .. } => {
                 self.terminals.remove(&TerminalKey::Login(*id));
                 self.refresh_agent_auth();
@@ -3081,6 +3376,9 @@ impl Workspace {
             _ => {}
         }
         let kind = self.tabs.remove(index).kind;
+        if self.split_tab.as_ref() == Some(&kind) {
+            self.split_tab = None;
+        }
         if let TabKind::File(path) = &kind {
             self.files.remove(path);
             self.media.remove(path);
@@ -3228,7 +3526,12 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn scroll_transcript_smoothly(&mut self, target_y: Pixels, cx: &mut Context<Self>) {
+    pub(super) fn scroll_transcript_smoothly(
+        &mut self,
+        target_y: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.smooth_scroll_generation = self.smooth_scroll_generation.wrapping_add(1);
         let offset = self.transcript.offset();
         if crate::motion::reduced() || (target_y - offset.y).abs() < px(2.) {
@@ -3240,27 +3543,51 @@ impl Workspace {
         let generation = self.smooth_scroll_generation;
         let started = Instant::now();
         let duration = Duration::from_millis(240);
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                let keep_going = weak.update(cx, |s, cx| {
-                    if s.smooth_scroll_generation != generation {
-                        return false;
-                    }
-                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
-                    let eased = crate::motion::ease_out(t);
-                    let current_x = s.transcript.offset().x;
-                    s.transcript.set_offset(point(current_x, start_y + (target_y - start_y) * eased));
-                    cx.notify();
-                    t < 1.
-                });
-                if !matches!(keep_going, Ok(true)) {
-                    break;
+        Self::schedule_smooth_scroll_frame(
+            cx.weak_entity(),
+            generation,
+            start_y,
+            target_y,
+            started,
+            duration,
+            window,
+        );
+    }
+
+    fn schedule_smooth_scroll_frame(
+        weak: WeakEntity<Self>,
+        generation: u64,
+        start_y: Pixels,
+        target_y: Pixels,
+        started: Instant,
+        duration: Duration,
+        window: &mut Window,
+    ) {
+        window.on_next_frame(move |window, cx| {
+            let keep_going = weak.update(cx, |s, cx| {
+                if s.smooth_scroll_generation != generation {
+                    return false;
                 }
+                let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
+                let eased = crate::motion::ease_out(t);
+                let current_x = s.transcript.offset().x;
+                s.transcript
+                    .set_offset(point(current_x, start_y + (target_y - start_y) * eased));
+                cx.notify();
+                t < 1.
+            });
+            if matches!(keep_going, Ok(true)) {
+                Self::schedule_smooth_scroll_frame(
+                    weak,
+                    generation,
+                    start_y,
+                    target_y,
+                    started,
+                    duration,
+                    window,
+                );
             }
-        })
-        .detach();
+        });
     }
     fn toggle_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         if !self.expanded.remove(path) {
@@ -3278,9 +3605,54 @@ impl Workspace {
     }
 
     /// Read the Files page's showing folders again: the project's roots and the
+    /// Listen for visual-pin IPC messages from prototype/dev-preview WebViews
+    /// and append them as formatted chips into the active composer.
+    fn start_prototype_pin_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<prototype::PinMessage>();
+        self.prototypes.set_pin_sender(tx);
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(pin) = rx.next().await {
+                if this
+                    .update_in(cx, |s, window, cx| {
+                        s.append_visual_pin(&pin, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn append_visual_pin(
+        &mut self,
+        pin: &prototype::PinMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_pending_draft(window, cx);
+        let chip = pin.format_chip();
+        self.composer.update(cx, |input, cx| {
+            let current = input.value().to_string();
+            let next = if current.trim().is_empty() {
+                format!("{chip} ")
+            } else if current.ends_with(['\n', ' ']) {
+                format!("{current}{chip} ")
+            } else {
+                format!("{current}\n{chip} ")
+            };
+            input.set_value(next, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// folders open beneath them, so files made, deleted or checked out show.
     pub(super) fn refresh_listings(&mut self, cx: &mut Context<Self>) {
-        let roots = self.current_project().roots();
+        self.reload_changed_canvases(cx);
+        let roots = self.active_roots();
         let showing: Vec<(PathBuf, bool)> = self
             .listings
             .keys()
@@ -3737,12 +4109,6 @@ impl Render for Workspace {
             }
         }
         self.activate_pending_draft(window, cx);
-        if let Some((target_id, seed)) = self.pending_handoff_seed.take()
-            && self.current_thread().is_some_and(|t| t.id == target_id)
-            && self.composer.read(cx).value().trim().is_empty()
-        {
-            self.composer.update(cx, |s, cx| s.set_value(seed, window, cx));
-        }
         self.prepare_ask_inputs(window, cx);
         if std::mem::take(&mut self.focus_ask) {
             // Not while a message is being typed: the card can wait for a click or Tab.
@@ -3784,6 +4150,37 @@ impl Render for Workspace {
         let colors = palette(cx);
         let show_tabs = self.tabs.len() > 1
             || !matches!(self.tabs.first().map(|tab| &tab.kind), Some(TabKind::Chat));
+        let active_kind = &self.tabs[self.active].kind;
+        let split_view = self.split_tab.as_ref().and_then(|split_kind| {
+            let compatible = *split_kind != *active_kind
+                && (*active_kind == TabKind::Chat || *split_kind == TabKind::Chat);
+            if !compatible {
+                return None;
+            }
+            let split_id = self
+                .tabs
+                .iter()
+                .find(|t| &t.kind == split_kind)
+                .map_or(0, |t| t.id);
+            Some((split_kind.clone(), split_id))
+        });
+        let main_pane = match split_view {
+            Some((split_kind, split_id)) => {
+                use gpui_component::resizable::{h_resizable, resizable_panel};
+                let left = self.content(window, cx);
+                let right = self.content_for(&split_kind, split_id, window, cx);
+                h_resizable("center-split")
+                    .with_state(&self.center_split_panels)
+                    .child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(left))
+                    .child(
+                        resizable_panel()
+                            .size_range(px(280.)..Pixels::MAX)
+                            .child(div().size_full().border_l_1().border_color(rgb(colors.row_border)).child(right)),
+                    )
+                    .into_any_element()
+            }
+            None => self.content(window, cx),
+        };
         let center = div()
             .size_full()
             .min_w_0()
@@ -3800,7 +4197,7 @@ impl Render for Workspace {
                     .border_color(rgb(colors.border))
                     .overflow_hidden()
                     .when(show_tabs, |s| s.child(self.tabs_view(window, cx)))
-                    .child(div().flex_1().min_h_0().child(self.content(window, cx))),
+                    .child(div().flex_1().min_h_0().child(main_pane)),
             );
         self.observe_prototype_visibility(cx);
         let body = if self.side_motion.is_some() && !crate::motion::reduced() {
@@ -3951,6 +4348,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(false, window, cx)),
             )
+            .on_action(cx.listener(|s, _: &ToggleSplitPane, _, cx| s.toggle_split_pane(cx)))
+            .on_action(
+                cx.listener(|s, _: &NewTerminalSession, window, cx| s.new_terminal_session(false, window, cx)),
+            )
+            .on_action(cx.listener(|s, _: &NewWorktreeThread, _, cx| s.new_worktree_thread(cx)))
             .on_action(cx.listener(Self::open_prefs))
             .on_action(cx.listener(|s, _: &GoToDefinition, window, cx| s.go_to_definition(window, cx)))
             .on_action(cx.listener(|s, _: &FindReferences, window, cx| s.find_references(window, cx)))
@@ -4279,6 +4681,50 @@ mod listing_tests {
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&loose).unwrap();
     }
+
+    #[test]
+    fn resolve_active_roots_prefers_worktrees_over_project_roots() {
+        use super::resolve_active_roots;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        let a = PathBuf::from("/tmp/repo-a");
+        let b = PathBuf::from("/tmp/repo-b");
+        let wt_a = PathBuf::from("/tmp/repo-a-wt-1");
+        let mut worktrees = BTreeMap::new();
+        worktrees.insert(a.clone(), wt_a.clone());
+
+        assert_eq!(resolve_active_roots(vec![a.clone(), b.clone()], None), vec![a.clone(), b.clone()]);
+        assert_eq!(
+            resolve_active_roots(vec![a, b.clone()], Some(&worktrees)),
+            vec![wt_a, b]
+        );
+    }
+
+    #[test]
+    fn terminal_key_sessions_remain_distinct_per_id_and_folder() {
+        use super::TerminalKey;
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        let cwd = PathBuf::from("/tmp/repo");
+        let mut set = HashSet::new();
+        set.insert(TerminalKey::Folder(cwd.clone()));
+        set.insert(TerminalKey::Session(1, cwd.clone()));
+        set.insert(TerminalKey::Session(2, cwd));
+        assert_eq!(set.len(), 3);
+    }
+}
+
+fn resolve_active_roots(
+    roots: Vec<PathBuf>,
+    worktrees: Option<&std::collections::BTreeMap<PathBuf, PathBuf>>,
+) -> Vec<PathBuf> {
+    let Some(worktrees) = worktrees.filter(|w| !w.is_empty()) else {
+        return roots;
+    };
+    roots
+        .into_iter()
+        .map(|root| worktrees.get(&root).cloned().unwrap_or(root))
+        .collect()
 }
 
 /// How many choices a question offers the cursor; none for a typed answer.

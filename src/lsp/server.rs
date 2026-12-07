@@ -2,11 +2,12 @@
 //! has been told about open files, and what it's busy with.
 use super::{Client, ServerSpec, registry};
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DocumentHighlightClientCapabilities, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities, InitializeParams,
-    InitializeResult, MarkupKind, NumberOrString, PositionEncodingKind, ProgressParams, ProgressParamsValue, ReferenceClientCapabilities,
-    ServerCapabilities, TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncClientCapabilities, VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress, WorkspaceFolder,
+    ClientCapabilities, ClientInfo, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DocumentHighlightClientCapabilities, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
+    InitializeParams, InitializeResult, MarkupKind, NumberOrString, PositionEncodingKind, ProgressParams, ProgressParamsValue,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities, ServerCapabilities,
+    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentSyncClientCapabilities, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkDoneProgress, WorkspaceFolder,
     notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Initialized},
 };
 use std::{
@@ -62,11 +63,26 @@ pub struct Server {
     pub memory: Option<u64>,
     /// Why it's missing or failed, when there's more to say than the status.
     pub note: Option<String>,
+    /// Latest diagnostics published by the server, keyed by document URI.
+    diagnostics: HashMap<Uri, Vec<Diagnostic>>,
 }
 
 impl Server {
     pub fn new(spec: ServerSpec, root: PathBuf, status: Status, client: Option<Arc<Client>>) -> Self {
-        Self { spec, root, status, client, capabilities: None, encoding: Encoding::Utf16, docs: HashMap::new(), progress: Vec::new(), quiescent: None, memory: None, note: None }
+        Self {
+            spec,
+            root,
+            status,
+            client,
+            capabilities: None,
+            encoding: Encoding::Utf16,
+            docs: HashMap::new(),
+            progress: Vec::new(),
+            quiescent: None,
+            memory: None,
+            note: None,
+            diagnostics: HashMap::new(),
+        }
     }
 
     fn ready_client(&self) -> Option<&Arc<Client>> {
@@ -129,6 +145,7 @@ impl Server {
         self.progress.clear();
         self.quiescent = None;
         self.memory = None;
+        self.diagnostics.clear();
         if let Some(client) = self.client.take() {
             client.shutdown();
         }
@@ -170,6 +187,17 @@ impl Server {
 
     /// Take in a notification; whether anything shown changed.
     pub fn notified(&mut self, method: &str, params: serde_json::Value) -> bool {
+        if method == "textDocument/publishDiagnostics" {
+            let Ok(PublishDiagnosticsParams { uri, diagnostics, .. }) = serde_json::from_value(params) else {
+                return false;
+            };
+            if diagnostics.is_empty() {
+                return self.diagnostics.remove(&uri).is_some();
+            }
+            let changed = self.diagnostics.get(&uri) != Some(&diagnostics);
+            self.diagnostics.insert(uri, diagnostics);
+            return changed;
+        }
         if method == "experimental/serverStatus" {
             let quiescent = params.get("quiescent").and_then(serde_json::Value::as_bool);
             let changed = quiescent != self.quiescent;
@@ -212,6 +240,49 @@ impl Server {
             None => format!("{title}…"),
         })
     }
+
+    /// Diagnostics last published for `uri`.
+    pub fn diagnostics_for_uri(&self, uri: &Uri) -> &[Diagnostic] {
+        self.diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Diagnostics last published for `path`.
+    pub fn diagnostics_for_path(&self, path: &Path) -> &[Diagnostic] {
+        if let Some(uri) = registry::uri(path)
+            && let Some(diags) = self.diagnostics.get(&uri)
+        {
+            return diags.as_slice();
+        }
+        if let Ok(canon) = path.canonicalize()
+            && let Some(uri) = registry::uri(&canon)
+            && let Some(diags) = self.diagnostics.get(&uri)
+        {
+            return diags.as_slice();
+        }
+        &[]
+    }
+
+    /// Total `(errors, warnings)` currently reported by this server.
+    pub fn diagnostic_counts(&self) -> (usize, usize) {
+        count_diagnostics(self.diagnostics.values().flatten())
+    }
+
+    /// All non-empty diagnostic lists held by this server, keyed by URI.
+    pub fn diagnostics(&self) -> impl Iterator<Item = (&Uri, &[Diagnostic])> {
+        self.diagnostics.iter().map(|(uri, diags)| (uri, diags.as_slice()))
+    }
+}
+
+pub(crate) fn count_diagnostics<'a>(diags: impl IntoIterator<Item = &'a Diagnostic>) -> (usize, usize) {
+    let (mut errors, mut warnings) = (0usize, 0usize);
+    for diag in diags {
+        match diag.severity {
+            Some(DiagnosticSeverity::ERROR) => errors += 1,
+            Some(DiagnosticSeverity::WARNING) => warnings += 1,
+            _ => {}
+        }
+    }
+    (errors, warnings)
 }
 
 fn send_open(client: &Client, path: &Path, doc: &Doc) {
@@ -249,6 +320,10 @@ pub fn initialize_params(spec: &ServerSpec, root: &Path) -> InitializeParams {
                 hover: Some(HoverClientCapabilities {
                     dynamic_registration: Some(false),
                     content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                }),
+                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
+                    related_information: Some(true),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -298,6 +373,67 @@ mod tests {
         s.notified("$/progress", json!({ "token": "idx", "value": { "kind": "end" } }));
         assert_eq!(s.busy(), None);
         assert!(!s.notified("textDocument/publishDiagnostics", json!({})));
+    }
+
+    #[test]
+    fn stores_replaces_and_clears_published_diagnostics() {
+        let mut s = server();
+        let path = Path::new("/tmp/diag_test.rs");
+        let uri = registry::uri(path).unwrap();
+
+        let first = json!({
+            "uri": uri.as_str(),
+            "diagnostics": [
+                {
+                    "range": { "start": { "line": 1, "character": 4 }, "end": { "line": 1, "character": 9 } },
+                    "severity": 1,
+                    "code": "E0425",
+                    "source": "rustc",
+                    "message": "cannot find value `x` in this scope"
+                },
+                {
+                    "range": { "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 5 } },
+                    "severity": 2,
+                    "source": "rustc",
+                    "message": "unused variable"
+                }
+            ]
+        });
+        assert!(s.notified("textDocument/publishDiagnostics", first.clone()));
+        // Identical re-publish reports no change.
+        assert!(!s.notified("textDocument/publishDiagnostics", first));
+
+        let diags = s.diagnostics_for_path(path);
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(diags[0].range.start.line, 1);
+        assert_eq!(diags[0].range.start.character, 4);
+        assert_eq!(diags[0].source.as_deref(), Some("rustc"));
+        assert_eq!(diags[0].code, Some(NumberOrString::String("E0425".into())));
+        assert_eq!(diags[0].message, "cannot find value `x` in this scope");
+        assert_eq!(s.diagnostic_counts(), (1, 1));
+
+        // Replacement with a single warning overwrites the previous diagnostics.
+        let replaced = json!({
+            "uri": uri.as_str(),
+            "diagnostics": [
+                {
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                    "severity": 2,
+                    "message": "only warning"
+                }
+            ]
+        });
+        assert!(s.notified("textDocument/publishDiagnostics", replaced));
+        assert_eq!(s.diagnostics_for_path(path).len(), 1);
+        assert_eq!(s.diagnostics_for_path(path)[0].message, "only warning");
+        assert_eq!(s.diagnostic_counts(), (0, 1));
+
+        // Empty diagnostics clears the entry; repeating empty reports no change.
+        assert!(s.notified("textDocument/publishDiagnostics", json!({ "uri": uri.as_str(), "diagnostics": [] })));
+        assert!(s.diagnostics_for_path(path).is_empty());
+        assert_eq!(s.diagnostic_counts(), (0, 0));
+        assert!(!s.notified("textDocument/publishDiagnostics", json!({ "uri": uri.as_str(), "diagnostics": [] })));
     }
 
     #[test]

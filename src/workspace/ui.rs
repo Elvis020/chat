@@ -68,8 +68,6 @@ fn icon_control(
             }))
             .text_color(rgb(if selected { colors.blue } else { colors.text }))
         })
-        // Mouse-only feedback: shortcut and keyboard activation stay immediate.
-        .active(|s| s.opacity(0.72))
         .focus(move |s| {
             s.border_color(rgb(if selected { colors.blue } else { colors.text }))
                 .bg(rgb(if selected {
@@ -79,6 +77,7 @@ fn icon_control(
                 }))
                 .text_color(rgb(if selected { colors.blue } else { colors.text }))
         })
+        // Mouse-only feedback: shortcut and keyboard activation stay immediate.
         .active(|s| s.pt(px(1.)).opacity(0.85))
         .child(name.into().size(px(icon_size)))
         .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
@@ -104,6 +103,55 @@ pub fn toggle(
 ) -> Stateful<Div> {
     icon_control(colors, id, name, tip, IconButtonSize::Chrome, on)
         .debug_selector(move || id.into())
+}
+
+/// A segment button inside a pill-track segmented control.
+pub fn segmented_toggle(
+    colors: Palette,
+    id: &'static str,
+    name: impl Into<Icon>,
+    tip: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .debug_selector(move || id.into())
+        .size(px(28.))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if on {
+            Hsla::from(rgb(colors.border)).opacity(0.8)
+        } else {
+            transparent_black()
+        })
+        .when(on, |s| s.bg(rgb(colors.selected)))
+        .text_color(rgb(if on { colors.blue } else { colors.muted }))
+        .cursor_pointer()
+        .tab_index(0)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .when(!on, |s| {
+            s.hover(move |s| {
+                s.bg(Hsla::from(rgb(colors.hover)).opacity(0.75))
+                    .text_color(rgb(colors.text))
+            })
+        })
+        .focus(move |s| s.border_color(rgb(if on { colors.blue } else { colors.text })))
+        .active(|s| s.opacity(0.85))
+        .child(name.into().size(px(14.)))
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+}
+
+/// Primary title/status bar icon button: a uniform 28px target with a 16px glyph.
+pub fn chrome_icon_button(
+    colors: Palette,
+    id: impl Into<ElementId>,
+    name: impl Into<Icon>,
+    tip: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    icon_control(colors, id, name, tip, IconButtonSize::Chrome, selected)
 }
 
 /// Dense inline icon button: a uniform 22px target with a 13px glyph.
@@ -139,6 +187,66 @@ pub fn pill(text: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .text_size(px(crate::theme::scaled_mono(11.)))
         .font_weight(FontWeight::MEDIUM)
         .child(text.into())
+}
+
+/// A calm semantic status pill with a hairline tint border (`live`, `waiting`, `new`).
+pub fn semantic_pill(text: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .h(px(17.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(Hsla::from(rgb(fg)).opacity(0.28))
+        .text_color(rgb(fg))
+        .font_family(mono())
+        .text_size(px(crate::theme::scaled_mono(10.)))
+        .font_weight(FontWeight::MEDIUM)
+        .child(text.into())
+}
+
+/// A subtle pulsating dot indicator for live agent runs.
+pub fn pulsating_dot(id: impl Into<ElementId>, color: u32) -> AnyElement {
+    use gpui::{Animation, AnimationExt};
+    use std::time::Duration;
+
+    if crate::motion::reduced() {
+        return div()
+            .size(px(12.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+            .into_any_element();
+    }
+
+    let halo = div()
+        .size(px(12.))
+        .rounded_full()
+        .bg(Hsla::from(rgb(color)).opacity(0.32))
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1600))
+                .repeat()
+                .with_easing(gpui::pulsating_between(0.15, 0.85)),
+            |el, delta| el.opacity(delta),
+        );
+
+    div()
+        .relative()
+        .size(px(12.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(halo)
+        .child(div().absolute().size(px(6.)).rounded_full().bg(rgb(color)))
+        .into_any_element()
 }
 pub fn count_badge(colors: Palette, n: usize) -> Div {
     div()

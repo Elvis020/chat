@@ -363,13 +363,6 @@ fn legacy_copy_footers(
     footers
 }
 
-fn activity_rail(_colors: Palette, children: Vec<AnyElement>) -> Div {
-    col()
-        .my(px(2.))
-        .gap(px(2.))
-        .children(children)
-}
-
 /// Truncate long text in the middle so both the leading context and the
 /// trailing filename or clause remain visible.
 fn middle_truncate(text: &str, max_chars: usize) -> String {
@@ -426,6 +419,7 @@ fn span_pair(colors: Palette, name: &str, answer: &str) -> Div {
 
 /// One line for a run of activity, in the order things first happened:
 /// "Ran 5 commands, read 4 files", "Read md.rs, ran 8 commands, 1 failed".
+#[cfg(test)]
 fn activity_summary(blocks: &[Block]) -> String {
     #[derive(PartialEq)]
     enum Part {
@@ -723,6 +717,121 @@ fn store_attachment_image(bytes: &[u8], ext: &str) -> Option<PathBuf> {
         Some(resized) => crate::agent::store_image(&resized, "png"),
         None => crate::agent::store_image(bytes, ext),
     }
+}
+
+/// Semantic icon for each tool kind in the action timeline card.
+fn tool_kind_icon(kind: Kind) -> Icon {
+    match kind {
+        Kind::Think => Glyph::Brain.into(),
+        Kind::Read | Kind::Move => Glyph::FileText.into(),
+        Kind::Search => IconName::Search.into(),
+        Kind::Execute => Glyph::Terminal.into(),
+        Kind::Edit => Glyph::Pencil.into(),
+        Kind::Delete => IconName::Delete.into(),
+        Kind::Fetch => IconName::Globe.into(),
+        Kind::Other => Glyph::Plug.into(),
+    }
+}
+
+/// Look up the turn's duration for an activity run: live elapsed time while
+/// running, or the enclosing `TurnEnded` duration once finished.
+fn turn_duration_for_run(
+    blocks: &[Block],
+    end: usize,
+    live: bool,
+    turn_began: Option<i64>,
+) -> Option<u64> {
+    if live {
+        return turn_began.map(|at| (crate::model::now_ms() - at).max(0) as u64);
+    }
+    for block in blocks.get(end..).unwrap_or(&[]) {
+        match block {
+            Block::TurnEnded { worked_ms, .. } => return Some(*worked_ms),
+            Block::User(_) => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Relative weights for proportional duration bars inside an action timeline card.
+fn tool_step_weights(blocks: &[Block]) -> Vec<u64> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Tool(tool) => {
+                let output_weight = (tool.output.len() as u64 / 40).clamp(1, 20);
+                let kind_weight = match tool.kind {
+                    Kind::Execute => 4,
+                    Kind::Search | Kind::Fetch => 3,
+                    Kind::Edit => 3,
+                    _ => 2,
+                };
+                output_weight + kind_weight
+            }
+            Block::Thought(text) => (text.len() as u64 / 80).clamp(1, 10),
+            _ => 1,
+        })
+        .collect()
+}
+
+/// Calm header summary for an action timeline card: "3 actions · 12s" or "Working…".
+fn action_card_summary(blocks: &[Block], live: bool, elapsed_ms: Option<u64>) -> String {
+    if live {
+        return match elapsed_ms {
+            Some(ms) if ms >= 1000 => format!("Working · {}", duration(ms)),
+            _ => "Working…".to_string(),
+        };
+    }
+    let mut actions = 0usize;
+    let mut thoughts = 0usize;
+    let mut failed = 0usize;
+    for block in blocks {
+        match block {
+            Block::Tool(tool) => {
+                actions += 1;
+                if tool.status == Status::Failed {
+                    failed += 1;
+                }
+            }
+            Block::Thought(_) => thoughts += 1,
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if actions > 0 {
+        parts.push(format!(
+            "{actions} {}",
+            if actions == 1 { "action" } else { "actions" }
+        ));
+    } else if thoughts > 0 {
+        parts.push("Thought".to_string());
+    } else {
+        parts.push("Activity".to_string());
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if let Some(ms) = elapsed_ms
+        && ms >= 1000
+    {
+        parts.push(duration(ms));
+    }
+    parts.join(" · ")
+}
+
+/// Shorten a model display name for the compact unified composer pill.
+fn short_model_name(name: &str) -> String {
+    let trimmed = name
+        .trim()
+        .strip_suffix(" (default)")
+        .unwrap_or(name.trim());
+    let compact = if trimmed.chars().count() > 20 {
+        trimmed.strip_prefix("Claude ").unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    middle_truncate(compact, 22)
 }
 
 impl Workspace {
@@ -1399,47 +1508,6 @@ impl Workspace {
             )
     }
 
-    /// A run of thinking and tool calls folded into one line; clicking it
-    /// shows them in place.
-    fn summary_line(&self, colors: Palette, thread: usize, start: usize, line: String, cx: &mut Context<Self>) -> Div {
-        let key = (thread, start);
-        let open = self.open_summaries.contains(&key);
-        div().child(
-            row()
-                .id(SharedString::from(format!("summary-{thread}-{start}")))
-                .h(px(24.))
-                .gap(px(5.))
-                .text_size(px(crate::theme::scaled_ui(12.)))
-                .text_color(rgb(colors.quiet))
-                .cursor_pointer()
-                .hover(|s| s.text_color(rgb(colors.muted)))
-                .child(div().whitespace_nowrap().child(line))
-                .child(
-                    icon(if open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(px(11.))
-                    .flex_shrink_0(),
-                )
-                .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                    if !s.open_summaries.remove(&key) {
-                        s.open_summaries.insert(key);
-                        if !e.is_keyboard() {
-                            let motion_id = s.next_motion_action();
-                            s.summary_detail_motion.insert(key, motion_id);
-                        }
-                    } else {
-                        s.summary_detail_motion.remove(&key);
-                    }
-                    s.transcript_summary_revision
-                        .set(s.transcript_summary_revision.get().wrapping_add(1));
-                    cx.notify();
-                })),
-        )
-    }
-
     fn assistant_footer(
         &self,
         colors: Palette,
@@ -1532,35 +1600,528 @@ impl Workspace {
             )
     }
 
-    fn activity_rail_for(
+    fn action_timeline_card(
+        &self,
+        window: &Window,
+        colors: Palette,
+        thread: &Thread,
+        start: usize,
+        end: usize,
+        live: bool,
+        collapsible: bool,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let thread_id = thread.id;
+        let slice = &thread.blocks[start..end];
+        let elapsed_ms = turn_duration_for_run(&thread.blocks, end, live, thread.turn_began);
+        let any_running = live
+            || slice
+                .iter()
+                .any(|b| matches!(b, Block::Tool(t) if t.status == Status::Running));
+        let any_failed = slice
+            .iter()
+            .any(|b| matches!(b, Block::Tool(t) if t.status == Status::Failed));
+        let summary = action_card_summary(slice, live, elapsed_ms);
+
+        let status_indicator = if any_running {
+            spinner(colors).into_any_element()
+        } else {
+            div()
+                .size(px(7.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(if any_failed { colors.red } else { colors.green }))
+                .into_any_element()
+        };
+
+        let header = row()
+            .id(SharedString::from(format!("summary-{thread_id}-{start}")))
+            .h(px(34.))
+            .px(px(12.))
+            .gap(px(8.))
+            .items_center()
+            .when(collapsible, |s| {
+                s.cursor_pointer()
+                    .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
+                    .active(|s| s.opacity(0.85))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        let key = (thread_id, start);
+                        if !s.open_summaries.remove(&key) {
+                            s.open_summaries.insert(key);
+                            if !e.is_keyboard() {
+                                let motion_id = s.next_motion_action();
+                                s.summary_detail_motion.insert(key, motion_id);
+                            }
+                        } else {
+                            s.summary_detail_motion.remove(&key);
+                        }
+                        s.transcript_summary_revision
+                            .set(s.transcript_summary_revision.get().wrapping_add(1));
+                        cx.notify();
+                    }))
+            })
+            .child(status_indicator)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if expanded { colors.text } else { colors.muted }))
+                    .child(summary),
+            )
+            .when(live, |s| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
+                        .child("esc to interrupt"),
+                )
+            })
+            .when(collapsible, |s| {
+                s.child(
+                    icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(px(12.))
+                    .text_color(rgb(colors.quiet))
+                    .flex_shrink_0(),
+                )
+            });
+
+        let mut card = col()
+            .my(px(4.))
+            .rounded(px(10.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.border))
+            .overflow_hidden()
+            .child(header);
+
+        if !expanded {
+            return card;
+        }
+
+        let weights = tool_step_weights(slice);
+        let total_weight: u64 = weights.iter().sum::<u64>().max(1);
+        let max_weight: u64 = weights.iter().copied().max().unwrap_or(1).max(1);
+        let count = slice.len();
+
+        let mut steps = col()
+            .border_t_1()
+            .border_color(rgb(colors.row_border))
+            .px(px(10.))
+            .py(px(6.))
+            .gap(px(2.));
+
+        for (offset, block) in slice.iter().enumerate() {
+            let index = start + offset;
+            let weight = weights.get(offset).copied().unwrap_or(1);
+            let share = (weight as f32 / max_weight as f32).clamp(0.15, 1.0);
+            let step_ms = elapsed_ms.map(|total| (total * weight / total_weight).max(if total >= 1000 { 1000 } else { 0 }));
+            let is_first = offset == 0;
+            let is_last = offset + 1 == count;
+
+            let step = match block {
+                Block::Tool(tool) => self
+                    .tool_timeline_step(
+                        window,
+                        colors,
+                        thread_id,
+                        index,
+                        tool,
+                        share,
+                        step_ms,
+                        is_first,
+                        is_last,
+                        cx,
+                    )
+                    .into_any_element(),
+                Block::Thought(text) => {
+                    let rail_gutter = col()
+                        .w(px(18.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .relative()
+                        .when(!is_first, |s| {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .h(px(6.))
+                                    .w(px(1.))
+                                    .bg(rgb(colors.row_border)),
+                            )
+                        })
+                        .when(!is_last, |s| {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .h(px(6.))
+                                    .w(px(1.))
+                                    .bg(rgb(colors.row_border)),
+                            )
+                        })
+                        .child(
+                            row()
+                                .size(px(18.))
+                                .justify_center()
+                                .bg(rgb(colors.panel))
+                                .child(
+                                    icon(Glyph::Brain)
+                                        .size(px(12.))
+                                        .text_color(rgb(colors.quiet)),
+                                ),
+                        );
+                    row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(rail_gutter)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.thought_block(colors, thread_id, index, text, cx)),
+                        )
+                        .into_any_element()
+                }
+                _ => continue,
+            };
+            steps = steps.child(step);
+        }
+
+        let summary_key = (thread_id, start);
+        let motion_id = self.summary_detail_motion.get(&summary_key).copied();
+        let surface = if collapsible
+            && motion_id.is_some_and(super::MotionAction::active)
+            && !crate::motion::reduced()
+        {
+            crate::motion::Surface::Accordion
+        } else {
+            crate::motion::Surface::Instant
+        };
+
+        card = card.child(crate::motion::entrance(
+            SharedString::from(format!(
+                "timeline-body-{thread_id}-{start}-{}",
+                motion_id.map_or(0, super::MotionAction::id)
+            )),
+            true,
+            surface,
+            steps,
+        ));
+        card
+    }
+
+    fn tool_timeline_step(
         &self,
         window: &Window,
         colors: Palette,
         thread: usize,
-        start: usize,
-        end: usize,
+        index: usize,
+        tool: &ToolCall,
+        bar_share: f32,
+        step_ms: Option<u64>,
+        is_first: bool,
+        is_last: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut children = Vec::new();
-
-        for (offset, block) in self.current_thread().expect("active thread").blocks[start..end]
-            .iter()
-            .enumerate()
+        if !tool.diffs.is_empty() {
+            return self.tool_block(window, colors, thread, index, tool, cx);
+        }
+        let (output, pictures) = output_images(&tool.output);
+        let output = output.trim_end();
+        let detail = match output
+            .lines()
+            .last()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
         {
-            let index = start + offset;
-            let child = match block {
-                Block::Thought(text) => self
-                    .thought_block(colors, thread, index, text, cx)
-                    .into_any_element(),
-                Block::Tool(tool) => self
-                    .tool_block(window, colors, thread, index, tool, cx)
-                    .into_any_element(),
-                _ => continue,
-            };
-            children.push(child);
+            Some(last) => last.to_string(),
+            None if pictures.len() == 1 => "1 image".to_string(),
+            None if !pictures.is_empty() => format!("{} images", pictures.len()),
+            None => String::new(),
+        };
+        let key = (thread, index);
+        let open = self.open_tools.contains(&key);
+        let prose = tool.kind == Kind::Think;
+        let read_path = (tool.kind == Kind::Read)
+            .then(|| tool.locations.first())
+            .flatten();
+
+        let step_icon = match tool.status {
+            Status::Running => spinner(colors).into_any_element(),
+            Status::Failed => icon(IconName::CircleX)
+                .size(px(12.))
+                .text_color(rgb(colors.red))
+                .into_any_element(),
+            _ if read_path.is_some() => {
+                let path = read_path.expect("checked");
+                let (kind_icon, kind_tint) = super::file_kind::file_kind(path);
+                Icon::empty()
+                    .path(kind_icon)
+                    .size(px(13.))
+                    .text_color(rgb(kind_tint.color(colors)))
+                    .into_any_element()
+            }
+            _ => icon(tool_kind_icon(tool.kind))
+                .size(px(12.))
+                .text_color(rgb(if tool.kind == Kind::Edit {
+                    colors.amber
+                } else {
+                    colors.muted
+                }))
+                .into_any_element(),
+        };
+
+        let bar_color = match tool.status {
+            Status::Failed => colors.red,
+            Status::Running => colors.blue,
+            _ => colors.quiet,
+        };
+        let duration_label = step_ms.map(|ms| {
+            if ms >= 1000 {
+                duration(ms)
+            } else {
+                "<1s".to_string()
+            }
+        });
+
+        let group = SharedString::from(format!("tool-{thread}-{index}"));
+        let row_line = row()
+            .id(("tool", index))
+            .group(group.clone())
+            .h(px(26.))
+            .px(px(4.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .items_center()
+            .text_size(px(crate::theme::scaled_ui(12.)))
+            .text_color(rgb(colors.muted))
+            .cursor_pointer()
+            .when(tool.status == Status::Running, |s| {
+                s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45))
+            })
+            .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65)))
+            .when(open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65)))
+            .child(
+                col()
+                    .w(px(18.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .relative()
+                    .when(!is_first, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .h(px(6.))
+                                .w(px(1.))
+                                .bg(rgb(colors.row_border)),
+                        )
+                    })
+                    .when(!is_last || open, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .h(px(6.))
+                                .w(px(1.))
+                                .bg(rgb(colors.row_border)),
+                        )
+                    })
+                    .child(
+                        row()
+                            .size(px(16.))
+                            .justify_center()
+                            .bg(rgb(colors.panel))
+                            .child(step_icon),
+                    ),
+            )
+            .child(
+                line_with_detail(
+                    self.compact_title(&tool.title, 64),
+                    (!detail.is_empty() && (open || tool.status == Status::Failed))
+                        .then(|| (SharedString::from(detail), Hsla::from(rgb(colors.quiet)))),
+                    18.,
+                )
+                .flex_1()
+                .min_w_0()
+                .text_color(rgb(if open { colors.text } else { colors.muted })),
+            )
+            .child(
+                div()
+                    .w(px(38.))
+                    .h(px(4.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(colors.hover))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(px((38. * bar_share).max(5.)))
+                            .rounded_full()
+                            .bg(Hsla::from(rgb(bar_color)).opacity(0.5)),
+                    ),
+            )
+            .when_some(duration_label, |s, label| {
+                s.child(
+                    div()
+                        .w(px(34.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(!open, |s| s.opacity(0.35).group_hover(group, |s| s.opacity(1.)))
+                    .child(
+                        icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(11.))
+                        .text_color(rgb(colors.quiet)),
+                    ),
+            )
+            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                if !s.open_tools.remove(&key) {
+                    s.open_tools.insert(key);
+                    if !e.is_keyboard() {
+                        let motion_id = s.next_motion_action();
+                        s.tool_detail_motion.insert(key, motion_id);
+                    }
+                } else {
+                    s.tool_detail_motion.remove(&key);
+                }
+                cx.notify();
+            }));
+
+        if !open {
+            return div().child(row_line);
         }
 
-        activity_rail(colors, children)
+        let mut lines = output
+            .lines()
+            .map(super::syntax::expand_tabs)
+            .collect::<Vec<_>>();
+        let hidden = lines.len().saturating_sub(TOOL_OUTPUT_LINES);
+        lines.drain(..hidden);
+        let motion_id = self.tool_detail_motion.get(&key).copied();
+        let surface = if motion_id.is_some_and(super::MotionAction::active)
+            && !crate::motion::reduced()
+        {
+            crate::motion::Surface::Accordion
+        } else {
+            crate::motion::Surface::Instant
+        };
+
+        col().child(row_line).child(crate::motion::entrance(
+            SharedString::from(format!(
+                "tool-detail-{thread}-{index}-{}",
+                motion_id.map_or(0, super::MotionAction::id)
+            )),
+            true,
+            surface,
+            col()
+                .mt_1()
+                .mb_1()
+                .ml(px(24.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .bg(rgb(colors.background))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .line_height(relative(1.5))
+                        .when(!prose, |s| {
+                            s.font_family(mono())
+                                .text_size(px(crate::theme::mono_size()))
+                        })
+                        .child(tool.title.clone()),
+                )
+                .when(!lines.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .id(("tool-output", index))
+                            .max_h(px(240.))
+                            .overflow_scroll()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(colors.row_border))
+                            .font_family(mono())
+                            .text_size(px(crate::theme::mono_size()))
+                            .line_height(relative(1.5))
+                            .text_color(rgb(colors.muted))
+                            .when(hidden > 0, |s| {
+                                s.child(
+                                    div()
+                                        .text_color(rgb(colors.quiet))
+                                        .child(format!("… {hidden} earlier lines")),
+                                )
+                            })
+                            .children(
+                                lines
+                                    .into_iter()
+                                    .map(|l| div().whitespace_nowrap().min_h(px(4.)).child(l)),
+                            ),
+                    )
+                })
+                .when(!pictures.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(colors.row_border))
+                            .children(pictures.into_iter().enumerate().map(|(n, path)| {
+                                let open = path.clone();
+                                div()
+                                    .id(("tool-image", index * 100 + n))
+                                    .w(px(TOOL_IMAGE.0))
+                                    .h(px(TOOL_IMAGE.1))
+                                    .rounded(px(5.))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(rgb(colors.border))
+                                    .bg(rgb(colors.background))
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(rgb(colors.quiet)))
+                                    .tooltip({
+                                        let tip = super::tilde(&path);
+                                        move |w, cx| Tooltip::new(tip.clone()).build(w, cx)
+                                    })
+                                    .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.open(TabKind::File(open.clone()), cx)
+                                    }))
+                            })),
+                    )
+                }),
+        ))
     }
 
     /// The agent asking before it acts: pending requests stand out as a single
@@ -2164,6 +2725,74 @@ impl Workspace {
         self.open_popover(true, "queued-menu", position, Corner::BottomRight, 180., None, build, window, cx);
     }
 
+    fn has_pending_handoff(&self) -> bool {
+        self.pending_handoff_seed
+            .as_ref()
+            .zip(self.current_thread())
+            .is_some_and(|((target_id, digest), thread)| {
+                thread.id == *target_id && !digest.trim().is_empty()
+            })
+    }
+
+    fn composer_handoff_strip(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (target_id, digest) = self.pending_handoff_seed.as_ref()?;
+        if !self.current_thread().is_some_and(|t| t.id == *target_id) || digest.trim().is_empty() {
+            return None;
+        }
+        let preview = digest
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tip = if preview.is_empty() {
+            "Previous thread summary will be sent with your next message".to_string()
+        } else {
+            format!("Previous thread summary attached:\n{preview}")
+        };
+        Some(
+            row()
+                .px(px(14.))
+                .pt(px(12.))
+                .child(
+                    row()
+                        .id("composer-handoff-badge")
+                        .debug_selector(|| "composer-handoff-badge".into())
+                        .px(px(10.))
+                        .py(px(5.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(rgb(colors.chrome))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.muted))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .child(icon(IconName::ArrowRight).size(px(11.)))
+                        .child("Handoff context attached")
+                        .child(
+                            row()
+                                .id("remove-composer-handoff")
+                                .debug_selector(|| "remove-composer-handoff".into())
+                                .ml(px(2.))
+                                .size(px(16.))
+                                .justify_center()
+                                .rounded_full()
+                                .text_color(rgb(colors.muted))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.panel)).text_color(rgb(colors.text)))
+                                .child(icon(IconName::Close).size(px(10.)))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    s.pending_handoff_seed = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+    }
+
     fn composer_image_strip(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
         if self.composer_images.is_empty() {
             return None;
@@ -2361,18 +2990,32 @@ impl Workspace {
         let busy = thread.state.busy();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         // The composer sits low in the window, so its menus open upward.
+        let agent_name = self.agent_name(thread);
+        let agent_label = match &thread.switch {
+            Some(switch) => format!("{agent_name} → {}", switch.to),
+            None => agent_name.to_string(),
+        };
+        let has_model = thread.settings.iter().any(|s| s.role == Role::Model);
         let agent = self.popover_trigger(
             "agent",
-            option(
-                colors,
-                "agent-button",
-                self.agent_glyph(thread.agent),
-                match &thread.switch {
-                    Some(switch) => format!("{} → {}", self.agent_name(thread), switch.to),
-                    None => self.agent_name(thread).to_string(),
-                },
-                "Agent",
-            ),
+            row()
+                .id("agent-button")
+                .h(px(24.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded_full()
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .text_color(rgb(colors.muted))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                .active(|s| s.pt(px(1.)).opacity(0.85))
+                .child(icon(self.agent_glyph(thread.agent)).size(px(13.)))
+                .when(!has_model || thread.switch.is_some(), |s| {
+                    s.child(div().max_w(px(120.)).truncate().child(agent_label.clone()))
+                })
+                .tooltip(move |w, cx| {
+                    Tooltip::new(format!("Agent · {agent_label}")).build(w, cx)
+                }),
             Corner::BottomRight,
             260.,
             None,
@@ -2383,11 +3026,11 @@ impl Workspace {
                 let loaded = thread.is_some_and(|t| !t.unloaded);
                 let busy = thread.is_some_and(|t| !t.can_hand_off());
                 let pending = thread.and_then(|t| t.switch.as_ref()).map(|p| (p.agent, p.note != crate::model::NoteStage::None));
-                let mut entries = vec![Entry::Label(match (started, busy) {
-                    (false, _) => "Agent",
-                    (true, false) => "Hand off to",
-                    (true, true) => "Switch after this turn",
-                }.into())];
+                let mut entries = vec![match (started, busy) {
+                    (false, _) => Entry::Section(icon(Glyph::Message), "Agent".into()),
+                    (true, false) => Entry::Section(icon(IconName::ArrowRight), "Hand off to".into()),
+                    (true, true) => Entry::Section(icon(IconName::ArrowRight), "Switch after this turn".into()),
+                }];
                 let agent_items = |entries: &mut Vec<Entry>, note: bool| {
                     for (i, spec) in s.settings.agents.iter().enumerate() {
                         let weak = weak.clone();
@@ -2417,7 +3060,7 @@ impl Workspace {
                 agent_items(&mut entries, false);
                 if started {
                     entries.push(Entry::Separator);
-                    entries.push(Entry::Label("Hand off with a note".into()));
+                    entries.push(Entry::Section(icon(Glyph::Pencil), "Hand off with a note".into()));
                     agent_items(&mut entries, true);
                 }
                 if pending.is_some() {
@@ -2431,29 +3074,92 @@ impl Workspace {
             },
             cx,
         );
-        // Whatever the agent lets a session change shows up here, and applies mid-thread.
-        let setting = |role: Role, anchor: &'static str, button: &'static str, glyph: Icon, corner: Corner, tip: &'static str, describe: bool, cx: &mut Context<Self>| {
-            let setting = thread.settings.iter().find(|s| s.role == role)?;
-            Some(self.popover_trigger(
-                anchor,
-                option(colors, button, glyph, setting.current_name().to_string(), tip),
-                corner,
+        let mode = thread.settings.iter().find(|s| s.role == Role::Mode).map(|setting| {
+            self.popover_trigger(
+                "mode",
+                option(
+                    colors,
+                    "mode-button",
+                    Glyph::ShieldCheck,
+                    setting.current_name().to_string(),
+                    "How much the agent may do before asking",
+                ),
+                Corner::BottomLeft,
                 300.,
                 None,
-                move |s, weak, _| s.setting(role).map(|setting| choices(setting, weak, describe)).unwrap_or_default(),
+                move |s, weak, _| {
+                    s.setting(Role::Mode)
+                        .map(|setting| choices(setting, weak, true))
+                        .unwrap_or_default()
+                },
                 cx,
-            ))
-        };
-        let mode = setting(Role::Mode, "mode", "mode-button", Glyph::ShieldCheck.into(), Corner::BottomLeft, "How much the agent may do before asking", true, cx);
-        let model = setting(Role::Model, "model", "model-button", Glyph::Sparkle.into(), Corner::BottomRight, "Model", false, cx);
-        // Effort is a scale, so it gets a slider rather than a list.
+            )
+        });
+        let model = thread.settings.iter().find(|s| s.role == Role::Model).map(|setting| {
+            let full_name = setting.current_name().to_string();
+            let short = short_model_name(&full_name);
+            self.popover_trigger(
+                "model",
+                row()
+                    .id("model-button")
+                    .h(px(24.))
+                    .max_w(px(168.))
+                    .px(px(7.))
+                    .rounded_full()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .text_color(rgb(colors.text))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .active(|s| s.pt(px(1.)).opacity(0.85))
+                    .child(div().truncate().child(short))
+                    .tooltip(move |w, cx| {
+                        Tooltip::new(format!("Model · {full_name}")).build(w, cx)
+                    }),
+                Corner::BottomRight,
+                300.,
+                None,
+                move |s, weak, _| {
+                    s.setting(Role::Model)
+                        .map(|setting| choices(setting, weak, false))
+                        .unwrap_or_default()
+                },
+                cx,
+            )
+        });
+        // Effort is a scale, so it gets a tactile track popover rather than a list.
         let effort = thread.settings.iter().find(|s| s.role == Role::Effort).map(|setting| {
             self.anchor(
                 "effort",
-                option(colors, "effort-button", Glyph::Gauge, setting.current_name().to_string(), "Reasoning effort")
-                    .when(self.effort_open, |s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                row()
+                    .id("effort-button")
+                    .h(px(22.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded_full()
+                    .bg(rgb(if self.effort_open { colors.hover } else { colors.panel }))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .text_color(rgb(if self.effort_open { colors.text } else { colors.muted }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .active(|s| s.pt(px(1.)).opacity(0.85))
+                    .child(icon(Glyph::Gauge).size(px(11.)))
+                    .child(div().truncate().child(setting.current_name().to_string()))
+                    .tooltip(|w, cx| Tooltip::new("Reasoning effort").build(w, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, window, cx| {
+                            window.prevent_default();
+                            if s.effort_open {
+                                s.dismissed = Some(("effort", Instant::now()));
+                                s.close_effort(cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
-                        if s.dismissed.take().is_some_and(|(a, at)| a == "effort" && at.elapsed() < Duration::from_millis(400)) {
+                        if s.dismissed.take().is_some_and(|(a, at)| a == "effort" && at.elapsed() < Duration::from_secs(2)) {
                             return;
                         }
                         s.effort_open = !s.effort_open;
@@ -2636,18 +3342,30 @@ impl Workspace {
         } else {
             primary_send.ml_1().into_any_element()
         };
-        let model_group = row()
+        let has_effort = effort.is_some();
+        let mut model_group = row()
             .h(px(28.))
             .px(px(3.))
-            .gap(px(1.))
+            .gap(px(2.))
             .items_center()
             .rounded_full()
             .bg(rgb(colors.chrome))
             .border_1()
             .border_color(rgb(colors.row_border))
-            .child(agent)
-            .children(model)
-            .children(effort);
+            .child(agent);
+        if let Some(model_el) = model {
+            model_group = model_group
+                .child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("·"))
+                .child(model_el);
+        }
+        if let Some(effort_el) = effort {
+            if has_effort && !has_model {
+                model_group = model_group.child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("·"));
+            } else if has_effort {
+                model_group = model_group.child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("·"));
+            }
+            model_group = model_group.child(effort_el);
+        }
         // Soft floating card centered beneath the transcript.
         let composer_anchors = self.anchors.clone();
         let composer = col()
@@ -2674,13 +3392,18 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
+            .children(self.composer_handoff_strip(colors, cx))
             .children(self.composer_image_strip(colors, cx))
             .child(
                 div()
                     .key_context("Composer")
                     .flex_1()
                     .px(px(16.))
-                    .pt(px(if self.composer_images.is_empty() { 14. } else { 8. }))
+                    .pt(px(if self.composer_images.is_empty() && !self.has_pending_handoff() {
+                        14.
+                    } else {
+                        8.
+                    }))
                     .pb(px(6.))
                     .child(
                     // No padding of its own, so its text starts at its top-left and chips land true.
@@ -2689,20 +3412,41 @@ impl Workspace {
             )
             .child(
                 row()
-                    .h(px(40.))
+                    .h(px(42.))
                     .px(px(12.))
-                    .pb(px(6.))
-                    .gap(px(6.))
+                    .pb(px(8.))
+                    .gap(px(10.))
                     .items_center()
-                    .child(attach)
-                    .children(mode)
-                    .when(thread.session.is_some() && !thread.ready, |s| {
-                        s.child(row().px(px(7.)).gap(px(6.)).text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.quiet)).child(spinner(colors)).child("Connecting…"))
-                    })
-                    .child(div().flex_1())
+                    // Cluster 1: Attach + Mode
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(attach)
+                            .children(mode)
+                            .when(thread.session.is_some() && !thread.ready, |s| {
+                                s.child(
+                                    row()
+                                        .px(px(6.))
+                                        .gap(px(5.))
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .text_color(rgb(colors.quiet))
+                                        .child(spinner(colors))
+                                        .child("Connecting…"),
+                                )
+                            }),
+                    )
+                    // Cluster 2: Unified Agent · Model · Effort pill
                     .child(model_group)
-                    .children(stop)
-                    .child(send),
+                    .child(div().flex_1())
+                    // Cluster 3: Stop + Queue / Steer split button
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .items_center()
+                            .children(stop)
+                            .child(send),
+                    ),
             )
             .child(
                 canvas(
@@ -2950,33 +3694,16 @@ impl Workspace {
         };
         let on_link = self.link_opener(cx);
         match row_spec {
-            TranscriptRow::Activity { start, end, live } => {
-                let mut content = col();
-                if live {
-                    content = content.child(self.working_header(colors, thread.ready, thread.turn_began));
-                }
-                content
-                    .child(self.activity_rail_for(window, colors, thread.id, start, end, cx))
-                    .into_any_element()
-            }
+            TranscriptRow::Activity { start, end, live } => self
+                .action_timeline_card(window, colors, thread, start, end, live, false, true, cx)
+                .into_any_element(),
             TranscriptRow::Summary {
                 start,
                 end,
                 expanded,
-            } => {
-                let mut content = col().child(self.summary_line(
-                    colors,
-                    thread.id,
-                    start,
-                    activity_summary(&thread.blocks[start..end]),
-                    cx,
-                ));
-                if expanded {
-                    content = content
-                        .child(self.activity_rail_for(window, colors, thread.id, start, end, cx));
-                }
-                content.into_any_element()
-            }
+            } => self
+                .action_timeline_card(window, colors, thread, start, end, false, true, expanded, cx)
+                .into_any_element(),
             TranscriptRow::Block { index, footer } => {
                 let Some(block) = thread.blocks.get(index) else {
                     return div().into_any_element();
@@ -3474,7 +4201,7 @@ impl Workspace {
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(preview.clone()).build(window, cx)
                                     })
-                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                    .on_click(cx.listener(move |s, _, window, cx| {
                                         s.follow = false;
                                         let top = s.selection.borrow().block_top(block_idx);
                                         if let Some(y) = top {
@@ -3483,7 +4210,7 @@ impl Workspace {
                                             let max = s.transcript.max_offset().height;
                                             let to = (offset.y - (y - (view.top() + px(16.))))
                                                 .clamp(-max, px(0.));
-                                            s.scroll_transcript_smoothly(to, cx);
+                                            s.scroll_transcript_smoothly(to, window, cx);
                                         } else if let Some(row) =
                                             s.transcript_row_for_block(block_idx)
                                         {
@@ -3866,6 +4593,56 @@ mod tests {
         assert_eq!(super::downscale_image_bytes(&small, 1280), None);
         assert_eq!(super::downscale_image_bytes(&encode_png(1280, 1280), 1280), None);
         assert_eq!(super::downscale_image_bytes(b"not an image", 1280), None);
+    }
+
+    #[test]
+    fn action_card_summary_formats_counts_failures_and_duration() {
+        let run = vec![
+            tool(Kind::Execute, Status::Done, None),
+            tool(Kind::Read, Status::Done, Some("/a/b.rs")),
+            tool(Kind::Search, Status::Failed, None),
+        ];
+        assert_eq!(
+            super::action_card_summary(&run, false, Some(12_000)),
+            "3 actions · 1 failed · 12s"
+        );
+        assert_eq!(
+            super::action_card_summary(&run[..1], false, Some(4_000)),
+            "1 action · 4s"
+        );
+        assert_eq!(
+            super::action_card_summary(&run, true, Some(5_000)),
+            "Working · 5s"
+        );
+        assert_eq!(
+            super::action_card_summary(&run, true, Some(200)),
+            "Working…"
+        );
+    }
+
+    #[test]
+    fn short_model_name_trims_default_and_long_vendor_prefix() {
+        assert_eq!(super::short_model_name("GPT-5.4 (default)"), "GPT-5.4");
+        assert_eq!(super::short_model_name("Claude Sonnet 4"), "Claude Sonnet 4");
+        assert_eq!(
+            super::short_model_name("Claude Sonnet 4.5 Thinking"),
+            "Sonnet 4.5 Thinking"
+        );
+    }
+
+    #[test]
+    fn turn_duration_for_run_reads_enclosing_turn_ended() {
+        let blocks = vec![
+            tool(Kind::Read, Status::Done, None),
+            tool(Kind::Execute, Status::Done, None),
+            Block::Text("Done".into()),
+            Block::TurnEnded {
+                at: 10_000,
+                worked_ms: 8_500,
+            },
+        ];
+        assert_eq!(super::turn_duration_for_run(&blocks, 2, false, None), Some(8_500));
+        assert_eq!(super::tool_step_weights(&blocks[..2]).len(), 2);
     }
 }
 

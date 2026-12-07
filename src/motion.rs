@@ -163,8 +163,30 @@ pub fn reduced() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
 fn system_reduced() -> bool {
+    use std::sync::Mutex;
+
+    const CACHE_TTL: Duration = Duration::from_secs(2);
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+    let now = Instant::now();
+    if let Ok(guard) = CACHE.lock()
+        && let Some((checked_at, value)) = *guard
+        && now.saturating_duration_since(checked_at) < CACHE_TTL
+    {
+        return value;
+    }
+
+    let value = query_system_reduced();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((now, value));
+    }
+    value
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn query_system_reduced() -> bool {
     use objc::{class, msg_send, sel, sel_impl};
 
     // NSWorkspace is the public AppKit source for this accessibility setting.
@@ -714,6 +736,162 @@ where
     }
 }
 
+/// Subtle reveal for floating cards, menus, and side panel page transitions:
+/// ~300ms `ease_out_natural` opacity fade with a 4px vertical settle.
+pub fn pop_in<E>(id: impl Into<ElementId>, child: E) -> PopIn<E>
+where
+    E: IntoElement + 'static,
+{
+    PopIn {
+        id: id.into(),
+        duration: Duration::from_millis(300),
+        offset_y: px(-4.),
+        fill: false,
+        started_at: None,
+        child: Some(child),
+    }
+}
+
+/// Full-size form of [`pop_in`] for a page inside a fixed-size side panel.
+pub fn pop_in_fill<E>(id: impl Into<ElementId>, child: E) -> PopIn<E>
+where
+    E: IntoElement + 'static,
+{
+    PopIn {
+        id: id.into(),
+        duration: Duration::from_millis(300),
+        offset_y: px(-4.),
+        fill: true,
+        started_at: None,
+        child: Some(child),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PopInState {
+    started: Instant,
+}
+
+fn pop_in_sample(elapsed: Duration, duration: Duration, reduce: bool) -> f32 {
+    if reduce || duration.is_zero() {
+        return 1.0;
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
+    ease_out_natural(t)
+}
+
+pub struct PopIn<E> {
+    id: ElementId,
+    duration: Duration,
+    offset_y: Pixels,
+    fill: bool,
+    started_at: Option<Instant>,
+    child: Option<E>,
+}
+
+impl<E> PopIn<E> {
+    /// Override the reveal duration (defaults to 300ms).
+    pub fn duration(mut self, duration: Duration) -> Self {
+        self.duration = duration;
+        self
+    }
+
+    /// Override the initial vertical settle offset (defaults to -4px).
+    pub fn offset_y(mut self, offset_y: Pixels) -> Self {
+        self.offset_y = offset_y;
+        self
+    }
+
+    /// Continue a reveal from the original user action after a remount.
+    pub fn started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> IntoElement for PopIn<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl<E: IntoElement + 'static> Element for PopIn<E> {
+    type RequestLayoutState = (AnyElement, f32);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("pop_in elements always have an id");
+        let now = Instant::now();
+        let started_at = self.started_at.unwrap_or(now);
+        let duration = self.duration;
+        let reduce = reduced();
+
+        window.with_element_state(global_id, |state: Option<PopInState>, window| {
+            let state = state.unwrap_or(PopInState {
+                started: started_at,
+            });
+            let elapsed = now.saturating_duration_since(state.started);
+            let progress = pop_in_sample(elapsed, duration, reduce);
+            if !reduce && elapsed < duration {
+                window.request_animation_frame();
+            }
+
+            let mut wrapper = div().opacity(progress);
+            if self.fill {
+                wrapper = wrapper.size_full().flex().flex_col().min_h_0();
+            }
+            let mut child = wrapper
+                .child(self.child.take().expect("pop_in is laid out once"))
+                .into_any_element();
+            let layout = child.request_layout(window, cx);
+            ((layout, (child, progress)), state)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let remaining = 1.0 - state.1;
+        let offset = point(px(0.), self.offset_y * remaining);
+        window.with_element_offset(offset, |window| state.0.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        state.0.paint(window, cx);
+    }
+}
+
 /// Moves a subtree visually (and moves its hitboxes with it) without changing
 /// the layout allocated to it. Callers provide their own sampled offset.
 pub fn visual_offset<E>(offset: Point<Pixels>, child: E) -> VisualOffset<E>
@@ -994,6 +1172,23 @@ mod tests {
         assert_eq!(
             target * opening.sample(Surface::RightPanel, start + Surface::RightPanel.duration(true), false),
             target
+        );
+    }
+
+    #[test]
+    fn pop_in_honors_reduced_motion_and_eases_naturally() {
+        let duration = Duration::from_millis(300);
+        assert_eq!(pop_in_sample(Duration::ZERO, duration, true), 1.0);
+        assert_eq!(pop_in_sample(Duration::ZERO, duration, false), 0.0);
+
+        let mid = pop_in_sample(Duration::from_millis(120), duration, false);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert!((mid - ease_out_natural(0.4)).abs() < 1e-5);
+
+        assert_eq!(pop_in_sample(duration, duration, false), 1.0);
+        assert_eq!(
+            pop_in_sample(duration + Duration::from_millis(50), duration, false),
+            1.0
         );
     }
 }

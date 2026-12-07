@@ -12,9 +12,14 @@ impl Workspace {
     // ── In the thread ───────────────────────────────────────────────────────
 
     pub(super) fn open_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The transcript is the chat tab's: bring it forward.
-        if let Some(chat) = self.tabs.iter().position(|t| t.kind == TabKind::Chat) {
-            self.active = chat;
+        // When a File, Diff, or GitDiff tab is active, search that pane instead
+        // of jumping back to the Chat tab.
+        if self.active_pane_lines().is_none() {
+            // The transcript is the chat tab's: bring it forward.
+            if let Some(chat) = self.tabs.iter().position(|t| t.kind == TabKind::Chat) {
+                self.active = chat;
+            }
+            self.pane_find = None;
         }
         self.thread_find_open = true;
         self.thread_find.update(cx, |s, cx| s.focus(window, cx));
@@ -24,6 +29,7 @@ impl Workspace {
 
     pub(super) fn close_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.thread_find_open = false;
+        self.pane_find = None;
         self.selection.borrow_mut().find = None;
         self.focus.focus(window);
         cx.notify();
@@ -32,7 +38,24 @@ impl Workspace {
     /// Mark what the find bar holds, and when `pick`, make the first match
     /// from the top of the view current.
     pub(super) fn sync_thread_find(&mut self, pick: bool, cx: &mut Context<Self>) {
-        let needle = self.thread_find.read(cx).value().to_lowercase();
+        let raw_query = self.thread_find.read(cx).value().to_string();
+        if self.thread_find_open
+            && let Some(pane_state) = self.find_in_active_pane(&raw_query)
+        {
+            self.selection.borrow_mut().find = None;
+            let scroll_line = pick.then(|| pane_state.current_line()).flatten();
+            self.pane_find = Some(pane_state);
+            if let Some(line) = scroll_line
+                && let TabKind::File(path) = &self.tabs[self.active].kind
+                && let Some(scroll) = self.file_scroll.get(path)
+            {
+                scroll.scroll_to_item(line, ScrollStrategy::Center);
+            }
+            cx.notify();
+            return;
+        }
+        self.pane_find = None;
+        let needle = raw_query.to_lowercase();
         let colors = palette(cx);
         {
             let mut selection = self.selection.borrow_mut();
@@ -68,6 +91,18 @@ impl Workspace {
     /// Step to the next match (or the previous one), wrapping at the ends.
     pub(super) fn thread_find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         if !self.thread_find_open {
+            return;
+        }
+        if self.active_pane_lines().is_some()
+            && let Some(pane_find) = self.pane_find.as_mut()
+        {
+            if let Some(line) = pane_find.step(forward)
+                && let TabKind::File(path) = &self.tabs[self.active].kind
+                && let Some(scroll) = self.file_scroll.get(path)
+            {
+                scroll.scroll_to_item(line, ScrollStrategy::Center);
+            }
+            cx.notify();
             return;
         }
         let matches = self.selection.borrow().matches();
@@ -201,6 +236,12 @@ impl Workspace {
 
     /// Where the current match is among them all, as the bar shows it.
     pub(super) fn thread_find_count(&self) -> Option<(Option<usize>, usize)> {
+        if let Some(pane_find) = &self.pane_find {
+            if pane_find.query.trim().is_empty() {
+                return None;
+            }
+            return Some((pane_find.current, pane_find.matches.len()));
+        }
         let selection = self.selection.borrow();
         let find = selection.find.as_ref()?;
         let matches = selection.matches();
@@ -399,5 +440,151 @@ impl Workspace {
             .child(div().id("found-files").size_full().overflow_y_scroll().track_scroll(&self.file_find_scroll).child(list))
             .slim_vertical_scrollbar(&self.file_find_scroll)
             .into_any_element()
+    }
+}
+
+/// A line in an active `File` or `Diff` tab that matches an in-pane find query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneFindMatch {
+    /// Zero-based line index within the pane.
+    pub line: usize,
+    /// Byte ranges on that line matching the query.
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// State for in-pane find (`Cmd+F`) when a `File` or `Diff` tab is active.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneFindState {
+    pub query: String,
+    pub matches: Vec<PaneFindMatch>,
+    pub current: Option<usize>,
+}
+
+impl PaneFindState {
+    /// Search `lines` case-insensitively for `query`, selecting the first match if any.
+    pub fn search_lines<'a>(query: &str, lines: impl IntoIterator<Item = &'a str>) -> Self {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Self {
+                query: query.to_owned(),
+                matches: Vec::new(),
+                current: None,
+            };
+        }
+        let mut matches = Vec::new();
+        for (line_idx, line) in lines.into_iter().enumerate() {
+            let ranges = super::search::find(line, &needle);
+            if !ranges.is_empty() {
+                matches.push(PaneFindMatch {
+                    line: line_idx,
+                    ranges,
+                });
+            }
+        }
+        let current = (!matches.is_empty()).then_some(0);
+        Self {
+            query: query.to_owned(),
+            matches,
+            current,
+        }
+    }
+
+    /// Step to the next or previous matching line, wrapping at the ends.
+    pub fn step(&mut self, forward: bool) -> Option<usize> {
+        let n = self.matches.len();
+        if n == 0 {
+            self.current = None;
+            return None;
+        }
+        let next = match (self.current, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        self.current = Some(next);
+        self.current_line()
+    }
+
+    /// Zero-based line index of the currently selected match, if any.
+    pub fn current_line(&self) -> Option<usize> {
+        self.current
+            .and_then(|idx| self.matches.get(idx))
+            .map(|m| m.line)
+    }
+
+    /// Total number of individual match ranges across all matching lines.
+    pub fn match_count(&self) -> usize {
+        self.matches.iter().map(|m| m.ranges.len()).sum()
+    }
+}
+
+impl Workspace {
+    /// Collect the searchable lines of the active `File`, `Diff`, or `GitDiff` tab.
+    pub(super) fn active_pane_lines(&self) -> Option<Vec<String>> {
+        let kind = &self.tabs.get(self.active)?.kind;
+        match kind {
+            TabKind::File(path) => self
+                .files
+                .get(path)
+                .and_then(|res| res.as_ref().ok())
+                .map(|fv| fv.lines.iter().map(|l| l.to_string()).collect()),
+            TabKind::Diff(path) => self
+                .current_thread()
+                .and_then(|t| t.changes().into_iter().find(|c| &c.path == path))
+                .map(|c| c.new.lines().map(str::to_owned).collect()),
+            TabKind::GitDiff(path, staged) => self
+                .git_diffs
+                .get(&(path.clone(), *staged))
+                .and_then(|res| res.as_ref().ok())
+                .and_then(|diff| match diff {
+                    crate::git::Diff::Text { new, .. } => {
+                        Some(new.lines().map(str::to_owned).collect())
+                    }
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
+    /// Search within the active `File` or `Diff` tab lines without switching to Chat.
+    pub(super) fn find_in_active_pane(&self, query: &str) -> Option<PaneFindState> {
+        let lines = self.active_pane_lines()?;
+        Some(PaneFindState::search_lines(
+            query,
+            lines.iter().map(String::as_str),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::rust_2024::test]
+    fn pane_find_searches_and_steps_with_wrap() {
+        let lines = ["alpha beta", "gamma", "BETA alpha beta", "delta"];
+        let mut state = PaneFindState::search_lines("Beta", lines);
+        assert_eq!(state.matches.len(), 2);
+        assert_eq!(state.match_count(), 3);
+        assert_eq!(state.current_line(), Some(0));
+        assert_eq!(state.matches[0].ranges, [6..10]);
+        assert_eq!(state.matches[1].ranges, [0..4, 11..15]);
+
+        assert_eq!(state.step(true), Some(2));
+        assert_eq!(state.step(true), Some(0));
+        assert_eq!(state.step(false), Some(2));
+    }
+
+    #[core::prelude::rust_2024::test]
+    fn pane_find_handles_empty_or_unmatched_query() {
+        let lines = ["hello world"];
+        let empty = PaneFindState::search_lines("   ", lines);
+        assert!(empty.matches.is_empty());
+        assert_eq!(empty.current_line(), None);
+
+        let mut none = PaneFindState::search_lines("missing", lines);
+        assert!(none.matches.is_empty());
+        assert_eq!(none.step(true), None);
     }
 }
