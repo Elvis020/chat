@@ -105,44 +105,6 @@ pub fn toggle(
         .debug_selector(move || id.into())
 }
 
-/// A segment button inside a pill-track segmented control.
-pub fn segmented_toggle(
-    colors: Palette,
-    id: &'static str,
-    name: impl Into<Icon>,
-    tip: &'static str,
-    on: bool,
-) -> Stateful<Div> {
-    row()
-        .id(id)
-        .debug_selector(move || id.into())
-        .size(px(28.))
-        .flex_shrink_0()
-        .justify_center()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if on {
-            Hsla::from(rgb(colors.border)).opacity(0.8)
-        } else {
-            transparent_black()
-        })
-        .when(on, |s| s.bg(rgb(colors.selected)))
-        .text_color(rgb(if on { colors.blue } else { colors.muted }))
-        .cursor_pointer()
-        .tab_index(0)
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .when(!on, |s| {
-            s.hover(move |s| {
-                s.bg(Hsla::from(rgb(colors.hover)).opacity(0.75))
-                    .text_color(rgb(colors.text))
-            })
-        })
-        .focus(move |s| s.border_color(rgb(if on { colors.blue } else { colors.text })))
-        .active(|s| s.opacity(0.85))
-        .child(name.into().size(px(14.)))
-        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
-}
-
 /// Primary title/status bar icon button: a uniform 28px target with a 16px glyph.
 pub fn chrome_icon_button(
     colors: Palette,

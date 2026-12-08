@@ -1554,34 +1554,64 @@ impl Workspace {
             })
             .child(
                 row()
-                    .id("compact-and-continue-btn")
-                    .debug_selector(|| "compact-and-continue-btn".into())
                     .mt(px(8.))
-                    .justify_center()
                     .gap(px(6.))
-                    .h(px(26.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .bg(rgb(if highlight_compact { colors.blue_tint } else { colors.hover }))
-                    .border_1()
-                    .border_color(rgb(if highlight_compact { colors.blue } else { colors.border }))
-                    .text_size(px(crate::theme::scaled_ui(11.)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if highlight_compact { colors.blue } else { colors.text }))
-                    .hover(move |s| {
-                        if highlight_compact {
-                            s.opacity(0.9)
-                        } else {
-                            s.bg(rgb(colors.selected))
-                        }
-                    })
-                    .tooltip(|w, cx| {
-                        Tooltip::new("Compact this thread into a summary and continue in a fresh session")
-                            .build(w, cx)
-                    })
-                    .on_click(cx.listener(|s, _, window, cx| s.compact_and_continue(window, cx)))
-                    .child(icon(Glyph::Archive).size(px(12.)))
-                    .child("Compact & Continue"),
+                    .child(
+                        row()
+                            .id("compact-and-continue-btn")
+                            .debug_selector(|| "compact-and-continue-btn".into())
+                            .flex_1()
+                            .justify_center()
+                            .gap(px(6.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(if highlight_compact { colors.blue_tint } else { colors.hover }))
+                            .border_1()
+                            .border_color(rgb(if highlight_compact { colors.blue } else { colors.border }))
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if highlight_compact { colors.blue } else { colors.text }))
+                            .hover(move |s| {
+                                if highlight_compact {
+                                    s.opacity(0.9)
+                                } else {
+                                    s.bg(rgb(colors.selected))
+                                }
+                            })
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Compact this thread into a summary and continue in a fresh session")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|s, _, window, cx| s.compact_and_continue(window, cx)))
+                            .child(icon(Glyph::Archive).size(px(12.)))
+                            .child("Compact & Continue"),
+                    )
+                    .child(
+                        row()
+                            .id("handoff-with-note-btn")
+                            .debug_selector(|| "handoff-with-note-btn".into())
+                            .flex_1()
+                            .justify_center()
+                            .gap(px(6.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(colors.hover))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .hover(move |s| s.bg(rgb(colors.selected)))
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Have the current agent write a handoff note and continue in a fresh thread")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|s, _, window, cx| s.request_fresh_handoff(true, window, cx)))
+                            .child(icon(Glyph::Pencil).size(px(12.)))
+                            .child("Hand off with Note"),
+                    ),
             );
 
         // 2. Biggest Drains (top individual contributors)

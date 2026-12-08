@@ -6,6 +6,7 @@
 //! macOS only lets an app bundle post them, so a bare `cargo run` binary
 //! posts nothing.
 
+use crate::settings::{NotificationKind, NotificationSound};
 use futures::channel::mpsc::UnboundedReceiver;
 
 /// Start posting, asking the user's leave the first time. Gives the threads
@@ -18,34 +19,87 @@ pub fn init() -> Option<UnboundedReceiver<usize>> {
 }
 
 /// Post `body` under `title` for `thread`, replacing any it already has.
-pub fn post(thread: usize, title: &str, subtitle: &str, body: &str) {
+pub fn post(thread: usize, kind: NotificationKind, title: &str, subtitle: &str, body: &str) {
     #[cfg(all(target_os = "macos", not(test)))]
-    mac::post(thread, title, subtitle, body);
+    {
+        let _ = kind;
+        mac::post(thread, title, subtitle, body);
+    }
     #[cfg(test)]
-    test_log::record(thread, title, subtitle, body);
+    test_log::record(thread, kind, title, subtitle, body);
     #[cfg(all(not(target_os = "macos"), not(test)))]
-    let _ = (thread, title, subtitle, body);
+    let _ = (thread, kind, title, subtitle, body);
+}
+
+/// Play a discrete macOS system sound cue (`NSSound`), independent of whether
+/// the process is running inside a signed `.app` bundle.
+pub fn play_sound(sound: NotificationSound) {
+    let Some(name) = sound.system_name() else {
+        return;
+    };
+    #[cfg(all(target_os = "macos", not(test)))]
+    mac::play_sound(name);
+    #[cfg(test)]
+    {
+        let _ = name;
+        test_log::record_sound(sound);
+    }
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    let _ = name;
 }
 
 #[cfg(test)]
-pub fn take_posted_for_test() -> Vec<(usize, String, String, String)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostedNotification {
+    pub thread: usize,
+    pub kind: NotificationKind,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+}
+
+#[cfg(test)]
+pub fn take_posted_for_test() -> Vec<PostedNotification> {
     test_log::take()
 }
 
 #[cfg(test)]
+pub fn take_sounds_for_test() -> Vec<NotificationSound> {
+    test_log::take_sounds()
+}
+
+#[cfg(test)]
 mod test_log {
+    use super::{NotificationKind, NotificationSound, PostedNotification};
     use std::sync::Mutex;
 
-    static POSTED: Mutex<Vec<(usize, String, String, String)>> = Mutex::new(Vec::new());
+    static POSTED: Mutex<Vec<PostedNotification>> = Mutex::new(Vec::new());
+    static SOUNDS: Mutex<Vec<NotificationSound>> = Mutex::new(Vec::new());
 
-    pub fn record(thread: usize, title: &str, subtitle: &str, body: &str) {
+    pub fn record(thread: usize, kind: NotificationKind, title: &str, subtitle: &str, body: &str) {
         if let Ok(mut log) = POSTED.lock() {
-            log.push((thread, title.to_string(), subtitle.to_string(), body.to_string()));
+            log.push(PostedNotification {
+                thread,
+                kind,
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                body: body.to_string(),
+            });
         }
     }
 
-    pub fn take() -> Vec<(usize, String, String, String)> {
+    pub fn record_sound(sound: NotificationSound) {
+        if let Ok(mut log) = SOUNDS.lock() {
+            log.push(sound);
+        }
+    }
+
+    pub fn take() -> Vec<PostedNotification> {
         POSTED.lock().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default()
+    }
+
+    pub fn take_sounds() -> Vec<NotificationSound> {
+        SOUNDS.lock().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default()
     }
 }
 
@@ -78,6 +132,7 @@ pub fn excerpt(text: &str) -> String {
     out
 }
 
+#[cfg(all(target_os = "macos", not(test)))]
 fn identifier(thread: usize) -> String {
     format!("thread-{thread}")
 }
@@ -166,10 +221,29 @@ mod mac {
         decl.register()
     }
 
-    /// Chat in front still shows them, including for the active thread.
+    /// While Chat is active in front, in-app toast cards handle the live visual
+    /// popup, so keep the system delivery quiet in Notification Center (`LIST`)
+    /// without stacking a duplicate OS banner or double-playing sound.
     extern "C" fn will_present(_: &Object, _: Sel, _center: id, _notification: id, handler: id) {
         // SAFETY: the system passes a `void (^)(UNNotificationPresentationOptions)`.
-        unsafe { (*(handler as *mut Block<(usize,), ()>)).call((BANNER | LIST | SOUND,)) };
+        unsafe {
+            let active: BOOL = if let Some(app_class) = Class::get("NSApplication") {
+                let app: id = msg_send![app_class, sharedApplication];
+                if app != nil {
+                    msg_send![app, isActive]
+                } else {
+                    objc::runtime::NO
+                }
+            } else {
+                objc::runtime::NO
+            };
+            let opts = if active != objc::runtime::NO {
+                LIST
+            } else {
+                BANNER | LIST
+            };
+            (*(handler as *mut Block<(usize,), ()>)).call((opts,));
+        }
     }
 
     extern "C" fn did_receive(_: &Object, _: Sel, _center: id, response: id, handler: id) {
@@ -208,14 +282,29 @@ mod mac {
                 let _: () = msg_send![content, setSubtitle: string(subtitle)];
             }
             let _: () = msg_send![content, setBody: string(body)];
-            let sound: id = msg_send![objc::class!(UNNotificationSound), defaultSound];
-            let _: () = msg_send![content, setSound: sound];
             let ident = string(&super::identifier(thread));
             let _: () = msg_send![content, setThreadIdentifier: ident];
             let request: id = msg_send![objc::class!(UNNotificationRequest),
                 requestWithIdentifier: ident content: content trigger: nil];
             let _: () = msg_send![center, addNotificationRequest: request withCompletionHandler: nil];
             let _: () = msg_send![content, release];
+            pool.drain();
+        }
+    }
+
+    pub fn play_sound(name: &str) {
+        let Some(sound_class) = Class::get("NSSound") else {
+            return;
+        };
+        // SAFETY: `+[NSSound soundNamed:]` resolves and caches standard system
+        // sounds from `/System/Library/Sounds`; `stop` then `play` restarts cleanly.
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let sound: id = msg_send![sound_class, soundNamed: string(name)];
+            if sound != nil {
+                let _: () = msg_send![sound, stop];
+                let _: BOOL = msg_send![sound, play];
+            }
             pool.drain();
         }
     }
@@ -242,5 +331,19 @@ mod tests {
         let long = "word ".repeat(100);
         let cut = excerpt(&long);
         assert!(cut.ends_with('…') && cut.chars().count() <= 180);
+    }
+
+    #[test]
+    fn sound_presets_map_to_macos_system_sounds() {
+        assert_eq!(NotificationSound::None.system_name(), None);
+        for sound in NotificationSound::ALL {
+            if sound != NotificationSound::None {
+                let name = sound.system_name().expect("non-muted sound must map to NSSound");
+                assert!(!name.is_empty());
+            }
+        }
+        assert_eq!(NotificationKind::Done.default_sound(), NotificationSound::Glass);
+        assert_eq!(NotificationKind::Attention.default_sound(), NotificationSound::Ping);
+        assert_eq!(NotificationKind::Error.default_sound(), NotificationSound::Basso);
     }
 }

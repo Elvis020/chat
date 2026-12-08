@@ -6,8 +6,8 @@ use super::*;
 use crate::{
     menu::{Entry as MenuEntry, Item},
     motion::{self, Surface},
-    settings::{AgentSpec, ThemePreset},
-    theme::{DEFAULT_MONO, SYSTEM_UI},
+    settings::{AgentSpec, NotificationKind, NotificationSound, ThemePreset},
+    theme::SYSTEM_UI,
 };
 use gpui_component::{
     Disableable, IconName, Sizable,
@@ -160,10 +160,20 @@ fn card_section_header(colors: Palette, title: &str) -> Div {
 
 /// A font picker's face: the family's name, set in that family.
 fn picker(colors: Palette, id: &'static str, family: SharedString, label: SharedString) -> Stateful<Div> {
+    picker_sized(colors, id, CONTROL, family, label)
+}
+
+fn picker_sized(
+    colors: Palette,
+    id: &'static str,
+    width: f32,
+    family: SharedString,
+    label: SharedString,
+) -> Stateful<Div> {
     row()
         .id(id)
         .h(px(28.))
-        .w(px(CONTROL))
+        .w(px(width))
         .pl(px(10.))
         .pr(px(8.))
         .gap_2()
@@ -1521,17 +1531,193 @@ impl Workspace {
 
     fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.notifications = (!on).then_some(false);
+        if !on {
+            self.toasts.clear();
+        }
         let _ = self.settings.save();
         cx.notify();
     }
 
     fn notifications_switch(&self, cx: &mut Context<Self>) -> Div {
         let this = cx.weak_entity();
-        let on = self.settings.notifications != Some(false);
+        let on = self.settings.notifications_enabled();
         row().child(Switch::new("notifications").checked(on).on_click(move |on, _, cx| {
             let on = *on;
             let _ = this.update(cx, |s, cx| s.set_notifications(on, cx));
         }))
+    }
+
+    fn set_notification_category(&mut self, kind: NotificationKind, on: bool, cx: &mut Context<Self>) {
+        self.settings.set_category_flag(kind, on);
+        if !on {
+            self.toasts.retain(|t| t.kind != kind);
+        }
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn set_notification_sound(
+        &mut self,
+        kind: NotificationKind,
+        sound: NotificationSound,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.set_sound_for(kind, sound);
+        let _ = self.settings.save();
+        crate::notify::play_sound(sound);
+        cx.notify();
+    }
+
+    fn set_sound_when_focused(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.sound_when_focused = (!on).then_some(false);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn sound_when_focused_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        let master = self.settings.notifications_enabled();
+        let on = self.settings.sound_when_focused_enabled();
+        row().child(
+            Switch::new("sound-when-focused")
+                .checked(on)
+                .disabled(!master)
+                .on_click(move |on, _, cx| {
+                    let on = *on;
+                    let _ = this.update(cx, |s, cx| s.set_sound_when_focused(on, cx));
+                }),
+        )
+    }
+
+    fn notification_category_control(&self, kind: NotificationKind, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let master = self.settings.notifications_enabled();
+        let cat_on = self.settings.category_flag(kind);
+        let active = master && cat_on;
+        let sound = self.settings.sound_for(kind);
+        let can_preview = active && sound != NotificationSound::None;
+        let (anchor, button_id, preview_id, switch_id) = match kind {
+            NotificationKind::Done => (
+                "pref-sound-done",
+                "pref-sound-done-button",
+                "pref-sound-done-preview",
+                "notify-done",
+            ),
+            NotificationKind::Attention => (
+                "pref-sound-attention",
+                "pref-sound-attention-button",
+                "pref-sound-attention-preview",
+                "notify-attention",
+            ),
+            NotificationKind::Error => (
+                "pref-sound-error",
+                "pref-sound-error-button",
+                "pref-sound-error-preview",
+                "notify-errors",
+            ),
+        };
+        let sound_picker = if active {
+            self.popover_trigger(
+                anchor,
+                picker_sized(
+                    colors,
+                    button_id,
+                    128.,
+                    crate::theme::ui_font(),
+                    sound.label().into(),
+                ),
+                Corner::TopRight,
+                190.,
+                None,
+                move |s, weak, _| {
+                    let current = s.settings.sound_for(kind);
+                    let default_sound = kind.default_sound();
+                    NotificationSound::ALL
+                        .iter()
+                        .map(|&choice| {
+                            let weak = weak.clone();
+                            let label = if choice == default_sound {
+                                format!("{} (Default)", choice.label())
+                            } else {
+                                choice.label().to_string()
+                            };
+                            MenuEntry::Item(
+                                Item::new(label)
+                                    .checked(current == choice)
+                                    .on_click(move |_, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.set_notification_sound(kind, choice, cx)
+                                        });
+                                    }),
+                            )
+                        })
+                        .collect()
+                },
+                cx,
+            )
+            .into_any_element()
+        } else {
+            row()
+                .id(button_id)
+                .h(px(28.))
+                .w(px(128.))
+                .pl(px(10.))
+                .pr(px(8.))
+                .gap_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(colors.border))
+                .opacity(0.45)
+                .child(one_line(sound.label(), 18.).flex_1().min_w_0())
+                .child(
+                    icon(IconName::ChevronsUpDown)
+                        .size(px(13.))
+                        .text_color(rgb(colors.muted)),
+                )
+                .into_any_element()
+        };
+
+        let this = cx.weak_entity();
+        row()
+            .w(px(CONTROL))
+            .justify_end()
+            .gap(px(6.))
+            .child(
+                row()
+                    .id(preview_id)
+                    .debug_selector(move || preview_id.into())
+                    .size(px(28.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .when(can_preview, |s| {
+                        s.cursor_pointer()
+                            .text_color(rgb(colors.muted))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("Preview sound").build(w, cx)
+                            })
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                crate::notify::play_sound(sound);
+                            }))
+                    })
+                    .when(!can_preview, |s| {
+                        s.opacity(0.35).text_color(rgb(colors.quiet))
+                    })
+                    .child(icon(crate::icons::Glyph::Play).size(px(11.))),
+            )
+            .child(sound_picker)
+            .child(
+                Switch::new(switch_id)
+                    .checked(cat_on)
+                    .disabled(!master)
+                    .on_click(move |on, _, cx| {
+                        let on = *on;
+                        let _ = this.update(cx, |s, cx| s.set_notification_category(kind, on, cx));
+                    }),
+            )
     }
 
     pub(super) fn set_missions(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1594,7 +1780,7 @@ impl Workspace {
     }
 
     fn auto_handoff_tokens_picker(&self, cx: &mut Context<Self>) -> Div {
-        const CAPS: &[u64] = &[100_000, 150_000, 200_000, 250_000, 350_000, 500_000];
+        const CAPS: &[u64] = &[150_000, 200_000, 250_000, 350_000, 500_000, 750_000];
         let colors = palette(cx);
         let current = self.settings.effective_auto_handoff_tokens();
         let label = Self::format_token_cap(current);
@@ -1897,9 +2083,40 @@ impl Workspace {
             row(
                 Chat,
                 "Notifications",
-                "Notify when a thread needs you",
-                "A system notification when a turn finishes or the agent needs permission or clarification. Click one to open the thread.",
+                "Notifications",
+                "Alert you when background turns finish, need permission or answers, or fail. Click any banner or toast to open the thread.",
                 self.notifications_switch(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Notifications",
+                "Turn finished",
+                "Notify and play a chime when an agent completes a turn.",
+                self.notification_category_control(NotificationKind::Done, cx)
+                    .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Notifications",
+                "Needs attention",
+                "Notify and play an alert when an agent pauses on a permission prompt or asks a question.",
+                self.notification_category_control(NotificationKind::Attention, cx)
+                    .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Notifications",
+                "Errors",
+                "Notify and play an alert when a turn fails or an agent disconnects mid-turn.",
+                self.notification_category_control(NotificationKind::Error, cx)
+                    .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Notifications",
+                "Play sounds on active thread",
+                "Still play the category sound when the thread is open in front of you, while suppressing duplicate banners and toasts.",
+                self.sound_when_focused_switch(cx).into_any_element(),
             ),
             row(
                 Chat,

@@ -91,6 +91,8 @@ enum Target {
     PStack(PStackPhase),
     /// Start a fresh thread seeded with a compact digest of the current thread.
     CompactAndContinue,
+    /// Have the current agent write a handoff note, then continue in a fresh thread.
+    HandoffWithNote,
     /// Start a fresh thread to generate initial `.codebase-indexer/docs/` files.
     IndexCodebase,
     /// Start a fresh thread to incrementally update `.codebase-indexer/docs/`.
@@ -226,6 +228,13 @@ fn commands() -> Vec<Item> {
         name: "Compact & Continue".into(),
         detail: "Start a fresh thread with a compact digest of the current thread".into(),
         target: Target::CompactAndContinue,
+        section: "Commands",
+    });
+    items.push(Item {
+        icon: Glyph::Pencil.into(),
+        name: "Hand off with a Note".into(),
+        detail: "Have the current agent write a handoff note and continue in a fresh thread".into(),
+        target: Target::HandoffWithNote,
         section: "Commands",
     });
     items.push(Item {
@@ -539,6 +548,7 @@ impl Workspace {
             Target::Command(action) => window.dispatch_action(action, cx),
             Target::PStack(phase) => self.start_pstack_phase(phase, window, cx),
             Target::CompactAndContinue => self.compact_and_continue(window, cx),
+            Target::HandoffWithNote => self.request_fresh_handoff(true, window, cx),
             Target::IndexCodebase => self.index_codebase(window, cx),
             Target::UpdateCodebaseIndex => self.update_codebase_index(window, cx),
             Target::UpdateCodebaseIndexInCurrentSession => {
@@ -865,6 +875,13 @@ mod tests {
             "Start a fresh thread with a compact digest of the current thread"
         );
         assert_eq!(compact.section, "Commands");
+
+        let note = items
+            .iter()
+            .find(|item| matches!(item.target, super::Target::HandoffWithNote))
+            .expect("missing Hand off with a Note launcher item");
+        assert_eq!(note.name, "Hand off with a Note");
+        assert_eq!(note.section, "Commands");
     }
 
     #[test]

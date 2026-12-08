@@ -241,11 +241,6 @@ impl Server {
         })
     }
 
-    /// Diagnostics last published for `uri`.
-    pub fn diagnostics_for_uri(&self, uri: &Uri) -> &[Diagnostic] {
-        self.diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[])
-    }
-
     /// Diagnostics last published for `path`.
     pub fn diagnostics_for_path(&self, path: &Path) -> &[Diagnostic] {
         if let Some(uri) = registry::uri(path)

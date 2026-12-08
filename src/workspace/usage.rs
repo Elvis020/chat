@@ -19,14 +19,29 @@ const WEEK: i64 = 7 * 24 * 3600;
 const FIVE_HOURS: i64 = 5 * 3600;
 /// How often the open widget redraws, so the hands and the bar's "now" keep up.
 const TICK: Duration = Duration::from_secs(30);
+/// Minimum age before background triggers (window focus, poll, open tick) re-fetch quota.
+const STALE_SECS: i64 = 60;
+/// Periodic background quota refresh interval while the workspace is open.
+const POLL: Duration = Duration::from_secs(120);
 
 /// The last successful Gemini reading and the state of its latest refresh.
 pub(super) struct AntigravityUsage {
     pub(super) spec: AgentSpec,
     pub(super) group: Option<crate::agent::antigravity_usage::Group>,
     pub(super) fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) attempted_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(super) error: Option<String>,
     pub(super) refreshing: bool,
+}
+
+impl AntigravityUsage {
+    pub(super) fn is_stale(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        if self.refreshing {
+            return false;
+        }
+        let last = self.attempted_at.or(self.fetched_at);
+        last.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= STALE_SECS)
+    }
 }
 
 impl Workspace {
@@ -42,7 +57,13 @@ impl Workspace {
         self.usage_tick = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |workspace, cx| {
+                        workspace.refresh_stale_antigravity_usage(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -65,7 +86,7 @@ impl Workspace {
         }
     }
 
-    /// Share one background request per agent between opening the popover and clicking Refresh.
+    /// Share one background request per agent across automatic and manual refreshes.
     pub(super) fn refresh_antigravity_usage(&mut self, cx: &mut Context<Self>) {
         let Some(spec) = self
             .current_thread()
@@ -75,6 +96,44 @@ impl Workspace {
         else {
             return;
         };
+        self.refresh_antigravity_usage_for(spec, cx);
+    }
+
+    /// Refresh the active Gemini agent's quota when missing or older than `STALE_SECS`.
+    pub(super) fn refresh_stale_antigravity_usage(&mut self, cx: &mut Context<Self>) {
+        if !self.current_agent_is_antigravity() {
+            return;
+        }
+        let now = chrono::Utc::now();
+        if self.antigravity_snapshot().is_none_or(|s| s.is_stale(now)) {
+            self.refresh_antigravity_usage(cx);
+        }
+    }
+
+    fn ensure_antigravity_usage_poll(&mut self, cx: &mut Context<Self>) {
+        if self.antigravity_usage_poll.is_some() {
+            return;
+        }
+        self.antigravity_usage_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                if this
+                    .update(cx, |workspace, cx| {
+                        workspace.refresh_stale_antigravity_usage(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(super) fn refresh_antigravity_usage_for(&mut self, spec: AgentSpec, cx: &mut Context<Self>) {
+        if !spec.uses_antigravity_adapter() {
+            return;
+        }
+        self.ensure_antigravity_usage_poll(cx);
 
         let snapshot = match self
             .antigravity_usage
@@ -88,6 +147,7 @@ impl Workspace {
                     spec: spec.clone(),
                     group: None,
                     fetched_at: None,
+                    attempted_at: None,
                     error: None,
                     refreshing: false,
                 });
@@ -115,11 +175,13 @@ impl Workspace {
                 else {
                     return;
                 };
+                let finished_at = chrono::Utc::now();
                 snapshot.refreshing = false;
+                snapshot.attempted_at = Some(finished_at);
                 match report {
                     Ok(group) => {
                         snapshot.group = Some(group);
-                        snapshot.fetched_at = Some(chrono::Utc::now());
+                        snapshot.fetched_at = Some(finished_at);
                         snapshot.error = None;
                     }
                     Err(error) => snapshot.error = Some(error),
@@ -580,5 +642,37 @@ mod tests {
         assert!(t0.abs() < 1e-4 && (t1 - 99f32.sqrt()).abs() < 1e-4);
         // Below the centre it misses.
         assert!(clip_to_sector((0., 1.), (1., 0.), 10., a0, a1).is_none());
+    }
+
+    #[test]
+    fn antigravity_usage_staleness_respects_inflight_and_backoff_window() {
+        use super::{AntigravityUsage, STALE_SECS};
+        use crate::agent::AgentSpec;
+
+        let spec = AgentSpec {
+            name: "Antigravity".into(),
+            command: "agy".into(),
+            args: vec!["acp".into()],
+        };
+        let now = chrono::Utc::now();
+        let mut usage = AntigravityUsage {
+            spec,
+            group: None,
+            fetched_at: None,
+            attempted_at: None,
+            error: None,
+            refreshing: false,
+        };
+        assert!(usage.is_stale(now), "never-fetched snapshot is stale");
+
+        usage.refreshing = true;
+        assert!(!usage.is_stale(now), "in-flight refresh is not stale");
+
+        usage.refreshing = false;
+        usage.attempted_at = Some(now - chrono::Duration::seconds(STALE_SECS - 1));
+        assert!(!usage.is_stale(now), "recent attempt within cooldown is not stale");
+
+        usage.attempted_at = Some(now - chrono::Duration::seconds(STALE_SECS));
+        assert!(usage.is_stale(now), "snapshot at or past STALE_SECS becomes stale");
     }
 }

@@ -68,6 +68,114 @@ impl ThemePreset {
     }
 }
 
+/// Which kind of thread event raised an alert, matching OpenCode's three channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    /// A turn completed cleanly.
+    Done,
+    /// The agent is blocked waiting on permission approval or a question.
+    Attention,
+    /// A turn failed or the agent disconnected mid-turn.
+    Error,
+}
+
+impl NotificationKind {
+    #[cfg(test)]
+    pub const ALL: [Self; 3] = [Self::Done, Self::Attention, Self::Error];
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Done => "Done",
+            Self::Attention => "Needs you",
+            Self::Error => "Failed",
+        }
+    }
+
+    pub const fn default_sound(self) -> NotificationSound {
+        match self {
+            Self::Done => NotificationSound::Glass,
+            Self::Attention => NotificationSound::Ping,
+            Self::Error => NotificationSound::Basso,
+        }
+    }
+}
+
+/// System audio cue played for a notification category (`None` mutes that category's audio).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSound {
+    None,
+    #[default]
+    Glass,
+    Ping,
+    Basso,
+    Hero,
+    Pop,
+    Tink,
+    Purr,
+    Sosumi,
+    Submarine,
+    Bottle,
+    Funk,
+    Morse,
+}
+
+impl NotificationSound {
+    pub const ALL: [Self; 13] = [
+        Self::None,
+        Self::Glass,
+        Self::Ping,
+        Self::Basso,
+        Self::Hero,
+        Self::Pop,
+        Self::Tink,
+        Self::Purr,
+        Self::Sosumi,
+        Self::Submarine,
+        Self::Bottle,
+        Self::Funk,
+        Self::Morse,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Muted",
+            Self::Glass => "Glass",
+            Self::Ping => "Ping",
+            Self::Basso => "Basso",
+            Self::Hero => "Hero",
+            Self::Pop => "Pop",
+            Self::Tink => "Tink",
+            Self::Purr => "Purr",
+            Self::Sosumi => "Sosumi",
+            Self::Submarine => "Submarine",
+            Self::Bottle => "Bottle",
+            Self::Funk => "Funk",
+            Self::Morse => "Morse",
+        }
+    }
+
+    /// Name recognized by macOS `+[NSSound soundNamed:]` under `/System/Library/Sounds`.
+    pub const fn system_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Glass => Some("Glass"),
+            Self::Ping => Some("Ping"),
+            Self::Basso => Some("Basso"),
+            Self::Hero => Some("Hero"),
+            Self::Pop => Some("Pop"),
+            Self::Tink => Some("Tink"),
+            Self::Purr => Some("Purr"),
+            Self::Sosumi => Some("Sosumi"),
+            Self::Submarine => Some("Submarine"),
+            Self::Bottle => Some("Bottle"),
+            Self::Funk => Some("Funk"),
+            Self::Morse => Some("Morse"),
+        }
+    }
+}
+
 /// Preset skill filter profiles that trim a project's catalog to relevant skills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkillProfile {
@@ -237,9 +345,29 @@ pub struct Settings {
     pub activity: ActivityMode,
     /// What orders the thread list.
     pub thread_sort: ThreadSort,
-    /// Whether threads that finish or need an answer out of sight post a
-    /// system notification; unset means they do.
+    /// Master switch for notifications and notification chimes; unset means enabled.
     pub notifications: Option<bool>,
+    /// Notify when an agent finishes a turn (`Done`); unset means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_done: Option<bool>,
+    /// Notify when an agent needs permission or asks a question (`Attention`); unset means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_attention: Option<bool>,
+    /// Notify when a turn fails (`Error`); unset means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_errors: Option<bool>,
+    /// Sound cue when a turn finishes; unset means `Glass`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_done: Option<NotificationSound>,
+    /// Sound cue when a thread needs permission or clarification; unset means `Ping`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_attention: Option<NotificationSound>,
+    /// Sound cue when a turn fails; unset means `Basso`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_errors: Option<NotificationSound>,
+    /// Whether event chimes still play when the thread is already open and focused; unset means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_when_focused: Option<bool>,
     /// Columns per tab stop in code views; unset means the default (4).
     pub tab_width: Option<usize>,
     /// Whether code views draw indent guides; unset means they do.
@@ -312,6 +440,13 @@ impl Default for Settings {
             activity: ActivityMode::default(),
             thread_sort: ThreadSort::default(),
             notifications: None,
+            notify_done: None,
+            notify_attention: None,
+            notify_errors: None,
+            sound_done: None,
+            sound_attention: None,
+            sound_errors: None,
+            sound_when_focused: None,
             tab_width: None,
             indent_guides: None,
             commit_box_height: None,
@@ -334,8 +469,10 @@ impl Default for Settings {
 
 /// The commit box can't be dragged shorter than this.
 pub const COMMIT_BOX_MIN: f32 = 96.;
-/// Default token cap for the context kill switch and auto-handoff.
-pub const DEFAULT_AUTO_HANDOFF_TOKENS: u64 = 250_000;
+/// Default token cap for the context kill switch and auto-handoff. Smaller
+/// windows still hand off at 75% of `window_size`, while 1.0M-window models
+/// use up to 750K tokens before compacting into a fresh thread.
+pub const DEFAULT_AUTO_HANDOFF_TOKENS: u64 = 750_000;
 
 /// Where settings live; `CHAT_CONFIG_DIR` overrides it, for trying things out.
 pub fn dir() -> Option<PathBuf> {
@@ -351,6 +488,59 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Master notification switch.
+    pub fn notifications_enabled(&self) -> bool {
+        self.notifications != Some(false)
+    }
+
+    /// Whether a specific notification category is active (respecting the master switch).
+    pub fn notification_category_enabled(&self, kind: NotificationKind) -> bool {
+        self.notifications_enabled() && self.category_flag(kind)
+    }
+
+    /// The stored per-category toggle independent of the master switch.
+    pub fn category_flag(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::Done => self.notify_done != Some(false),
+            NotificationKind::Attention => self.notify_attention != Some(false),
+            NotificationKind::Error => self.notify_errors != Some(false),
+        }
+    }
+
+    pub fn set_category_flag(&mut self, kind: NotificationKind, on: bool) {
+        let stored = (!on).then_some(false);
+        match kind {
+            NotificationKind::Done => self.notify_done = stored,
+            NotificationKind::Attention => self.notify_attention = stored,
+            NotificationKind::Error => self.notify_errors = stored,
+        }
+    }
+
+    /// Configured sound cue for `kind`, falling back to the category's default chime.
+    pub fn sound_for(&self, kind: NotificationKind) -> NotificationSound {
+        match kind {
+            NotificationKind::Done => self.sound_done.unwrap_or_else(|| kind.default_sound()),
+            NotificationKind::Attention => {
+                self.sound_attention.unwrap_or_else(|| kind.default_sound())
+            }
+            NotificationKind::Error => self.sound_errors.unwrap_or_else(|| kind.default_sound()),
+        }
+    }
+
+    pub fn set_sound_for(&mut self, kind: NotificationKind, sound: NotificationSound) {
+        let stored = (sound != kind.default_sound()).then_some(sound);
+        match kind {
+            NotificationKind::Done => self.sound_done = stored,
+            NotificationKind::Attention => self.sound_attention = stored,
+            NotificationKind::Error => self.sound_errors = stored,
+        }
+    }
+
+    /// Whether chimes play even when the active thread is already visible on screen.
+    pub fn sound_when_focused_enabled(&self) -> bool {
+        self.sound_when_focused != Some(false)
+    }
+
     /// Whether the native Rust codebase indexer and session guidance are enabled.
     pub fn codebase_indexer_enabled(&self) -> bool {
         self.codebase_indexer != Some(false)
@@ -732,9 +922,10 @@ mod tests {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.auto_handoff_enabled());
         assert_eq!(old.effective_auto_handoff_tokens(), DEFAULT_AUTO_HANDOFF_TOKENS);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 1_048_576), 750_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 200_000), 150_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 0), 750_000);
         assert_eq!(Settings::context_handoff_limit(250_000, 1_000_000), 250_000);
-        assert_eq!(Settings::context_handoff_limit(250_000, 200_000), 150_000);
-        assert_eq!(Settings::context_handoff_limit(250_000, 0), 250_000);
 
         let disabled = Settings {
             auto_handoff: Some(false),
@@ -760,5 +951,40 @@ mod tests {
             !SkillProfile::Minimal.matches("unrelated-skill", "codebase-indexer"),
             "Minimal should still gate by skill name"
         );
+    }
+
+    #[test]
+    fn notification_categories_and_sounds_default_and_round_trip() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.notifications_enabled());
+        for kind in NotificationKind::ALL {
+            assert!(old.notification_category_enabled(kind));
+            assert!(old.category_flag(kind));
+            assert_eq!(old.sound_for(kind), kind.default_sound());
+        }
+        assert!(old.sound_when_focused_enabled());
+
+        let mut custom = Settings::default();
+        custom.set_category_flag(NotificationKind::Done, false);
+        custom.set_sound_for(NotificationKind::Attention, NotificationSound::Sosumi);
+        custom.set_sound_for(NotificationKind::Error, NotificationSound::None);
+        custom.sound_when_focused = Some(false);
+
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert!(!restored.notification_category_enabled(NotificationKind::Done));
+        assert!(restored.notification_category_enabled(NotificationKind::Attention));
+        assert!(restored.notification_category_enabled(NotificationKind::Error));
+        assert_eq!(restored.sound_for(NotificationKind::Done), NotificationSound::Glass);
+        assert_eq!(restored.sound_for(NotificationKind::Attention), NotificationSound::Sosumi);
+        assert_eq!(restored.sound_for(NotificationKind::Error), NotificationSound::None);
+        assert!(!restored.sound_when_focused_enabled());
+
+        let mut muted_master = restored.clone();
+        muted_master.notifications = Some(false);
+        for kind in NotificationKind::ALL {
+            assert!(!muted_master.notification_category_enabled(kind));
+        }
+        assert!(muted_master.category_flag(NotificationKind::Attention));
     }
 }

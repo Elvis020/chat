@@ -630,19 +630,6 @@ impl super::Workspace {
         self.prototypes.views[&tab_id].clone().into_any_element()
     }
 
-    /// Open a localhost dev server preview tab when `url` is a local loopback origin.
-    pub(super) fn open_dev_preview(&mut self, url: String, cx: &mut Context<Self>) {
-        if !is_allowed_localhost_url(&url) {
-            return;
-        }
-        self.open(super::TabKind::Prototype(PathBuf::from(url)), cx);
-        if let Some(tab) = self.tabs.get(self.active)
-            && let Some(view) = self.prototypes.views.get(&tab.id)
-        {
-            view.read(cx).reload(cx);
-        }
-    }
-
     /// Reload any open canvas prototype views whose `.chat/canvases/<name>/` files changed.
     pub(super) fn reload_changed_canvases(&mut self, cx: &mut Context<Self>) {
         let views: Vec<Entity<PrototypeView>> = self.prototypes.views.values().cloned().collect();

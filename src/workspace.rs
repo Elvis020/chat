@@ -13,6 +13,7 @@ mod md;
 mod media;
 mod mentions;
 mod missions;
+mod notifications;
 mod panes;
 mod points;
 mod prototype;
@@ -346,6 +347,13 @@ pub struct Workspace {
     /// Project folders currently animating shut `(motion, generation)`.
     closing_projects: HashMap<usize, (MotionAction, u64)>,
     folder_exit_generation: u64,
+    /// Projects whose nested thread list is expanded past the initial 5-thread cap.
+    expanded_project_threads: HashSet<usize>,
+    /// Active open animations for `Show more` per project index.
+    project_threads_motions: HashMap<usize, MotionAction>,
+    /// Projects whose extra threads are currently animating shut `(motion, generation)`.
+    closing_project_threads: HashMap<usize, (MotionAction, u64)>,
+    project_threads_exit_generation: u64,
     /// Last painted window bounds of each visible project row or collapsed folder icon.
     project_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// Project index currently open in the collapsed folder strip flyout, and whether pinned by click.
@@ -509,16 +517,15 @@ pub struct Workspace {
     queue_edit: Option<(usize, u64, Entity<InputState>)>,
     /// Pointer-opened activity runs get a one-shot reveal; keyboard disclosure is instant.
     summary_detail_motion: HashMap<(usize, usize), MotionAction>,
-    /// The last thought line shown in each collapsed thought block. Entries are
-    /// created only after hovering, so a growing block otherwise follows its
-    /// newest line automatically.
-    thought_selection: HashMap<(usize, usize), usize>,
     /// Per-turn git tree checkpoints keyed by `(thread_id, block_idx)`.
     turn_checkpoints: HashMap<(usize, usize), String>,
     /// Active in-pane find state for `File`, `Diff`, and `GitDiff` tabs.
     pane_find: Option<find::PaneFindState>,
     /// Threads with a running agent, least recently shown first.
     live: Vec<usize>,
+    /// Live in-app notification toast cards for background threads.
+    toasts: Vec<notifications::InAppToast>,
+    next_toast_seq: u64,
     /// A save is already scheduled.
     saving: bool,
     /// Where threads are saved; `None` when the database couldn't be opened,
@@ -569,8 +576,10 @@ pub struct Workspace {
     usage_tick: Option<Task<()>>,
     /// Whether the current usage widget was opened by the pointer.
     usage_motion: Option<MotionAction>,
-    /// Antigravity account snapshots from opening the popover or clicking Refresh.
+    /// Antigravity account snapshots refreshed on boot, turn end, focus, poll, or manual refresh.
     antigravity_usage: Vec<usage::AntigravityUsage>,
+    /// Periodic background task keeping the closed footer's Gemini quota current.
+    antigravity_usage_poll: Option<Task<()>>,
     /// The dashboard, while it shows in place of the threads and tabs.
     dashboard: Option<dashboard::Dashboard>,
     /// Where the effort slider's track was last painted, to map the pointer to a step.
@@ -787,6 +796,10 @@ impl Workspace {
             folder_motions: HashMap::new(),
             closing_projects: HashMap::new(),
             folder_exit_generation: 0,
+            expanded_project_threads: HashSet::new(),
+            project_threads_motions: HashMap::new(),
+            closing_project_threads: HashMap::new(),
+            project_threads_exit_generation: 0,
             project_bounds: Rc::new(RefCell::new(HashMap::new())),
             rail_flyout: None,
             rail_flyout_hovered: false,
@@ -887,7 +900,6 @@ impl Workspace {
             open_handoffs: HashSet::new(),
             queue_edit: None,
             summary_detail_motion: HashMap::new(),
-            thought_selection: HashMap::new(),
             live: Vec::new(),
             saving: false,
             git_snapshots: HashMap::new(),
@@ -918,6 +930,7 @@ impl Workspace {
             usage_tick: None,
             usage_motion: None,
             antigravity_usage: Vec::new(),
+            antigravity_usage_poll: None,
             dashboard: None,
             effort_track: Rc::default(),
             effort_dragging: false,
@@ -953,6 +966,8 @@ impl Workspace {
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
             mission_ui: missions::MissionUi::new(cx),
+            toasts: Vec::new(),
+            next_toast_seq: 0,
             remote: remote::RemoteState::new(),
             store,
             _quit: None,
@@ -1018,17 +1033,11 @@ impl Workspace {
             s.window_active = window.is_window_active();
             if s.window_active {
                 s.refresh_agent_auth();
+                s.refresh_stale_antigravity_usage(cx);
             }
             // Coming back to the window is seeing the thread on show.
-            if s.window_active && let Some(t) = s.current_thread_mut() {
-                crate::notify::withdraw(t.id);
-                if t.unread {
-                    t.unread = false;
-                    s.save_soon(cx);
-                    cx.notify();
-                }
-            }
             if s.window_active {
+                s.reconcile_visible_thread_seen(cx);
                 cx.notify();
             }
         })
@@ -1350,6 +1359,45 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn toggle_project_threads(&mut self, proj_idx: usize, cx: &mut Context<Self>) {
+        if self.expanded_project_threads.remove(&proj_idx) {
+            if !crate::motion::reduced() {
+                self.project_threads_exit_generation =
+                    self.project_threads_exit_generation.wrapping_add(1);
+                let generation = self.project_threads_exit_generation;
+                let action = self.next_motion_action();
+                self.closing_project_threads
+                    .insert(proj_idx, (action, generation));
+                let weak = cx.weak_entity();
+                let dur = crate::motion::Surface::Accordion.duration(false)
+                    + Duration::from_millis(20);
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(dur).await;
+                    let _ = weak.update(cx, |s, cx| {
+                        if s.closing_project_threads
+                            .get(&proj_idx)
+                            .is_some_and(|&(_, g)| g == generation)
+                        {
+                            s.closing_project_threads.remove(&proj_idx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                self.closing_project_threads.remove(&proj_idx);
+            }
+        } else {
+            self.closing_project_threads.remove(&proj_idx);
+            self.expanded_project_threads.insert(proj_idx);
+            if !crate::motion::reduced() {
+                let action = self.next_motion_action();
+                self.project_threads_motions.insert(proj_idx, action);
+            }
+        }
+        cx.notify();
+    }
+
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
         self.rail_flyout = None;
@@ -1391,6 +1439,9 @@ impl Workspace {
         if let Some(t) = self.current_thread_mut() {
             t.unread = false;
             crate::notify::withdraw(t.id);
+        }
+        if let Some(id) = self.current_thread().map(|t| t.id) {
+            self.dismiss_toast_silent(id);
         }
         if let Some(t) = self.current_thread() {
             let id = t.id;
@@ -1446,13 +1497,20 @@ impl Workspace {
     }
 
     fn build_handoff_digest(&self, thread: &Thread) -> String {
+        self.build_fresh_handoff_brief(self.project, thread, None)
+    }
+
+    fn build_fresh_handoff_brief(&self, project: usize, thread: &Thread, note: Option<&str>) -> String {
         let agent_name = self
             .settings
             .agents
             .get(thread.agent)
             .map_or("Agent", |spec| spec.name.as_str());
-        let mut digest = thread.compact_digest(agent_name);
-        if let Some(root) = self.current_project().path.as_deref()
+        let mut digest = match note {
+            Some(note) => thread.fresh_note_brief(note, agent_name),
+            None => thread.compact_digest(agent_name),
+        };
+        if let Some(root) = self.projects.get(project).and_then(|p| p.path.as_deref())
             && crate::codebase_index::session_guidance_for_project(root).is_none()
         {
             let pack = crate::context_pack::cached_context_pack(root);
@@ -1517,23 +1575,159 @@ impl Workspace {
     /// Start a fresh thread seeded with a compact digest of the current thread
     /// so follow-up work drops stale context window overhead.
     pub(super) fn compact_and_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_fresh_handoff(false, window, cx);
+    }
+
+    /// Hand off the current thread into a fresh thread anytime (before the
+    /// context limit is reached), optionally asking the current agent to write
+    /// a handoff note first.
+    pub(super) fn request_fresh_handoff(
+        &mut self,
+        note: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_id = self.current_thread().map(|t| t.id);
+        self.request_fresh_handoff_with(note, cx);
+        if self.current_thread().map(|t| t.id) != prev_id {
+            self.activate_pending_draft(window, cx);
+        }
+    }
+
+    pub(super) fn request_fresh_handoff_with(&mut self, note: bool, cx: &mut Context<Self>) {
+        self.refresh_agent_auth();
         let Some(thread) = self.current_thread() else {
             return;
         };
-        if thread.blocks.is_empty() || thread.unloaded || !thread.can_hand_off() {
+        if thread.blocks.is_empty() || thread.unloaded {
             return;
         }
-        let digest = self.build_handoff_digest(thread);
-        self.start_thread(cx);
-        self.focus_draft = true;
-        self.restore_draft = false;
-        if let Some(fresh_id) = self.current_thread().map(|t| t.id) {
-            self.pending_handoff_seed = Some((fresh_id, digest));
+        let agent = thread.agent;
+        if note && self.agent_auth(agent) == agent::AuthStatus::SignedOut {
+            return;
         }
-        self.composer.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
+        let to = self
+            .settings
+            .agents
+            .get(agent)
+            .map_or_else(|| "Agent".to_string(), |spec| spec.name.clone());
+        let (project, index) = (self.project, self.thread);
+        if !note && thread.can_hand_off() {
+            self.hand_off_to_fresh_thread_now(project, index, None, false, cx);
+            return;
+        }
+        let needs_session = thread.session.is_none();
+        let thread = &mut self.projects[project].threads[index];
+        thread.switch = Some(crate::model::PendingSwitch {
+            agent,
+            to,
+            fresh_thread: true,
+            note: if note {
+                crate::model::NoteStage::Wanted
+            } else {
+                crate::model::NoteStage::None
+            },
         });
+        if note && thread.can_hand_off() {
+            if needs_session {
+                self.connect(project, index, cx);
+            }
+            self.advance_switch(project, index, cx);
+        }
+        cx.notify();
+    }
+
+    fn hand_off_to_fresh_thread_now(
+        &mut self,
+        project: usize,
+        index: usize,
+        note: Option<String>,
+        had_note: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.projects.get(project).and_then(|p| p.threads.get(index)) else {
+            return;
+        };
+        if source.blocks.is_empty() || source.unloaded {
+            return;
+        }
+        let source_id = source.id;
+        let agent = source.agent;
+        let disabled_skills = source.disabled_skills.clone();
+        let picks = source.current_picks();
+        let brief = self.build_fresh_handoff_brief(project, source, note.as_deref());
+        let was_current = self.project == project && self.thread == index;
+
+        let mut queued = {
+            let source = &mut self.projects[project].threads[index];
+            source.switch = None;
+            source.notice(if had_note {
+                "Handed off to a fresh thread with a note."
+            } else {
+                "Handed off to a fresh thread."
+            });
+            std::mem::take(&mut source.queued)
+        };
+
+        let reusable = self.projects[project].threads.iter().position(|thread| {
+            thread.is_blank()
+                && thread.agent == agent
+                && thread.disabled_skills == disabled_skills
+                && self.pending_draft_owner != Some(thread.id)
+                && self
+                    .drafts
+                    .get(&thread.id)
+                    .is_none_or(|draft| {
+                        draft.composer.read(cx).value().trim().is_empty() && draft.images.is_empty()
+                    })
+                && self.pending_handoff_seed.as_ref().is_none_or(|(id, _)| *id != thread.id)
+                && (self.draft_owner != Some(thread.id)
+                    || (self.composer.read(cx).value().trim().is_empty()
+                        && self.composer_images.is_empty()))
+        });
+
+        let fresh_index = if let Some(blank) = reusable {
+            self.projects[project].threads[blank].picks = picks;
+            blank
+        } else {
+            self.next_thread += 1;
+            let mut thread = Thread::with_disabled_skills(self.next_thread, agent, disabled_skills);
+            thread.picks = picks;
+            self.projects[project].threads.insert(0, thread);
+            if self.project == project && !was_current {
+                self.thread += 1;
+            }
+            0
+        };
+        let fresh_id = self.projects[project].threads[fresh_index].id;
+
+        if was_current {
+            self.select_thread(fresh_index, cx);
+            self.focus_draft = true;
+        } else if self.projects[project].threads[fresh_index].session.is_none() && !queued.is_empty() {
+            self.connect(project, fresh_index, cx);
+        }
+
+        if let Some(draft) = self.drafts.remove(&source_id)
+            && (!draft.composer.read(cx).value().trim().is_empty() || !draft.images.is_empty())
+        {
+            self.drafts.insert(fresh_id, draft);
+        }
+
+        if let Some(first) = queued.front_mut() {
+            first.prepend_handoff(&brief);
+            let title = first.shown.lines().next().unwrap_or_default().to_string();
+            let fresh = &mut self.projects[project].threads[fresh_index];
+            if !title.is_empty() {
+                fresh.title = title.into();
+            }
+            fresh.queued = queued;
+            fresh.submit_queued();
+        } else {
+            self.pending_handoff_seed = Some((fresh_id, brief));
+        }
+
+        self.save_soon(cx);
         cx.notify();
     }
 
@@ -1690,6 +1884,7 @@ impl Workspace {
             self.restore_draft = false;
         }
         self.thread_delete_armed = None;
+        self.clear_thread_attention(id);
         if self.projects[self.project].threads.is_empty() {
             self.thread = 0;
             self.draft_owner = None;
@@ -1936,6 +2131,9 @@ impl Workspace {
         self.expanded_projects = std::mem::take(&mut self.expanded_projects).into_iter().map(moved).collect();
         self.folder_motions = std::mem::take(&mut self.folder_motions).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.closing_projects = std::mem::take(&mut self.closing_projects).into_iter().map(|(k, v)| (moved(k), v)).collect();
+        self.expanded_project_threads = std::mem::take(&mut self.expanded_project_threads).into_iter().map(moved).collect();
+        self.project_threads_motions = std::mem::take(&mut self.project_threads_motions).into_iter().map(|(k, v)| (moved(k), v)).collect();
+        self.closing_project_threads = std::mem::take(&mut self.closing_project_threads).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.rail_flyout = self.rail_flyout.map(|(idx, pinned)| (moved(idx), pinned));
         self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (moved(k), v)).collect();
@@ -2317,7 +2515,7 @@ impl Workspace {
         }
     }
     fn on_event(&mut self, id: usize, generation: u64, event: Event, cx: &mut Context<Self>) {
-        let seen = self.window_active && self.current_thread().is_some_and(|t| t.id == id);
+        let seen = self.is_thread_seen(id);
         let current = self.current_thread().is_some_and(|t| t.id == id);
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
@@ -2352,6 +2550,11 @@ impl Workspace {
                 .agents
                 .get(agent_index)
                 .is_some_and(|a| a.uses_codex_adapter());
+        let antigravity_turn_end = matches!(&event, Event::TurnEnded(_))
+            .then(|| self.settings.agents.get(agent_index))
+            .flatten()
+            .filter(|a| a.uses_antigravity_adapter())
+            .cloned();
         if let Event::RateLimit(limits) = &event {
             if let Some(store) = &mut self.store {
                 store.note_limits(self.settings.agents.get(agent_index).map_or("", |a| a.name.as_str()), limits);
@@ -2382,13 +2585,21 @@ impl Workspace {
             self.focus_ask = true;
         }
         let asking = match &event {
-            Event::Permission { title, .. } => Some(format!("Needs permission: {title}")),
-            Event::Ask { message, questions, .. } => Some(
+            Event::Permission { title, .. } => Some((
+                crate::settings::NotificationKind::Attention,
+                format!("Needs permission: {title}"),
+            )),
+            Event::Ask { message, questions, .. } => Some((
+                crate::settings::NotificationKind::Attention,
                 Some(message.as_str())
                     .filter(|m| !m.trim().is_empty())
-                    .or_else(|| questions.first().and_then(|q| q.prompt.as_deref().or(q.title.as_deref())))
+                    .or_else(|| {
+                        questions
+                            .first()
+                            .and_then(|q| q.prompt.as_deref().or(q.title.as_deref()))
+                    })
                     .map_or("Has a question for you".into(), |m| format!("Asks: {m}")),
-            ),
+            )),
             _ => None,
         };
         thread.apply(event);
@@ -2397,18 +2608,33 @@ impl Workspace {
         if ended && !seen {
             thread.unread = true;
         }
-        // A finished turn or a question/permission for the user is worth a notification.
-        let note = (self.settings.notifications != Some(false))
-            .then(|| asking.or_else(|| ended.then(|| thread.ending_summary())))
-            .flatten()
-            .map(|body| (thread.title.to_string(), body));
-        if let Some((title, body)) = note {
-            let project = self.projects.iter().find(|p| p.threads.iter().any(|t| t.id == id));
-            crate::notify::post(id, &title, project.map_or("", |p| p.name.as_str()), &body);
+        // A finished/failed turn or a question/permission for the user triggers its channel.
+        let note = asking
+            .or_else(|| {
+                ended.then(|| {
+                    let kind = if thread.state == ThreadState::Failed {
+                        crate::settings::NotificationKind::Error
+                    } else {
+                        crate::settings::NotificationKind::Done
+                    };
+                    (kind, thread.ending_summary())
+                })
+            })
+            .map(|(kind, body)| (kind, thread.title.to_string(), body));
+        if let Some((kind, title, body)) = note {
+            let project_name = self
+                .projects
+                .iter()
+                .find(|p| p.threads.iter().any(|t| t.id == id))
+                .map_or(String::new(), |p| p.name.clone());
+            self.dispatch_notification(id, kind, title, &project_name, body, seen, cx);
         }
         // A mission waiting on turns counts this one; an empty mailbox may get one.
         if ended {
             self.mission_turn_ended(cx);
+        }
+        if let Some(spec) = antigravity_turn_end {
+            self.refresh_antigravity_usage_for(spec, cx);
         }
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
@@ -2515,6 +2741,7 @@ impl Workspace {
         thread.switch = Some(crate::model::PendingSwitch {
             agent,
             to,
+            fresh_thread: false,
             note: if note { crate::model::NoteStage::Wanted } else { crate::model::NoteStage::None },
         });
         if note && thread.can_hand_off() {
@@ -2547,25 +2774,34 @@ impl Workspace {
         let Some(switch) = thread.switch.as_mut() else { return };
         match switch.note {
             crate::model::NoteStage::Wanted => {
-                let to = switch.to.clone();
-                let start = thread.request_note(&to);
+                let start = if switch.fresh_thread {
+                    thread.request_fresh_note()
+                } else {
+                    let to = switch.to.clone();
+                    thread.request_note(&to)
+                };
                 if let Some(switch) = thread.switch.as_mut() {
                     switch.note = crate::model::NoteStage::Writing(start);
                 }
             }
             stage => {
-                let (agent, to) = (switch.agent, switch.to.clone());
+                let (agent, to, fresh_thread) = (switch.agent, switch.to.clone(), switch.fresh_thread);
                 let note = match stage {
                     crate::model::NoteStage::Writing(start) => thread.take_note(start),
                     _ => None,
                 };
+                let had_note = note.is_some();
                 thread.switch = None;
-                // The agent list may have changed since the switch was asked for.
-                let same = self.settings.agents.get(agent).is_some_and(|spec| spec.name == to);
-                if same && self.agent_auth(agent) != agent::AuthStatus::SignedOut {
-                    self.hand_off_now(project, index, agent, note, cx);
+                if fresh_thread {
+                    self.hand_off_to_fresh_thread_now(project, index, note, had_note, cx);
                 } else {
-                    self.projects[project].threads[index].submit_queued();
+                    // The agent list may have changed since the switch was asked for.
+                    let same = self.settings.agents.get(agent).is_some_and(|spec| spec.name == to);
+                    if same && self.agent_auth(agent) != agent::AuthStatus::SignedOut {
+                        self.hand_off_now(project, index, agent, note, cx);
+                    } else {
+                        self.projects[project].threads[index].submit_queued();
+                    }
                 }
             }
         }
@@ -2616,7 +2852,7 @@ impl Workspace {
     }
     /// Edit a queued message in place. It is held back from sending meanwhile.
     fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_queued_edit(false, window, cx);
+        self.close_queued_edit(false, false, window, cx);
         let Some(thread) = self.current_thread_mut() else { return };
         let thread_id = thread.id;
         let Some(text) = thread.begin_edit_queued(id) else { return };
@@ -2626,6 +2862,21 @@ impl Workspace {
                 .auto_grow(1, 8)
                 .default_value(text)
         });
+        let watched = editor.clone();
+        cx.subscribe_in(
+            &editor,
+            window,
+            move |s, _, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Blur)
+                    && s.queue_edit
+                        .as_ref()
+                        .is_some_and(|(_, editing_id, active)| *editing_id == id && *active == watched)
+                {
+                    s.close_queued_edit(false, false, window, cx);
+                }
+            },
+        )
+        .detach();
         editor.update(cx, |input, cx| input.focus(window, cx));
         self.queue_edit = Some((thread_id, id, editor));
         cx.notify();
@@ -2633,12 +2884,24 @@ impl Workspace {
 
     /// Close the queued-message editor, keeping its text when `save`.
     fn finish_queued_edit(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_queued_edit(save, true, window, cx);
+    }
+
+    fn close_queued_edit(
+        &mut self,
+        save: bool,
+        focus_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((thread, id, editor)) = self.queue_edit.take() else { return };
         let text = save.then(|| editor.read(cx).value().to_string());
         if let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == thread) {
             t.finish_edit_queued(id, text);
         }
-        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        if focus_composer {
+            self.composer.update(cx, |input, cx| input.focus(window, cx));
+        }
         self.save_soon(cx);
         cx.notify();
     }
@@ -2676,8 +2939,31 @@ impl Workspace {
     }
 
     fn steer_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some((thread_id, editing_id, _)) = self.queue_edit.take()
+            && editing_id != id
+            && let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == thread_id)
+        {
+            t.finish_edit_queued(editing_id, None);
+        }
         if let Some(thread) = self.current_thread_mut()
             && thread.steer_queued(id)
+        {
+            self.follow = true;
+            self.transcript.scroll_to_bottom();
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
+    fn interrupt_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some((thread_id, editing_id, _)) = self.queue_edit.take()
+            && editing_id != id
+            && let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == thread_id)
+        {
+            t.finish_edit_queued(editing_id, None);
+        }
+        if let Some(thread) = self.current_thread_mut()
+            && thread.interrupt_queued(id)
         {
             self.follow = true;
             self.transcript.scroll_to_bottom();
@@ -2722,8 +3008,10 @@ impl Workspace {
             }
         }
         thread.send(Command::Answer { id, answer: answer.map(|(id, _)| id) });
-        if !thread.awaiting_user() && thread.state == ThreadState::Waiting {
-            thread.state = ThreadState::Running;
+        thread.resume_from_wait();
+        let cleared = (!thread.awaiting_user()).then_some(thread.id);
+        if let Some(tid) = cleared {
+            self.clear_thread_attention(tid);
         }
         cx.notify();
     }
@@ -2775,8 +3063,9 @@ impl Workspace {
             None => crate::model::AskOutcome::Skipped,
         });
         thread.send(Command::Reply { id: ask, replies });
-        if !thread.awaiting_user() && thread.state == ThreadState::Waiting {
-            thread.state = ThreadState::Running;
+        thread.resume_from_wait();
+        if !thread.awaiting_user() {
+            self.clear_thread_attention(id);
         }
         self.ask_errors.remove(&(id, ask));
         self.ask_inputs.retain(|(t, a, _), _| !(*t == id && *a == ask));
@@ -2794,6 +3083,9 @@ impl Workspace {
     /// Where the keys are in the waiting card, made to fit it: question and choice.
     fn ask_position(&self) -> Option<(usize, u64, usize, usize)> {
         let (thread, ask) = self.waiting_ask()?;
+        if ask.questions.is_empty() {
+            return None;
+        }
         let (question, choice) = match self.ask_cursor {
             Some((t, a, q, c)) if t == thread && a == ask.id && q < ask.questions.len() => (q, c),
             _ => (0, 0),
@@ -2945,6 +3237,7 @@ impl Workspace {
     }
 
     fn submit_composer(&mut self, steer_now: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_queued_edit(false, false, window, cx);
         self.activate_pending_draft(window, cx);
         let draft = self.composer.read(cx).value();
         let mentions = self.file_mentions.borrow();
@@ -2957,6 +3250,8 @@ impl Workspace {
         let Some(thread) = self.current_thread() else {
             return;
         };
+        // Command-Enter sends normally when no turn is running.
+        let steer_now = steer_now && thread.state.busy();
         // Nothing typed on a cut-off thread: pick it back up.
         let (title, shown, text) = if !steer_now && text.is_empty() && images.is_empty() && thread.interrupted() {
             (title, "Continue".to_string(), "Continue where you left off.".to_string())
@@ -2964,6 +3259,7 @@ impl Workspace {
             chat::format_submitted_message(&title, &shown, &text, &images)
         };
         if text.is_empty() {
+            self.composer.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
         let text = crate::canvas::expand_command(&text).unwrap_or(text);
@@ -2994,7 +3290,7 @@ impl Workspace {
             (project, index, text)
         };
         let thread = &self.projects[project].threads[index];
-        if !steer_now && thread.session.is_none() {
+        if thread.session.is_none() {
             self.connect(project, index, cx);
         }
         let thread = &mut self.projects[project].threads[index];
@@ -3003,8 +3299,12 @@ impl Workspace {
         }
         let checkpoint_target = (!steer_now).then_some((thread.id, thread.blocks.len()));
         if steer_now {
-            if !thread.steer_now(shown, text) {
-                return;
+            if thread.can_steer_now() {
+                let _ = thread.steer_now(shown, text);
+            } else if thread.can_interrupt_now() {
+                let _ = thread.interrupt_now(shown, text);
+            } else {
+                thread.queue_steer(shown, text);
             }
         } else {
             thread.submit(shown, text, false);
@@ -3027,8 +3327,10 @@ impl Workspace {
         }
         // `set_value` retains input history; preserve mention metadata so an
         // undo cannot resurrect a chip without its path or snippet payload.
-        self.composer
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
         self.composer_images.clear();
         self.active = 0;
         self.follow = true;
@@ -3290,33 +3592,6 @@ impl Workspace {
                     cx.notify();
                 });
             }
-        })
-        .detach();
-    }
-
-    /// Rewind the working tree to the git tree checkpoint captured before `block_idx`.
-    pub(super) fn rewind_to_checkpoint(&mut self, thread_id: usize, block_idx: usize, cx: &mut Context<Self>) {
-        let Some(sha) = self.turn_checkpoints.get(&(thread_id, block_idx)).cloned() else {
-            return;
-        };
-        let Some(root) = self.active_roots().into_iter().next() else {
-            return;
-        };
-        let err_root = root.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::git::restore_tree_checkpoint(&root, &sha) })
-                .await;
-            let _ = this.update(cx, |s, cx| {
-                if let Err(err) = result {
-                    s.git_errors.insert(err_root, err);
-                } else {
-                    s.refresh_git(cx);
-                    s.refresh_listings(cx);
-                }
-                cx.notify();
-            });
         })
         .detach();
     }
@@ -4109,6 +4384,7 @@ impl Render for Workspace {
             }
         }
         self.activate_pending_draft(window, cx);
+        self.reconcile_visible_thread_seen(cx);
         self.prepare_ask_inputs(window, cx);
         if std::mem::take(&mut self.focus_ask) {
             // Not while a message is being typed: the card can wait for a click or Tab.
@@ -4591,6 +4867,7 @@ impl Render for Workspace {
             })
             .when_some(self.lsp_overlay(cx), |root, overlay| root.child(overlay))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
+            .when_some(self.toast_stack_view(cx), |root, stack| root.child(stack))
             .when_some(self.popup.clone(), |root, menu| {
                 let motion_id = self.popup_motion;
                 let surface =

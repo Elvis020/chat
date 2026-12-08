@@ -3,7 +3,6 @@
 use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
-use gpui::{Animation, AnimationExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use gpui_component::{
@@ -29,7 +28,6 @@ struct ActivityEntry {
     agent_glyph: Icon,
     project_hue: u32,
     state: ThreadState,
-    unread: bool,
     elapsed_ms: i64,
 }
 
@@ -94,6 +92,34 @@ impl Day {
             Day::Older => "Older",
         }
     }
+}
+
+/// Number of threads shown inside an expanded sidebar project before `Show more`
+/// folds the rest: the latest/active thread plus up to 4 more.
+pub(super) const INITIAL_PROJECT_THREADS: usize = 5;
+
+/// Partition a project's ordered thread indices into the initial visible slice
+/// (up to 5 threads, keeping an older active thread visible in the last slot)
+/// and the overflow slice revealed by `Show more`.
+pub(super) fn partition_project_threads(
+    ordered: &[usize],
+    active_thread: Option<usize>,
+    searching: bool,
+) -> (Vec<usize>, Vec<usize>) {
+    if searching || ordered.len() <= INITIAL_PROJECT_THREADS {
+        return (ordered.to_vec(), Vec::new());
+    }
+    let mut initial = ordered[..INITIAL_PROJECT_THREADS].to_vec();
+    let mut overflow = ordered[INITIAL_PROJECT_THREADS..].to_vec();
+    if let Some(active) = active_thread
+        && let Some(pos) = overflow.iter().position(|&ti| ti == active)
+    {
+        let displaced = initial[INITIAL_PROJECT_THREADS - 1];
+        initial[INITIAL_PROJECT_THREADS - 1] = active;
+        overflow.remove(pos);
+        overflow.insert(0, displaced);
+    }
+    (initial, overflow)
 }
 
 /// The order the list shows `threads` in, newest first by `sort`, each with
@@ -175,40 +201,6 @@ const TAB_LABEL: f32 = 200.;
 
 /// How long a project goes without activity before its colour greys out.
 const STALE_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// `core` breathing while an agent works: a halo swells out of it, fading as
-/// it goes, once every 2.4s. The halo is painted rather than laid out, so it
-/// grows by fractions of a pixel instead of stepping a whole one at a time, and
-/// it fades over the whole beat, so there's no still gap before the next one.
-fn pulse(id: impl Into<ElementId>, color: u32, core: Div) -> Div {
-    if crate::motion::reduced() {
-        return div().relative().child(core);
-    }
-
-    const REACH: f32 = 4.;
-    let halo = div().absolute().top(px(-REACH)).left(px(-REACH)).right(px(-REACH)).bottom(px(-REACH)).with_animation(
-        id,
-        Animation::new(Duration::from_millis(2400)).repeat(),
-        move |halo, t| {
-            let inset = REACH * (1. - t).powi(3);
-            let alpha = 0.5 * (1. - t).powf(1.5);
-            halo.child(
-                canvas(
-                    |_, _, _| {},
-                    move |b, _, window, _| {
-                        let ring = Bounds::new(
-                            point(b.left() + px(inset), b.top() + px(inset)),
-                            size(b.size.width - px(2. * inset), b.size.height - px(2. * inset)),
-                        );
-                        window.paint_quad(fill(ring, Hsla::from(rgb(color)).opacity(alpha)).corner_radii(ring.size.height / 2.));
-                    },
-                )
-                .size_full(),
-            )
-        },
-    );
-    div().relative().child(halo).child(core)
-}
 
 /// A project's colour, from its parent folder and name, so it stays put when
 /// projects move. FNV-1a, so it doesn't change between Rust releases. Any hue
@@ -522,9 +514,10 @@ impl Workspace {
             let p = &self.projects[proj_idx];
             let proj_hue = p.path.as_deref().map_or(colors.blue, |path| project_hue(colors, path));
             for (thread_idx, t) in p.threads.iter().enumerate() {
-                let elapsed_ms = now_ms
-                    .saturating_sub(t.turn_began.or(t.active_at).unwrap_or(now_ms))
-                    .max(0);
+                let elapsed_ms = t
+                    .active_turn_worked_ms_at(now_ms)
+                    .map(|ms| ms as i64)
+                    .unwrap_or_else(|| now_ms.saturating_sub(t.active_at.unwrap_or(now_ms)).max(0));
                 let agent_glyph = agent_glyph(self.settings.agents.get(t.agent));
                 let entry = ActivityEntry {
                     proj_idx,
@@ -534,7 +527,6 @@ impl Workspace {
                     agent_glyph,
                     project_hue: proj_hue,
                     state: t.state,
-                    unread: t.unread,
                     elapsed_ms,
                 };
                 match t.state {
@@ -735,7 +727,7 @@ impl Workspace {
                             colors,
                             "toggle-side",
                             IconName::PanelRight,
-                            "Toggle side panel · ⌘ ⌥ B",
+                            "Toggle side panel · ⌘ L",
                             self.side_open,
                         )
                         .debug_selector(|| "toggle-side".into())
@@ -1078,7 +1070,6 @@ impl Workspace {
                     _ => None,
                 }
             });
-            let running = p.threads.iter().any(|t| t.state == ThreadState::Running);
             let review = p.threads.iter().any(|t| t.state == ThreadState::Waiting);
             let unread = p.threads.iter().filter(|t| t.unread).count();
             let thread_count = p.threads.len();
@@ -1544,6 +1535,179 @@ impl Workspace {
         Some((pos, card))
     }
 
+    fn render_sidebar_thread_entry(
+        &self,
+        colors: Palette,
+        active_row_bg: u32,
+        proj_idx: usize,
+        ti: usize,
+        soft_tail: bool,
+        now_ms: i64,
+        hits: Option<&search::Results>,
+        cx: &mut Context<Self>,
+    ) -> (Div, f32) {
+        let p = &self.projects[proj_idx];
+        let t = &p.threads[ti];
+        let active_project = self.project == proj_idx;
+        let active = active_project && self.thread == ti;
+        let deletable = active_project && self.can_delete_unused_thread(t.id, cx);
+        let delete_armed = self.thread_delete_armed == Some(t.id);
+        let stale = !active
+            && !t.unread
+            && !t.state.busy()
+            && t.last_active().is_some_and(|at| now_ms - at > STALE_THREAD_MS);
+        let thread_tip = format!(
+            "{} · {}",
+            self.agent_name(t),
+            match t.state {
+                ThreadState::Running => "Working",
+                ThreadState::Waiting => "Waiting for your answer",
+                ThreadState::Done => "Finished",
+                ThreadState::Failed => "Failed",
+                ThreadState::Idle => "Idle",
+            }
+        );
+        let row_id: ElementId = if active_project {
+            ("thread", ti).into()
+        } else {
+            ("proj-thread", (proj_idx * 100_000) + ti).into()
+        };
+
+        let thread_row = row()
+            .id(row_id)
+            .h(px(31.))
+            .px(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if active {
+                Hsla::from(rgb(colors.border)).opacity(0.7)
+            } else {
+                transparent_black()
+            })
+            .cursor_pointer()
+            .text_color(rgb(if active { colors.text } else { colors.muted }))
+            .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
+            .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
+            .when(stale, |s| s.opacity(0.55))
+            .when(!stale && !active && soft_tail, |s| s.opacity(0.82))
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .rounded(px(5.))
+                    .bg(Hsla::from(rgb(colors.panel)).opacity(0.85))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(state_mark(colors, t.state, t.unread)),
+            )
+            .child(one_line(t.title.clone(), 17.).flex_1().min_w_0())
+            .when(deletable, |s| {
+                let id = t.id;
+                s.child(
+                    compact_icon_button(
+                        colors,
+                        ("delete-unused-thread", id),
+                        if delete_armed { IconName::Check } else { IconName::Delete },
+                        if delete_armed { "Confirm delete new thread" } else { "Delete new thread" },
+                    )
+                    .debug_selector(move || format!("delete-unused-thread-{id}"))
+                    .when(delete_armed, |s| s.text_color(rgb(colors.red)))
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        cx.stop_propagation();
+                        s.delete_unused_thread(id, window, cx);
+                    })),
+                )
+            })
+            .map(|s| {
+                if t.state == ThreadState::Running {
+                    s.child(pulsating_dot(("sidebar-live-dot", t.id), colors.orange))
+                } else if t.state == ThreadState::Waiting {
+                    s.child(pulsating_dot(("sidebar-wait-dot", t.id), colors.blue))
+                } else if t.unread && !active {
+                    s.child(semantic_pill("new", colors.blue, colors.blue_tint))
+                } else if let Some(at) = t.last_active() {
+                    s.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(11.)))
+                            .text_color(rgb(colors.quiet))
+                            .child(short_age(at, now_ms)),
+                    )
+                } else {
+                    s
+                }
+            })
+            .tooltip(move |w, cx| Tooltip::new(thread_tip.clone()).build(w, cx))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if s.project != proj_idx {
+                    s.select_project(proj_idx, cx);
+                }
+                s.select_thread(ti, cx);
+            }));
+
+        if active_project
+            && let Some(hit) = hits.and_then(|h| h.get(t.id))
+        {
+            let mut height = 32. + (hit.snippets.len() as f32) * 38. + 6.;
+            let mut group = col().mb_1().pl(px(28.)).pr_2().gap(px(2.));
+            for (n, snippet) in hit.snippets.iter().enumerate() {
+                let marks = snippet
+                    .marks
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.clone(),
+                            HighlightStyle {
+                                color: Some(rgb(colors.text).into()),
+                                font_weight: Some(FontWeight::SEMIBOLD),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                group = group.child(
+                    div()
+                        .id(SharedString::from(format!("hit-{}-{n}", t.id)))
+                        .px_1()
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(colors.muted))
+                        .line_clamp(3)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)))
+                        .child(StyledText::new(snippet.text.clone()).with_highlights(marks))
+                        .on_click(cx.listener({
+                            let (block, nth) = (snippet.block, snippet.nth);
+                            move |s, _, _, cx| s.reveal_hit(ti, block, nth, cx)
+                        })),
+                );
+            }
+            if hit.more > 0 {
+                group = group.child(
+                    div()
+                        .px_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(colors.quiet))
+                        .child(format!(
+                            "{} more match{}",
+                            hit.more,
+                            if hit.more == 1 { "" } else { "es" }
+                        )),
+                );
+                height += 18.;
+            }
+            return (col().gap(px(1.)).child(thread_row).child(group), height);
+        }
+
+        (div().child(thread_row), 32.)
+    }
+
     /// Expanded single-column sidebar inspired by Kubilay Sapayer's Project Panel UI:
     /// collapsible colored project folders with nested indented threads, plus a cross-project
     /// Recent section below and a unified Settings footer.
@@ -1717,7 +1881,7 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if active_project || folder_open { colors.text } else { colors.muted })),
                 )
-                .when(!running && review, |s| {
+                .when(review, |s| {
                     s.child(semantic_pill("waiting", colors.blue, colors.blue_tint))
                 })
                 .when(!running && !review && unread > 0, |s| {
@@ -1792,8 +1956,7 @@ impl Workspace {
             let mut project_group = col().gap(px(1.)).child(folder_row);
 
             if render_nested {
-                let row_count = matching_threads.len().max(1);
-                let mut est_height = 4. + (row_count as f32) * 32. - 1.;
+                let mut est_height = 35.;
                 let mut nested = col()
                     .relative()
                     .ml(px(24.))
@@ -1814,160 +1977,164 @@ impl Workspace {
                             .child("No threads yet"),
                     );
                 } else {
-                    for ti in matching_threads {
-                        let t = &p.threads[ti];
-                        let active = active_project && self.thread == ti;
-                        let deletable = active_project && self.can_delete_unused_thread(t.id, cx);
-                        let delete_armed = self.thread_delete_armed == Some(t.id);
-                        let stale = !active
-                            && !t.unread
-                            && !t.state.busy()
-                            && t.last_active().is_some_and(|at| now_ms - at > STALE_THREAD_MS);
-                        let thread_tip = format!(
-                            "{} · {}",
-                            self.agent_name(t),
-                            match t.state {
-                                ThreadState::Running => "Working",
-                                ThreadState::Waiting => "Waiting for your answer",
-                                ThreadState::Done => "Finished",
-                                ThreadState::Failed => "Failed",
-                                ThreadState::Idle => "Idle",
-                            }
-                        );
-                        let row_id: ElementId = if active_project {
-                            ("thread", ti).into()
+                    let has_overflow = q.is_empty() && matching_threads.len() > INITIAL_PROJECT_THREADS;
+                    let show_all = !has_overflow || self.expanded_project_threads.contains(&proj_idx);
+                    let more_closing = has_overflow
+                        && !show_all
+                        && self.closing_project_threads.contains_key(&proj_idx);
+
+                    if !has_overflow {
+                        let mut total_h = 0.;
+                        for ti in matching_threads {
+                            let (entry, row_h) = self.render_sidebar_thread_entry(
+                                colors,
+                                active_row_bg,
+                                proj_idx,
+                                ti,
+                                false,
+                                now_ms,
+                                hits,
+                                cx,
+                            );
+                            total_h += row_h;
+                            nested = nested.child(entry);
+                        }
+                        est_height = 4. + total_h - 1.;
+                    } else {
+                        let (top_indices, overflow_indices) = if show_all {
+                            (
+                                matching_threads[..INITIAL_PROJECT_THREADS].to_vec(),
+                                matching_threads[INITIAL_PROJECT_THREADS..].to_vec(),
+                            )
                         } else {
-                            ("proj-thread", (proj_idx * 100_000) + ti).into()
+                            partition_project_threads(
+                                &matching_threads,
+                                active_project.then_some(self.thread),
+                                false,
+                            )
                         };
 
+                        let mut top_h = 0.;
+                        let mut top_group = col().relative().gap(px(1.));
+                        let top_len = top_indices.len();
+                        for (idx, ti) in top_indices.iter().copied().enumerate() {
+                            let soft_tail = !show_all && idx + 1 == top_len;
+                            let (entry, row_h) = self.render_sidebar_thread_entry(
+                                colors,
+                                active_row_bg,
+                                proj_idx,
+                                ti,
+                                soft_tail,
+                                now_ms,
+                                hits,
+                                cx,
+                            );
+                            top_h += row_h;
+                            top_group = top_group.child(entry);
+                        }
+                        if !show_all {
+                            let last_top_active = active_project
+                                && top_indices.last().copied() == Some(self.thread);
+                            top_group = top_group.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(26.))
+                                    .bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(
+                                            Hsla::from(rgb(colors.background)).opacity(0.),
+                                            0.,
+                                        ),
+                                        linear_color_stop(
+                                            Hsla::from(rgb(colors.background)).opacity(
+                                                if last_top_active { 0.28 } else { 0.84 },
+                                            ),
+                                            1.,
+                                        ),
+                                    )),
+                            );
+                        }
+                        nested = nested.child(top_group);
+
+                        let mut overflow_h = 0.;
+                        if (show_all || more_closing) && !overflow_indices.is_empty() {
+                            let mut overflow_group = col().gap(px(1.));
+                            for ti in overflow_indices {
+                                let (entry, row_h) = self.render_sidebar_thread_entry(
+                                    colors,
+                                    active_row_bg,
+                                    proj_idx,
+                                    ti,
+                                    false,
+                                    now_ms,
+                                    hits,
+                                    cx,
+                                );
+                                overflow_h += row_h;
+                                overflow_group = overflow_group.child(entry);
+                            }
+                            let overflow_el: AnyElement = if crate::motion::reduced() {
+                                overflow_group.into_any_element()
+                            } else {
+                                let motion = if show_all {
+                                    self.project_threads_motions.get(&proj_idx).copied()
+                                } else {
+                                    self.closing_project_threads
+                                        .get(&proj_idx)
+                                        .map(|&(m, _)| m)
+                                };
+                                let reveal = crate::motion::slide_height(
+                                    ("project-more-threads", proj_idx),
+                                    show_all,
+                                    px((overflow_h - 1.).max(1.)),
+                                    crate::motion::Surface::Accordion,
+                                    overflow_group,
+                                );
+                                match motion {
+                                    Some(m) => reveal.started_at(m.started_at()).into_any_element(),
+                                    None => reveal.into_any_element(),
+                                }
+                            };
+                            nested = nested.child(overflow_el);
+                        }
+
+                        let hidden_count = matching_threads.len() - INITIAL_PROJECT_THREADS;
+                        let toggle_tip = if show_all {
+                            "Collapse older threads".to_string()
+                        } else {
+                            format!(
+                                "Show {hidden_count} more thread{}",
+                                if hidden_count == 1 { "" } else { "s" }
+                            )
+                        };
+                        let toggle_selector = format!("sidebar-show-more-{visible_index}");
                         nested = nested.child(
                             row()
-                                .id(row_id)
-                                .h(px(31.))
+                                .id(("project-show-more", proj_idx))
+                                .debug_selector(move || toggle_selector.clone())
+                                .h(px(27.))
                                 .px(px(8.))
-                                .gap(px(8.))
                                 .items_center()
                                 .rounded(px(7.))
-                                .border_1()
-                                .border_color(if active {
-                                    Hsla::from(rgb(colors.border)).opacity(0.7)
-                                } else {
-                                    transparent_black()
-                                })
                                 .cursor_pointer()
-                                .text_color(rgb(if active { colors.text } else { colors.muted }))
-                                .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
-                                .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
-                                .when(stale, |s| s.opacity(0.55))
-                                .child(
-                                    div()
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .rounded(px(5.))
-                                        .bg(Hsla::from(rgb(colors.panel)).opacity(0.85))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(state_mark(colors, t.state, t.unread)),
-                                )
-                                .child(one_line(t.title.clone(), 17.).flex_1().min_w_0())
-                                .when(deletable, |s| {
-                                    let id = t.id;
-                                    s.child(
-                                        compact_icon_button(
-                                            colors,
-                                            ("delete-unused-thread", id),
-                                            if delete_armed { IconName::Check } else { IconName::Delete },
-                                            if delete_armed { "Confirm delete new thread" } else { "Delete new thread" },
-                                        )
-                                        .debug_selector(move || format!("delete-unused-thread-{id}"))
-                                        .when(delete_armed, |s| s.text_color(rgb(colors.red)))
-                                        .on_click(cx.listener(move |s, _, window, cx| {
-                                            cx.stop_propagation();
-                                            s.delete_unused_thread(id, window, cx);
-                                        })),
-                                    )
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .text_color(rgb(colors.quiet))
+                                .hover(|s| {
+                                    s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65))
+                                        .text_color(rgb(colors.text))
                                 })
-                                .map(|s| {
-                                    if t.state == ThreadState::Running {
-                                        s.child(pulsating_dot(("sidebar-live-dot", t.id), colors.orange))
-                                    } else if t.state == ThreadState::Waiting {
-                                        s.child(pulsating_dot(("sidebar-wait-dot", t.id), colors.blue))
-                                    } else if t.unread && !active {
-                                        s.child(semantic_pill("new", colors.blue, colors.blue_tint))
-                                    } else if let Some(at) = t.last_active() {
-                                        s.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_family(mono())
-                                                .text_size(px(crate::theme::scaled_mono(11.)))
-                                                .text_color(rgb(colors.quiet))
-                                                .child(short_age(at, now_ms)),
-                                        )
-                                    } else {
-                                        s
-                                    }
-                                })
-                                .tooltip(move |w, cx| Tooltip::new(thread_tip.clone()).build(w, cx))
+                                .active(|s| s.opacity(0.8))
+                                .tooltip(move |w, cx| Tooltip::new(toggle_tip.clone()).build(w, cx))
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    if s.project != proj_idx {
-                                        s.select_project(proj_idx, cx);
-                                    }
-                                    s.select_thread(ti, cx);
-                                })),
+                                    s.toggle_project_threads(proj_idx, cx);
+                                }))
+                                .child(if show_all { "Show less" } else { "Show more" }),
                         );
 
-                        if active_project {
-                            if let Some(hit) = hits.and_then(|h| h.get(t.id)) {
-                                let mut group = col().mb_1().pl(px(28.)).pr_2().gap(px(2.));
-                                for (n, snippet) in hit.snippets.iter().enumerate() {
-                                    let marks = snippet
-                                        .marks
-                                        .iter()
-                                        .map(|m| {
-                                            (
-                                                m.clone(),
-                                                HighlightStyle {
-                                                    color: Some(rgb(colors.text).into()),
-                                                    font_weight: Some(FontWeight::SEMIBOLD),
-                                                    ..Default::default()
-                                                },
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    group = group.child(
-                                        div()
-                                            .id(SharedString::from(format!("hit-{}-{n}", t.id)))
-                                            .px_1()
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .text_color(rgb(colors.muted))
-                                            .line_clamp(3)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(colors.hover)))
-                                            .child(StyledText::new(snippet.text.clone()).with_highlights(marks))
-                                            .on_click(cx.listener({
-                                                let (block, nth) = (snippet.block, snippet.nth);
-                                                move |s, _, _, cx| s.reveal_hit(ti, block, nth, cx)
-                                            })),
-                                    );
-                                }
-                                if hit.more > 0 {
-                                    group = group.child(
-                                        div()
-                                            .px_1()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(colors.quiet))
-                                            .child(format!("{} more match{}", hit.more, if hit.more == 1 { "" } else { "es" })),
-                                    );
-                                    est_height += 18.;
-                                }
-                                est_height += (hit.snippets.len() as f32) * 38. + 6.;
-                                nested = nested.child(group);
-                            }
-                        }
+                        est_height = 4. + top_h + (if show_all { overflow_h } else { 0. }) + 28. - 1.;
                     }
                 }
                 let nested_element: AnyElement = if !q.is_empty() || crate::motion::reduced() {
@@ -2770,24 +2937,46 @@ pub(super) fn open_with_entries(editors: &crate::editors::Editors, path: &Path, 
 }
 
 /// The apps `path` can be opened in, each with its icon. A folder is offered
-/// only to editors that open folders.
+/// only to editors that open folders; HTML documents also offer web browsers.
 fn editor_entries(editors: &crate::editors::Editors, path: &Path, dir: bool) -> Vec<crate::menu::Entry> {
     use crate::menu::{Entry, Item};
-    let mut entries: Vec<Entry> = editors
+    let app_item = |editor: &crate::editors::Editor| {
+        let (app, target) = (editor.app.clone(), path.to_path_buf());
+        let item = Item::new(editor.name.clone())
+            .on_click(move |_, _| crate::editors::open(&app, &target));
+        Entry::Item(match &editor.icon {
+            Some(png) => item.image(png.clone()),
+            None => item.icon(IconName::ExternalLink),
+        })
+    };
+
+    let mut entries = Vec::new();
+    if !dir && crate::editors::is_html(path) {
+        entries.push(Entry::Label("Browsers".into()));
+        if editors.browsers.is_empty() {
+            let target = path.to_path_buf();
+            entries.push(Entry::Item(
+                Item::new("Default Browser")
+                    .icon(IconName::Globe)
+                    .on_click(move |_, _| crate::editors::open_default(&target)),
+            ));
+        } else {
+            entries.extend(editors.browsers.iter().map(app_item));
+        }
+        entries.push(Entry::Separator);
+        entries.push(Entry::Label("Editors".into()));
+    }
+
+    let code_entries: Vec<Entry> = editors
         .list
         .iter()
         .filter(|e| !dir || e.folders)
-        .map(|editor| {
-            let (app, target) = (editor.app.clone(), path.to_path_buf());
-            let item = Item::new(editor.name.clone()).on_click(move |_, _| crate::editors::open(&app, &target));
-            Entry::Item(match &editor.icon {
-                Some(png) => item.image(png.clone()),
-                None => item.icon(IconName::ExternalLink),
-            })
-        })
+        .map(app_item)
         .collect();
-    if entries.is_empty() {
+    if code_entries.is_empty() {
         entries.push(Entry::Item(Item::new("No editors found").disabled(true)));
+    } else {
+        entries.extend(code_entries);
     }
     entries
 }
@@ -2896,5 +3085,27 @@ mod thread_order_tests {
         assert_eq!(super::activity_pill_label(2, 0, 1), "Working · 2");
         assert_eq!(super::activity_pill_label(0, 1, 0), "Needs you · 1");
         assert_eq!(super::activity_pill_label(2, 1, 0), "Needs you · 1 · 2 live");
+    }
+
+    #[test]
+    fn partition_project_threads_caps_at_five_and_keeps_older_active_thread_visible() {
+        use super::partition_project_threads;
+
+        assert_eq!(
+            partition_project_threads(&[0, 1, 2, 3, 4], Some(2), false),
+            (vec![0, 1, 2, 3, 4], vec![])
+        );
+        assert_eq!(
+            partition_project_threads(&[0, 1, 2, 3, 4, 5, 6, 7], Some(0), false),
+            (vec![0, 1, 2, 3, 4], vec![5, 6, 7])
+        );
+        assert_eq!(
+            partition_project_threads(&[0, 1, 2, 3, 4, 5, 6, 7], Some(6), false),
+            (vec![0, 1, 2, 3, 6], vec![4, 5, 7])
+        );
+        assert_eq!(
+            partition_project_threads(&[0, 1, 2, 3, 4, 5, 6], Some(6), true),
+            (vec![0, 1, 2, 3, 4, 5, 6], vec![])
+        );
     }
 }

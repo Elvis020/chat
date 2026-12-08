@@ -1005,7 +1005,11 @@ write the plan to a Markdown or other file in the project unless the user explic
 
 The chat draws images inline. To show the user an image file (a screenshot, a chart, a rendered design), write a \
 Markdown image with its absolute path, such as ![chart](/abs/path/chart.png); PNG, JPEG, GIF, WebP, BMP and TIFF \
-are drawn. Do this only when seeing the image helps the user, not for every image you touch.";
+are drawn. Do this only when seeing the image helps the user, not for every image you touch.
+
+When the prompt names a specific file or module, read it first and avoid reading other files unless a missing symbol \
+or type requires it. Batch independent tool calls, run one targeted verification command, and report pre-existing \
+failures outside the requested module briefly without investigating them unless asked.";
 
 /// Session-level override authorizing explicit git commit, push, and PR actions
 /// inside Chat even when global `AGENTS.md` or `CLAUDE.md` forbids them.

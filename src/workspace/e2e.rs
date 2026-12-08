@@ -497,31 +497,40 @@ wait_for_test finish-build
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
-/// Notifications fire when a turn finishes or the agent needs clarification,
-/// even if Chat is in front and viewing that thread, unless notifications are off.
+/// Smart-focus notifications:
+/// - Active visible thread plays the category sound (when `sound_when_focused` is on)
+///   while suppressing duplicate OS banners and in-app toasts.
+/// - Out-of-view threads (another thread, a non-Chat tab, or unfocused window) post
+///   OS notifications, play distinct sounds for Done / Attention / Error, and render
+///   clickable in-app toast cards that jump straight to the thread and clear on open/answer.
 #[gpui::test]
-fn notifications_fire_for_finished_turn_and_clarification_even_when_seen(cx: &mut TestAppContext) {
+fn smart_focus_notifications_sounds_and_toasts(cx: &mut TestAppContext) {
+    use crate::settings::{NotificationKind, NotificationSound};
+
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let _ = crate::notify::take_posted_for_test();
+    let _ = crate::notify::take_sounds_for_test();
     let (project, config) = fixture();
     let mut d = boot(cx, &config);
     d.cx.simulate_resize(gpui::size(px(900.), px(700.)));
     d.settle();
 
+    // 1. Active visible thread: plays Done chime (`Glass`), suppresses visual banner & toast.
+    let mut first_id = 0usize;
+    let mut first_gen = 0u64;
     let ws = d.ws.clone();
     d.cx.update(|window, cx| {
         ws.update(cx, |s, cx| {
             s.new_thread(&super::NewThread, window, cx);
             s.window_active = true;
-            let (id, generation) = {
-                let t = s.current_thread_mut().unwrap();
-                t.state = crate::model::ThreadState::Running;
-                (t.id, t.session.as_ref().unwrap().generation)
-            };
-            s.on_event(id, generation, crate::agent::Event::Text("All done.".into()), cx);
+            let t = s.current_thread_mut().unwrap();
+            t.state = crate::model::ThreadState::Running;
+            first_id = t.id;
+            first_gen = t.session.as_ref().unwrap().generation;
+            s.on_event(first_id, first_gen, crate::agent::Event::Text("All done.".into()), cx);
             s.on_event(
-                id,
-                generation,
+                first_id,
+                first_gen,
                 crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)),
                 cx,
             );
@@ -529,60 +538,233 @@ fn notifications_fire_for_finished_turn_and_clarification_even_when_seen(cx: &mu
     });
     d.settle();
 
-    let posted = crate::notify::take_posted_for_test();
-    assert_eq!(
-        posted.len(),
-        1,
-        "finishing a turn must post a notification even when the thread is seen"
+    assert!(
+        crate::notify::take_posted_for_test().is_empty(),
+        "active visible thread must suppress duplicate OS banner"
     );
-    assert!(posted[0].3.contains("All done."));
+    assert!(
+        !d.read(|s| s.has_toast_for(first_id)),
+        "active visible thread must not show an in-app toast"
+    );
+    assert_eq!(
+        crate::notify::take_sounds_for_test(),
+        vec![NotificationSound::Glass],
+        "active visible thread still plays Done chime by default"
+    );
 
+    // Turning off `sound_when_focused` silences chimes on the active visible thread.
     d.act(|s, cx| {
-        let t = s.current_thread().unwrap();
-        let id = t.id;
-        let generation = t.session.as_ref().unwrap().generation;
-        s.window_active = true;
+        s.settings.sound_when_focused = Some(false);
+        let t = s.current_thread_mut().unwrap();
+        t.state = crate::model::ThreadState::Running;
         s.on_event(
-            id,
-            generation,
-            crate::agent::Event::Ask {
-                id: 1,
-                message: "Which port?".into(),
-                questions: vec![crate::agent::Question {
-                    field: "port".into(),
-                    title: None,
-                    prompt: Some("Which port?".into()),
-                    kind: crate::agent::QuestionKind::Yes,
-                    required: true,
+            first_id,
+            first_gen,
+            crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)),
+            cx,
+        );
+    });
+    assert!(crate::notify::take_sounds_for_test().is_empty());
+
+    // 2. Background thread (while viewing a second thread): Done, Attention, and Error
+    //    post OS banners, play their distinct sounds, and render clickable in-app toasts.
+    let mut second_id = 0usize;
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.settings.sound_when_focused = None;
+            s.new_thread(&super::NewThread, window, cx);
+            s.window_active = true;
+            second_id = s.current_thread().unwrap().id;
+        });
+    });
+    d.settle();
+    assert_ne!(first_id, second_id);
+
+    // Background thread finishes -> Done banner + Glass sound + toast card.
+    d.act(|s, cx| {
+        let t = s.projects[s.project]
+            .threads
+            .iter_mut()
+            .find(|t| t.id == first_id)
+            .unwrap();
+        t.state = crate::model::ThreadState::Running;
+        s.on_event(
+            first_id,
+            first_gen,
+            crate::agent::Event::Text("Background build finished.".into()),
+            cx,
+        );
+        s.on_event(
+            first_id,
+            first_gen,
+            crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)),
+            cx,
+        );
+    });
+    d.settle();
+
+    let posted = crate::notify::take_posted_for_test();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].thread, first_id);
+    assert_eq!(posted[0].kind, NotificationKind::Done);
+    assert!(posted[0].body.contains("Background build finished."));
+    assert_eq!(
+        crate::notify::take_sounds_for_test(),
+        vec![NotificationSound::Glass]
+    );
+    let toast_sel: &'static str =
+        Box::leak(format!("notification-toast-{first_id}").into_boxed_str());
+    assert!(
+        d.cx.debug_bounds(toast_sel).is_some(),
+        "background completion must render an in-app toast card"
+    );
+
+    // Background thread needs attention -> replaces toast in place, plays Ping, posts Attention banner.
+    d.act(|s, cx| {
+        let t = s.projects[s.project]
+            .threads
+            .iter_mut()
+            .find(|t| t.id == first_id)
+            .unwrap();
+        t.state = crate::model::ThreadState::Running;
+        s.on_event(
+            first_id,
+            first_gen,
+            crate::agent::Event::Permission {
+                id: 99,
+                tool: "bash".into(),
+                title: "Run deploy script".into(),
+                answers: vec![crate::agent::Answer {
+                    id: "allow".into(),
+                    name: "Allow".into(),
+                    allow: true,
                 }],
             },
             cx,
         );
     });
-    let ask_posted = crate::notify::take_posted_for_test();
-    assert_eq!(ask_posted.len(), 1);
-    assert!(ask_posted[0].3.contains("Which port?"));
+    d.settle();
 
+    let attn = crate::notify::take_posted_for_test();
+    assert_eq!(attn.len(), 1);
+    assert_eq!(attn[0].kind, NotificationKind::Attention);
+    assert!(attn[0].body.contains("Needs permission: Run deploy script"));
+    assert_eq!(
+        crate::notify::take_sounds_for_test(),
+        vec![NotificationSound::Ping]
+    );
+    assert_eq!(
+        d.read(|s| s.toasts.len()),
+        1,
+        "newer notification on the same thread must replace its toast in place"
+    );
+
+    // Clicking the in-app toast jumps straight to that background thread and clears the toast.
+    let center = d.cx.debug_bounds(toast_sel).unwrap().center();
+    d.cx.simulate_click(center, gpui::Modifiers::none());
+    d.settle();
+    assert_eq!(
+        d.read(|s| s.current_thread().unwrap().id),
+        first_id,
+        "clicking an in-app toast must open its thread"
+    );
+    assert!(
+        !d.read(|s| s.has_toast_for(first_id)),
+        "opening the thread must dismiss its toast"
+    );
+
+    // 3. Unfocused window (`window_active = false`) on Error -> posts Error banner + Basso sound,
+    //    and category / master toggles selectively suppress events.
     d.act(|s, cx| {
-        s.settings.notifications = Some(false);
-        let t = s.current_thread().unwrap();
-        let id = t.id;
-        let generation = t.session.as_ref().unwrap().generation;
+        s.window_active = false;
+        let t = s.current_thread_mut().unwrap();
+        t.state = crate::model::ThreadState::Running;
         s.on_event(
-            id,
-            generation,
+            first_id,
+            first_gen,
+            crate::agent::Event::TurnEnded(Err(crate::agent::Failure::Other(
+                "Rate limit exceeded".into(),
+            ))),
+            cx,
+        );
+    });
+    d.settle();
+
+    let err_posted = crate::notify::take_posted_for_test();
+    assert_eq!(err_posted.len(), 1);
+    assert_eq!(err_posted[0].kind, NotificationKind::Error);
+    assert!(err_posted[0].body.contains("Rate limit exceeded"));
+    assert_eq!(
+        crate::notify::take_sounds_for_test(),
+        vec![NotificationSound::Basso]
+    );
+
+    // Per-category toggle disables Attention while leaving Done active with a custom sound.
+    d.act(|s, cx| {
+        s.settings.set_category_flag(NotificationKind::Attention, false);
+        s.settings.set_sound_for(NotificationKind::Done, NotificationSound::Hero);
+        s.on_event(
+            first_id,
+            first_gen,
             crate::agent::Event::Ask {
                 id: 2,
-                message: "Ignored?".into(),
+                message: "Muted attention?".into(),
                 questions: Vec::new(),
             },
             cx,
         );
     });
     assert!(
-        crate::notify::take_posted_for_test().is_empty(),
-        "disabled notifications must not post"
+        crate::notify::take_posted_for_test().is_empty()
+            && crate::notify::take_sounds_for_test().is_empty(),
+        "disabled Attention category must suppress both banner and sound"
     );
+
+    d.act(|s, cx| {
+        let t = s.current_thread_mut().unwrap();
+        t.state = crate::model::ThreadState::Running;
+        s.on_event(
+            first_id,
+            first_gen,
+            crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)),
+            cx,
+        );
+    });
+    assert_eq!(crate::notify::take_posted_for_test().len(), 1);
+    assert_eq!(
+        crate::notify::take_sounds_for_test(),
+        vec![NotificationSound::Hero]
+    );
+
+    // Master switch disables everything.
+    d.act(|s, cx| {
+        s.settings.notifications = Some(false);
+        let t = s.current_thread_mut().unwrap();
+        t.state = crate::model::ThreadState::Running;
+        s.on_event(
+            first_id,
+            first_gen,
+            crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Finished)),
+            cx,
+        );
+    });
+    assert!(
+        crate::notify::take_posted_for_test().is_empty()
+            && crate::notify::take_sounds_for_test().is_empty(),
+        "master notifications switch off must silence all banners and sounds"
+    );
+
+    // 4. Preferences exposes all OpenCode-style notification rows under Chat -> Notifications.
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.open_prefs(&super::OpenPreferences, window, cx);
+            s.prefs_search.update(cx, |i, cx| i.set_value("notify", window, cx));
+        });
+    });
+    d.settle();
+    assert!(d.cx.debug_bounds("pref-row:Turn finished").is_some());
+    assert!(d.cx.debug_bounds("pref-row:Needs attention").is_some());
+    assert!(d.cx.debug_bounds("pref-row:Errors").is_some());
 
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
@@ -2295,7 +2477,11 @@ fn offers_other_editors(cx: &mut TestAppContext) {
         icon: icon.then(|| PathBuf::from("/nonexistent/icon.png")),
         folders,
     };
-    let editors = crate::editors::Editors { list: vec![fake("Coder", true, true), fake("Jotter", false, false)], finder: None };
+    let editors = crate::editors::Editors {
+        list: vec![fake("Coder", true, true), fake("Jotter", false, false)],
+        browsers: vec![fake("Arc", true, false), fake("Safari", false, false)],
+        finder: None,
+    };
     let file = project.join("src/main.rs");
     let opened = file.clone();
     d.act(move |s, cx| {
@@ -2354,6 +2540,29 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).expect("a menu on the folder");
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]"]);
+    d.cx.simulate_click(point(px(1.), px(300.)), Modifiers::none());
+    d.settle();
+
+    // On an `.html` file, Open with includes installed browsers ahead of editors.
+    let html_file = project.join("preview.html");
+    std::fs::write(&html_file, "<!doctype html><h1>Hello</h1>\n").unwrap();
+    let opened_html = html_file.clone();
+    d.act(move |s, cx| {
+        s.open(TabKind::File(opened_html), cx);
+    });
+    let button = d
+        .cx
+        .debug_bounds(super::panes::OPEN_WITH)
+        .expect("an Open with button in the HTML file's header");
+    d.cx.simulate_click(button.center(), Modifiers::none());
+    d.settle();
+    let (html_items, _) = labels(&mut d).expect("a list of browsers and editors for HTML");
+    assert_eq!(
+        html_items,
+        ["Arc [img]", "Safari", "Coder [img]", "Jotter", "Reveal in Finder"]
+    );
+    d.keys("escape");
+
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -3665,6 +3874,14 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
         t.state = crate::model::ThreadState::Done;
         t.usage = Some((255_000, 1_000_000));
         s.maybe_auto_handoff(old_id, cx);
+        assert_eq!(
+            s.current_thread().unwrap().id,
+            old_id,
+            "25% of a 1.0M window stays in the current thread"
+        );
+        let t = s.current_thread_mut().unwrap();
+        t.usage = Some((760_000, 1_000_000));
+        s.maybe_auto_handoff(old_id, cx);
         cx.notify();
     });
     d.settle();
@@ -3756,6 +3973,23 @@ fn skills_side_tab_keeps_summary_and_profiles_sticky_above_scroll_area(cx: &mut 
         scroll_bounds.top() >= profile_bounds.bottom(),
         "Skills scroll area ({scroll_bounds:?}) must sit below sticky profile bar ({profile_bounds:?})"
     );
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn cmd_l_toggles_right_side_panel(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.cx.simulate_resize(gpui::size(px(1100.), px(700.)));
+    d.settle();
+
+    assert!(d.read(|s| s.side_open), "right side panel starts open");
+    d.keys("cmd-l");
+    assert!(!d.read(|s| s.side_open), "⌘L closes the right side panel");
+    d.keys("cmd-l");
+    assert!(d.read(|s| s.side_open), "⌘L reopens the right side panel");
 
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }

@@ -3,6 +3,8 @@
 
 use crate::context_pack::{clamp_summary, read_head_sha, truncate_utf8};
 use ignore::WalkBuilder;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -55,6 +57,166 @@ const STALE_CHANGED_THRESHOLD: usize = 5;
 const MAX_CACHE_ENTRIES: usize = 128;
 const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 3200;
+const MAX_SESSION_NOTES: usize = 5;
+const MAX_NOTES_BYTES: usize = 900;
+
+#[derive(Clone, Debug, Deserialize)]
+struct TacticalNote {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    scope: String,
+    text: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    commit_sha: Option<String>,
+}
+
+fn indexer_home_from_env() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("CODEBASE_INDEXER_HOME") {
+        let s = custom.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codebase-indexer"))
+}
+
+fn repo_slug(root: &Path) -> String {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let raw_name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+    let clean: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let name = clean.trim_matches('-');
+    let name = if name.is_empty() { "repo" } else { name };
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("{name}-{}", &digest[..8])
+}
+
+fn resolve_store_base(root: &Path) -> PathBuf {
+    let local = root.join(".codebase-indexer");
+    if local.join("docs").is_dir() || local.join("notes.jsonl").is_file() {
+        return local;
+    }
+    if let Some(home) = indexer_home_from_env() {
+        let ext = home.join("repos").join(repo_slug(root));
+        if ext.join("docs").is_dir() || ext.join("notes.jsonl").is_file() {
+            return ext;
+        }
+    }
+    local
+}
+
+fn resolve_docs_dir(root: &Path) -> PathBuf {
+    resolve_store_base(root).join("docs")
+}
+
+fn read_notes_file(path: &Path) -> Vec<TacticalNote> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            serde_json::from_str::<TacticalNote>(trimmed).ok()
+        })
+        .filter(|n| !n.text.trim().is_empty())
+        .collect()
+}
+
+fn changed_files_for_note_sha(root: &Path, since_sha: Option<&str>) -> HashSet<String> {
+    let mut changed = HashSet::new();
+    if let Some(sha) = since_sha.filter(|s| !s.is_empty())
+        && let Ok(out) = Command::new("git")
+            .args(["-C", &root.to_string_lossy(), "diff", "--name-only", &format!("{sha}..HEAD")])
+            .stdin(Stdio::null())
+            .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let p = line.trim();
+            if !p.is_empty() {
+                changed.insert(p.to_string());
+            }
+        }
+    }
+    if let Ok(out) = Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "status", "--porcelain"])
+        .stdin(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.len() > 3 {
+                let mut path = line[3..].trim();
+                if let Some((_, rhs)) = path.split_once(" -> ") {
+                    path = rhs.trim();
+                }
+                if !path.is_empty() {
+                    changed.insert(path.to_string());
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn active_notes_section(root: &Path) -> Option<String> {
+    let repo_notes = read_notes_file(&resolve_store_base(root).join("notes.jsonl"));
+    let global_notes = indexer_home_from_env()
+        .map(|h| read_notes_file(&h.join("global-notes.jsonl")))
+        .unwrap_or_default();
+    if repo_notes.is_empty() && global_notes.is_empty() {
+        return None;
+    }
+
+    let mut diff_cache: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut lines = Vec::new();
+    for note in repo_notes.into_iter().chain(global_notes.into_iter()).rev() {
+        let is_global = note.scope == "global";
+        if !is_global && !note.files.is_empty() {
+            let sha_key = note.commit_sha.clone().unwrap_or_default();
+            let changed = diff_cache
+                .entry(sha_key.clone())
+                .or_insert_with(|| changed_files_for_note_sha(root, note.commit_sha.as_deref()));
+            if note.files.iter().any(|f| changed.contains(f)) {
+                continue;
+            }
+        }
+        let kind = if note.kind.trim().is_empty() { "note" } else { note.kind.trim() };
+        let scope_tag = if is_global { "global/" } else { "" };
+        lines.push(format!("- [{scope_tag}{kind}] {}", note.text.trim()));
+        if lines.len() >= MAX_SESSION_NOTES {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let body = format!(
+        "Tactical notes (verified against current tree):\n{}",
+        lines.join("\n")
+    );
+    Some(truncate_utf8(&body, MAX_NOTES_BYTES).to_string())
+}
 
 /// Zero-token source scan metrics for a project root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +282,7 @@ pub fn invalidate_cache(root: &Path) {
 }
 
 fn latest_docs_mtime_secs(root: &Path) -> Option<u64> {
-    let docs_dir = root.join(".codebase-indexer").join("docs");
+    let docs_dir = resolve_docs_dir(root);
     existing_doc_paths(&docs_dir)
         .iter()
         .filter_map(|p| {
@@ -146,8 +308,8 @@ pub fn session_guidance_for_project(root: &Path) -> Option<String> {
     let report = cached_evaluate_project_sync(root);
     match report.verdict {
         IndexVerdict::Fresh { .. } => {
-            if report.changed_files == 0 {
-                Some(SESSION_GUIDANCE.to_string())
+            let mut out = if report.changed_files == 0 {
+                SESSION_GUIDANCE.to_string()
             } else {
                 let sample = report.changed_sample.join(", ");
                 let more = report.changed_files.saturating_sub(report.changed_sample.len());
@@ -156,13 +318,18 @@ pub fn session_guidance_for_project(root: &Path) -> Option<String> {
                 } else {
                     String::new()
                 };
-                Some(format!(
+                format!(
                     "{SESSION_GUIDANCE}\nIndex drift is {}% ({} source file{} changed since indexing: {sample}{suffix}). Always read those changed files directly from disk instead of trusting cached index descriptions for them.",
                     report.drift_pct,
                     report.changed_files,
                     if report.changed_files == 1 { "" } else { "s" },
-                ))
+                )
+            };
+            if let Some(notes) = active_notes_section(root) {
+                out.push('\n');
+                out.push_str(&notes);
             }
+            Some(out)
         }
         // At 100% drift (`Stale`), pause index guidance until re-indexed to prevent stale-doc hallucinations.
         IndexVerdict::Stale { .. } | IndexVerdict::Eligible { .. } | IndexVerdict::Skip => None,
@@ -252,7 +419,7 @@ pub fn cached_evaluate_project(root: &Path) -> IndexReport {
             max_depth: 0,
             has_comprehensive_claude_md: false,
         },
-        docs_dir: root.join(".codebase-indexer").join("docs"),
+        docs_dir: resolve_docs_dir(root),
         head_sha: read_head_sha(root),
         drift_pct: 0,
         changed_files: 0,
@@ -299,7 +466,7 @@ fn evaluate_project_with_head(root: &Path, head_sha: Option<String>) -> IndexRep
         max_depth,
         has_comprehensive_claude_md,
     };
-    let docs_dir = root.join(".codebase-indexer").join("docs");
+    let docs_dir = resolve_docs_dir(root);
     let existing = existing_doc_paths(&docs_dir);
     let docs_count = existing.len();
     let reindex_threshold = reindex_threshold_for(source_files);
@@ -2358,5 +2525,42 @@ pub fn process(items: &[i32]) -> i32 {
             cached_evaluate_project(dir.path()).verdict,
             IndexVerdict::Fresh { docs_count: 1 }
         );
+    }
+
+    #[test]
+    fn active_notes_filters_stale_notes_and_resolves_repo_slug() {
+        let dir = TempDir::new("notes-and-ext");
+        for i in 0..25 {
+            dir.write(&format!("src/m_{i}.rs"), "pub fn m() {}\n");
+        }
+        let root_str = dir.path().to_string_lossy().to_string();
+        let _ = Command::new("git").args(["-C", &root_str, "init", "-q"]).status();
+        let _ = Command::new("git").args(["-C", &root_str, "add", "src"]).status();
+        let _ = Command::new("git")
+            .args([
+                "-C", &root_str,
+                "-c", "user.name=test",
+                "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false",
+                "-c", "core.hooksPath=/dev/null",
+                "commit", "--no-verify", "-qm", "init",
+            ])
+            .status();
+        let sha = read_head_sha(dir.path()).unwrap_or_default();
+
+        dir.write(".codebase-indexer/docs/architecture.md", "# Arch\n");
+        dir.write(
+            ".codebase-indexer/notes.jsonl",
+            &format!(
+                "{{\"kind\":\"gotcha\",\"scope\":\"repo\",\"text\":\"Fresh note about m_1\",\"files\":[\"src/m_1.rs\"],\"commit_sha\":\"{sha}\"}}\n\
+                 {{\"kind\":\"quirk\",\"scope\":\"repo\",\"text\":\"Stale note about modified m_0\",\"files\":[\"src/m_0.rs\"],\"commit_sha\":\"{sha}\"}}\n"
+            ),
+        );
+        dir.write("src/m_0.rs", "pub fn m() { let _changed = 1; }\n");
+
+        let section = active_notes_section(dir.path()).expect("fresh note should remain");
+        assert!(section.contains("Fresh note about m_1"));
+        assert!(!section.contains("Stale note about modified m_0"));
+        assert!(!repo_slug(dir.path()).is_empty());
     }
 }

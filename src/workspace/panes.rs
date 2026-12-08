@@ -218,7 +218,7 @@ fn code_row(colors: Palette, select: Option<&Select>, n: usize) -> Div {
         .justify_center()
         .cursor_pointer()
         .child(mark)
-        .when(adds, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Add to chat · ⌘ L").build(w, cx)))
+        .when(adds, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Add to chat · ⌘ ⇧ L").build(w, cx)))
         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
             down.update(cx, |s, cx| s.press_gutter(press_source.clone(), n, e.modifiers.shift, window, cx)).ok();
         });
@@ -495,7 +495,6 @@ struct Pick {
 pub(super) struct Decor<'a> {
     pub symbol: Option<&'a symbols::SymbolMark>,
     pub link: Option<&'a super::lsp::Link>,
-    pub tints: symbols::Tints,
 }
 impl Decor<'_> {
     fn row(&self, source: &LineSource, row: usize) -> symbols::RowMarks<'_> {
@@ -805,7 +804,7 @@ impl Workspace {
                 .map(|i| {
                     let line = file.lines[i].clone();
                     let marks = file.highlights.as_ref().and_then(|h| h.line(colors.dark, i)).cloned().unwrap_or_default();
-                    let decor = Decor { symbol: symbol.as_ref(), link: link.as_ref(), tints };
+                    let decor = Decor { symbol: symbol.as_ref(), link: link.as_ref() };
                     let row_marks = decor.row(&source, i);
                     let linked = row_marks.link.is_some();
                     let marks = symbols::overlay(marks, &line, row_marks, tints);
@@ -1250,7 +1249,7 @@ impl Workspace {
                                     .filter(|marks| marks.iter().all(|(r, _)| r.end <= line.text.len() && line.text.is_char_boundary(r.end)))
                                     .cloned()
                                     .unwrap_or_default();
-                                let decor = Decor { symbol: symbol_sbs.as_ref(), link: link_sbs.as_ref(), tints };
+                                let decor = Decor { symbol: symbol_sbs.as_ref(), link: link_sbs.as_ref() };
                                 let row_marks = decor.row(&source_sbs, n);
                                 let linked = row_marks.link.is_some();
                                 let marks = symbols::overlay(marks, &line.text, row_marks, tints);
@@ -1332,7 +1331,7 @@ impl Workspace {
                             .filter(|marks| marks.iter().all(|(r, _)| r.end <= line.text.len() && line.text.is_char_boundary(r.end)))
                             .cloned()
                             .unwrap_or_default();
-                        let decor = Decor { symbol: symbol_u.as_ref(), link: link_u.as_ref(), tints };
+                        let decor = Decor { symbol: symbol_u.as_ref(), link: link_u.as_ref() };
                         let row_marks = decor.row(&source_u, n);
                         let linked = row_marks.link.is_some();
                         let marks = symbols::overlay(marks, &line.text, row_marks, tints);

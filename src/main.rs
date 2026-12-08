@@ -32,6 +32,7 @@ use workspace::*;
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-b", ToggleThreads, None),
+        KeyBinding::new("cmd-l", ToggleSide, None),
         KeyBinding::new("cmd-alt-b", ToggleSide, None),
         KeyBinding::new("cmd-n", NewThread, None),
         KeyBinding::new("cmd-o", AddProject, None),
@@ -85,7 +86,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-enter", AskSubmit, Some("Ask")),
         KeyBinding::new("escape", AskSkip, Some("Ask")),
         KeyBinding::new("cmd-,", OpenPreferences, None),
-        KeyBinding::new("cmd-l", AddToChat, None),
+        KeyBinding::new("cmd-shift-l", AddToChat, None),
         KeyBinding::new("f12", GoToDefinition, None),
         KeyBinding::new("shift-f12", FindReferences, None),
         KeyBinding::new("ctrl--", GoBack, None),

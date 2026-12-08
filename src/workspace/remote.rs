@@ -733,10 +733,12 @@ impl Workspace {
                             id: permission,
                             answer,
                         });
-                        if !t.awaiting_user() && t.state == ThreadState::Waiting {
-                            t.state = ThreadState::Running;
-                        }
+                        t.resume_from_wait();
                         t.invalidate_transcript();
+                        let cleared = (!t.awaiting_user()).then_some(t.id);
+                        if let Some(tid) = cleared {
+                            self.clear_thread_attention(tid);
+                        }
                         self.save_soon(cx);
                     }
                 }
@@ -822,10 +824,12 @@ impl Workspace {
             None => crate::model::AskOutcome::Skipped,
         });
         t.send(Command::Reply { id: ask, replies });
-        if !t.awaiting_user() && t.state == ThreadState::Waiting {
-            t.state = ThreadState::Running;
-        }
+        t.resume_from_wait();
         t.invalidate_transcript();
+        let still_waiting = t.awaiting_user();
+        if !still_waiting {
+            self.clear_thread_attention(id);
+        }
         // The Mac's card for it is done too.
         self.ask_errors.remove(&(id, ask));
         self.ask_inputs

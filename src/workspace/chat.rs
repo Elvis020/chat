@@ -363,6 +363,47 @@ fn legacy_copy_footers(
     footers
 }
 
+/// Flatten multi-line titles or answers into one space-separated line,
+/// trimming per-line indentation so truncation keeps meaningful text.
+fn collapse_lines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if trimmed.contains('\t') {
+            out.push_str(&trimmed.replace('\t', " "));
+        } else {
+            out.push_str(trimmed);
+        }
+    }
+    out
+}
+
+fn compact_title_for_root(raw: &str, root: Option<&Path>, max_chars: usize) -> String {
+    let single = collapse_lines(raw);
+    let shortened = if let Some(root) = root {
+        let root_str = root.to_string_lossy();
+        let root_no_slash = root_str.trim_start_matches('/');
+        let with_slash = format!("{root_str}/");
+        let no_slash = format!("{root_no_slash}/");
+        if single.contains(&with_slash) {
+            single.replace(&with_slash, "")
+        } else if !root_no_slash.is_empty() && single.contains(&no_slash) {
+            single.replace(&no_slash, "")
+        } else {
+            single
+        }
+    } else {
+        single
+    };
+    middle_truncate(&shortened, max_chars)
+}
+
 /// Truncate long text in the middle so both the leading context and the
 /// trailing filename or clause remain visible.
 fn middle_truncate(text: &str, max_chars: usize) -> String {
@@ -733,16 +774,16 @@ fn tool_kind_icon(kind: Kind) -> Icon {
     }
 }
 
-/// Look up the turn's duration for an activity run: live elapsed time while
-/// running, or the enclosing `TurnEnded` duration once finished.
+/// Look up the turn's duration for an activity run: live active work duration
+/// while running, or the enclosing `TurnEnded` duration once finished.
 fn turn_duration_for_run(
     blocks: &[Block],
     end: usize,
     live: bool,
-    turn_began: Option<i64>,
+    live_worked_ms: Option<u64>,
 ) -> Option<u64> {
     if live {
-        return turn_began.map(|at| (crate::model::now_ms() - at).max(0) as u64);
+        return live_worked_ms;
     }
     for block in blocks.get(end..).unwrap_or(&[]) {
         match block {
@@ -946,7 +987,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// ⌘ L: add the selected lines of a file or diff, or else the transcript's
+    /// ⌘ ⇧ L: add the selected lines of a file or diff, or else the transcript's
     /// selected text, to the message being written.
     pub(super) fn add_to_chat(&mut self, _: &AddToChat, window: &mut Window, cx: &mut Context<Self>) {
         let added = match self.line_selection.take().or_else(|| self.code_text_lines()) {
@@ -981,7 +1022,7 @@ impl Workspace {
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(IconName::Plus).size(px(12.)))
             .child("Add to chat")
-            .child(div().text_color(rgb(colors.quiet)).child("⌘ L"))
+            .child(div().text_color(rgb(colors.quiet)).child("⌘ ⇧ L"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|s, _, window, cx| s.add_to_chat(&AddToChat, window, cx)))
     }
@@ -1149,22 +1190,7 @@ impl Workspace {
     /// Shorten an embedded project root path and middle-truncate long titles so
     /// the trailing filename or argument stays visible.
     fn compact_title(&self, raw: &str, max_chars: usize) -> String {
-        let shortened = if let Some(root) = self.current_project().path.as_deref() {
-            let root_str = root.to_string_lossy();
-            let root_no_slash = root_str.trim_start_matches('/');
-            let with_slash = format!("{root_str}/");
-            let no_slash = format!("{root_no_slash}/");
-            if raw.contains(&with_slash) {
-                raw.replace(&with_slash, "")
-            } else if !root_no_slash.is_empty() && raw.contains(&no_slash) {
-                raw.replace(&no_slash, "")
-            } else {
-                raw.to_string()
-            }
-        } else {
-            raw.to_string()
-        };
-        middle_truncate(&shortened, max_chars)
+        compact_title_for_root(raw, self.current_project().path.as_deref(), max_chars)
     }
 
     /// A file path as a mono name and a quiet folder, relative to the project:
@@ -1572,11 +1598,10 @@ impl Workspace {
             })
     }
 
-    fn working_header(&self, colors: Palette, ready: bool, turn_began: Option<i64>) -> Stateful<Div> {
+    fn working_header(&self, colors: Palette, ready: bool, worked_ms: Option<u64>) -> Stateful<Div> {
         let label = if !ready {
             "Starting the agent…".to_string()
-        } else if let Some(at) = turn_began {
-            let elapsed = (crate::model::now_ms() - at).max(0) as u64;
+        } else if let Some(elapsed) = worked_ms {
             if elapsed >= 1000 {
                 format!("Working for {}", duration(elapsed))
             } else {
@@ -1614,7 +1639,7 @@ impl Workspace {
     ) -> Div {
         let thread_id = thread.id;
         let slice = &thread.blocks[start..end];
-        let elapsed_ms = turn_duration_for_run(&thread.blocks, end, live, thread.turn_began);
+        let elapsed_ms = turn_duration_for_run(&thread.blocks, end, live, thread.active_turn_worked_ms());
         let any_running = live
             || slice
                 .iter()
@@ -2129,6 +2154,9 @@ impl Workspace {
     /// so a sequence of allow/deny steps stays easy to scan.
     fn permission_block(&self, colors: Palette, permission: &Permission, cx: &mut Context<Self>) -> Div {
         let id = permission.id;
+        let full_title = permission.title.trim();
+        let tip_text = (full_title.chars().count() > 76 || full_title.contains(['\n', '\r']))
+            .then(|| middle_truncate(full_title, 600));
         let title = self.compact_title(&permission.title, 76);
         if let Some(chosen) = &permission.chosen {
             let allowed = permission.allowed();
@@ -2137,24 +2165,27 @@ impl Workspace {
                 Some(false) => (colors.red_tint, colors.red),
                 None => (colors.panel, colors.muted),
             };
-            return row()
+            let settled = row()
+                .id(SharedString::from(format!("permission-settled-{id}")))
                 .h(px(24.))
                 .px(px(8.))
                 .gap(px(6.))
+                .overflow_hidden()
                 .items_center()
                 .text_size(px(crate::theme::scaled_ui(11.5)))
+                .when_some(tip_text, |s, tip| {
+                    s.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                })
                 .child(
                     icon(Glyph::ShieldCheck)
                         .size(px(12.))
                         .text_color(rgb(tint_fg)),
                 )
                 .child(
-                    div()
+                    one_line(title, 18.)
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_color(rgb(colors.quiet))
-                        .child(title),
+                        .text_color(rgb(colors.quiet)),
                 )
                 .child(
                     div()
@@ -2168,8 +2199,9 @@ impl Workspace {
                         .text_color(rgb(tint_fg))
                         .child(chosen.clone()),
                 );
+            return div().child(settled);
         }
-        let mut actions = row().gap_2();
+        let mut actions = row().flex_shrink_0().gap_2();
         for (i, Answer { id: answer, name, allow }) in permission.answers.iter().enumerate() {
             let (answer, name, allow) = (answer.clone(), name.clone(), *allow);
             actions = actions.child(
@@ -2206,8 +2238,17 @@ impl Workspace {
                     .pr_2()
                     .py(px(6.))
                     .gap_2()
-                    .child(icon(Glyph::ShieldCheck).text_color(rgb(colors.blue)))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(icon(Glyph::ShieldCheck).flex_shrink_0().text_color(rgb(colors.blue)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("permission-pending-title-{id}")))
+                            .flex_1()
+                            .min_w_0()
+                            .when_some(tip_text, |s, tip| {
+                                s.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            })
+                            .child(one_line(title, 18.)),
+                    )
                     .child(actions),
             )
     }
@@ -2227,7 +2268,7 @@ impl Workspace {
             Some(outcome) => {
                 let (summary_text, answers) = match outcome {
                     AskOutcome::Answered(answers) if answers.len() == 1 => {
-                        (format!("Answered · {}", answers[0].1), Some(answers))
+                        (format!("Answered · {}", collapse_lines(&answers[0].1)), Some(answers))
                     }
                     AskOutcome::Answered(answers) if !answers.is_empty() => {
                         (format!("Answered · {} questions", answers.len()), Some(answers))
@@ -2256,7 +2297,7 @@ impl Workspace {
                             }))
                     })
                     .child(icon(Glyph::Message).size(px(13.)).text_color(rgb(colors.quiet)))
-                    .child(div().flex_1().min_w_0().truncate().child(summary_text))
+                    .child(one_line(summary_text, 18.).flex_1().min_w_0())
                     .when(expandable, |s| {
                         s.child(
                             icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
@@ -2484,7 +2525,12 @@ impl Workspace {
         .detach();
     }
 
-    fn composer_context_shelf(&self, colors: Palette, thread: &Thread) -> Option<Div> {
+    fn composer_context_shelf(
+        &self,
+        colors: Palette,
+        thread: &Thread,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let project = self.current_project();
         let project_name = project.path.as_ref().map(|_| project.name.clone());
         let branch = project
@@ -2493,11 +2539,12 @@ impl Workspace {
             .and_then(|root| self.git_snapshots.get(root))
             .and_then(|res| res.as_ref().ok())
             .map(|snap| snap.branch.clone());
+        let started = !thread.blocks.is_empty() && !thread.unloaded;
         let usage_pct = thread
             .usage
             .filter(|(_, size)| *size > 0)
             .map(|(used, size)| ((used as f64 / size as f64) * 100.0).round().clamp(0.0, 100.0) as u64);
-        if branch.is_none() && project_name.is_none() && usage_pct.is_none() {
+        if branch.is_none() && project_name.is_none() && usage_pct.is_none() && !started {
             return None;
         }
 
@@ -2506,6 +2553,196 @@ impl Workspace {
             Some(pct) if pct >= 80 => colors.amber,
             _ => colors.muted,
         };
+
+        let fresh_switch = thread.switch.as_ref().filter(|s| s.fresh_thread);
+        let writing_note =
+            fresh_switch.is_some_and(|s| matches!(s.note, crate::model::NoteStage::Writing(_)));
+        let tip = match (thread.usage.filter(|(_, size)| *size > 0), usage_pct) {
+            (Some((used, size)), Some(pct)) => format!(
+                "Context · {} / {} ({pct}%) — Hand off to a fresh thread",
+                super::dashboard::fmt_tokens(used),
+                super::dashboard::fmt_tokens(size)
+            ),
+            _ => "Hand off to a fresh thread".to_string(),
+        };
+        let trigger = row()
+            .id("context-handoff-button")
+            .debug_selector(|| "context-handoff-button".into())
+            .h(px(22.))
+            .px(px(7.))
+            .mx(px(-5.))
+            .gap(px(5.))
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+            .active(|s| s.pt(px(1.)).opacity(0.85))
+            .when_some(usage_pct, |s, pct| {
+                s.child(
+                    row()
+                        .gap(px(4.))
+                        .items_center()
+                        .text_color(rgb(usage_color))
+                        .child(icon(Glyph::Gauge).size(px(12.)))
+                        .child(div().font_family(mono()).child(format!("{pct}%"))),
+                )
+                .child(div().text_color(rgb(colors.quiet)).child("·"))
+            })
+            .map(|s| {
+                if writing_note {
+                    s.child(
+                        row()
+                            .gap(px(5.))
+                            .items_center()
+                            .text_color(rgb(colors.blue))
+                            .child(spinner(colors))
+                            .child("Writing note…"),
+                    )
+                } else if fresh_switch.is_some() {
+                    s.child(
+                        row()
+                            .gap(px(4.))
+                            .items_center()
+                            .text_color(rgb(colors.blue))
+                            .child(icon(IconName::ArrowRight).size(px(11.)))
+                            .child("Handing off…"),
+                    )
+                } else {
+                    s.child(
+                        row()
+                            .gap(px(4.))
+                            .items_center()
+                            .when(!started, |s| s.text_color(rgb(colors.quiet)))
+                            .when(usage_pct.is_none(), |s| {
+                                s.child(icon(IconName::ArrowRight).size(px(11.)))
+                            })
+                            .child("Hand off"),
+                    )
+                }
+            })
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx));
+
+        let right_slot = Some(
+            self.popover_trigger(
+                "context-handoff",
+                trigger,
+                Corner::BottomRight,
+                290.,
+                None,
+                |s, weak, _| {
+                    let thread = s.current_thread();
+                    let empty = thread.is_none_or(|t| t.blocks.is_empty());
+                    let loaded = thread.is_some_and(|t| !t.unloaded && !t.blocks.is_empty());
+                    let busy = thread.is_some_and(|t| t.is_active());
+                    let signed_out = thread.is_some_and(|t| {
+                        s.agent_auth(t.agent) == crate::agent::AuthStatus::SignedOut
+                    });
+                    let pending_fresh = thread
+                        .and_then(|t| t.switch.as_ref())
+                        .filter(|p| p.fresh_thread)
+                        .map(|p| {
+                            (
+                                p.note != crate::model::NoteStage::None,
+                                matches!(p.note, crate::model::NoteStage::Writing(_)),
+                            )
+                        });
+                    let any_switch = thread.is_some_and(|t| t.switch.is_some());
+                    let usage_detail = thread
+                        .and_then(|t| t.usage)
+                        .filter(|(_, size)| *size > 0)
+                        .map(|(used, size)| {
+                            format!(
+                                "{} / {}",
+                                super::dashboard::fmt_tokens(used),
+                                super::dashboard::fmt_tokens(size)
+                            )
+                        });
+
+                    let mut entries = vec![Entry::Section(
+                        icon(IconName::ArrowRight),
+                        if busy {
+                            "Hand off after this turn".into()
+                        } else {
+                            "Hand off to fresh thread".into()
+                        },
+                    )];
+
+                    let waiting_instant = pending_fresh.is_some_and(|(note, _)| !note);
+                    let mut instant_item = Item::new("Hand off")
+                        .icon(IconName::ArrowRight)
+                        .description("Start a fresh thread with a compact digest")
+                        .checked(waiting_instant)
+                        .disabled(!loaded)
+                        .on_click({
+                            let weak = weak.clone();
+                            move |window, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.request_fresh_handoff(false, window, cx);
+                                });
+                            }
+                        });
+                    if empty {
+                        instant_item = instant_item.detail("No messages yet");
+                    } else if waiting_instant {
+                        instant_item = instant_item.detail("After this turn");
+                    }
+                    entries.push(Entry::Item(instant_item));
+
+                    let waiting_note = pending_fresh.filter(|(note, _)| *note);
+                    let mut note_item = Item::new("Hand off with a note")
+                        .icon(icon(Glyph::Pencil))
+                        .description("Have the current agent write a handoff note first")
+                        .checked(waiting_note.is_some())
+                        .disabled(!loaded || signed_out)
+                        .on_click({
+                            let weak = weak.clone();
+                            move |window, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.request_fresh_handoff(true, window, cx);
+                                });
+                            }
+                        });
+                    if empty {
+                        note_item = note_item.detail("No messages yet");
+                    } else if signed_out {
+                        note_item = note_item.detail("Not signed in");
+                    } else if let Some((_, writing)) = waiting_note {
+                        note_item = note_item.detail(if writing {
+                            "Writing note"
+                        } else {
+                            "After this turn"
+                        });
+                    }
+                    entries.push(Entry::Item(note_item));
+
+                    if any_switch {
+                        let weak = weak.clone();
+                        let label = if pending_fresh.is_some() {
+                            "Cancel handoff"
+                        } else {
+                            "Cancel switch"
+                        };
+                        entries.push(Entry::Separator);
+                        entries.push(Entry::Item(Item::new(label).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.cancel_agent_switch(cx));
+                        })));
+                    }
+
+                    entries.push(Entry::Separator);
+                    let mut inspect = Item::new("Inspect context")
+                        .icon(icon(Glyph::Gauge))
+                        .on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.show_side(Side::Budget, cx));
+                        });
+                    if let Some(detail) = usage_detail {
+                        inspect = inspect.detail(detail);
+                    }
+                    entries.push(Entry::Item(inspect));
+                    entries
+                },
+                cx,
+            ),
+        );
 
         Some(
             row()
@@ -2549,16 +2786,7 @@ impl Workspace {
                             )
                         })
                         .child(div().flex_1())
-                        .when_some(usage_pct, |s, pct| {
-                            s.child(
-                                row()
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .text_color(rgb(usage_color))
-                                    .child(icon(Glyph::Gauge).size(px(12.)))
-                                    .child(div().font_family(mono()).child(format!("{pct}%"))),
-                            )
-                        }),
+                        .when_some(right_slot, |s, slot| s.child(slot)),
                 ),
         )
     }
@@ -2572,11 +2800,14 @@ impl Workspace {
         }
         let count = thread.queued.len();
         let can_steer = thread.can_steer_now();
+        let can_interrupt = thread.can_interrupt_now();
         let editing = self.queue_edit.as_ref().filter(|(t, ..)| *t == thread.id);
         let small = px(crate::theme::scaled_ui(12.));
         let button = |id: SharedString| {
+            let selector = id.to_string();
             row()
                 .id(id)
+                .debug_selector(move || selector.clone())
                 .h(px(24.))
                 .px(px(6.))
                 .gap(px(5.))
@@ -2601,6 +2832,10 @@ impl Workspace {
                 return base
                     .py(px(6.))
                     .items_start()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_mouse_down_out(cx.listener(|s, _, window, cx| {
+                        s.close_queued_edit(false, false, window, cx);
+                    }))
                     .child(
                         div()
                             .key_context("QueueEdit")
@@ -2612,12 +2847,14 @@ impl Workspace {
                     )
                     .child(
                         button(format!("queued-cancel-{id}").into())
+                            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                             .child("Cancel")
                             .tooltip(|w, cx| Tooltip::new("Keep it as it was · esc").build(w, cx))
                             .on_click(cx.listener(|s, _, window, cx| s.finish_queued_edit(false, window, cx))),
                     )
                     .child(
                         button(format!("queued-save-{id}").into())
+                            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                             .text_color(rgb(colors.text))
                             .child("Save")
                             .tooltip(|w, cx| Tooltip::new("Save · ↵\nNew line · ⇧↵").build(w, cx))
@@ -2643,6 +2880,7 @@ impl Workspace {
                 .child(
                     div()
                         .id(ElementId::from(SharedString::from(format!("queued-text-{id}"))))
+                        .debug_selector(move || format!("queued-text-{id}"))
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -2660,6 +2898,15 @@ impl Workspace {
                             .child("Steer")
                             .tooltip(|w, cx| Tooltip::new("Send into the running turn now").build(w, cx))
                             .on_click(cx.listener(move |s, _, _, cx| s.steer_queued(id, cx))),
+                    )
+                })
+                .when(!can_steer && can_interrupt, |s| {
+                    s.child(
+                        button(format!("queued-interrupt-{id}").into())
+                            .child(icon(IconName::Redo).size(px(12.)))
+                            .child("Interrupt & send")
+                            .tooltip(|w, cx| Tooltip::new("Cancel the running turn and send now").build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| s.interrupt_queued(id, cx))),
                     )
                 })
                 .child(
@@ -2705,24 +2952,39 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let weak = cx.weak_entity();
-        let build: crate::menu::Builder = Rc::new(move |_: &App| {
+        let build: crate::menu::Builder = Rc::new(move |cx: &App| {
+            let (can_steer, can_interrupt) = weak
+                .upgrade()
+                .and_then(|w| {
+                    let t = w.read(cx).current_thread()?;
+                    Some((t.can_steer_now(), t.can_interrupt_now()))
+                })
+                .unwrap_or((false, false));
             let item = |label: &'static str, enabled: bool, act: fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>)| {
                 let weak = weak.clone();
                 Entry::Item(Item::new(label).disabled(!enabled).on_click(move |window, cx| {
                     let _ = weak.update(cx, |s, cx| act(s, id, window, cx));
                 }))
             };
-            vec![
+            let mut entries = vec![
                 item("Edit", true, |s, id, window, cx| s.edit_queued(id, window, cx)),
+            ];
+            if can_steer {
+                entries.push(item("Steer now", true, |s, id, _, cx| s.steer_queued(id, cx)));
+            } else if can_interrupt {
+                entries.push(item("Interrupt and send now", true, |s, id, _, cx| s.interrupt_queued(id, cx)));
+            }
+            entries.extend([
                 Entry::Separator,
                 item("Send next", index > 0, |s, id, _, cx| s.shift_queued(id, None, cx)),
                 item("Move up", index > 0, |s, id, _, cx| s.shift_queued(id, Some(-1), cx)),
                 item("Move down", index + 1 < count, |s, id, _, cx| s.shift_queued(id, Some(1), cx)),
                 Entry::Separator,
                 item("Delete", true, |s, id, _, cx| s.remove_queued(id, cx)),
-            ]
+            ]);
+            entries
         });
-        self.open_popover(true, "queued-menu", position, Corner::BottomRight, 180., None, build, window, cx);
+        self.open_popover(true, "queued-menu", position, Corner::BottomRight, 210., None, build, window, cx);
     }
 
     fn has_pending_handoff(&self) -> bool {
@@ -2739,16 +3001,22 @@ impl Workspace {
         if !self.current_thread().is_some_and(|t| t.id == *target_id) || digest.trim().is_empty() {
             return None;
         }
+        let is_note = digest.contains("\n## Note from ");
         let preview = digest
             .lines()
             .filter(|line| !line.trim().is_empty())
             .take(4)
             .collect::<Vec<_>>()
             .join("\n");
-        let tip = if preview.is_empty() {
-            "Previous thread summary will be sent with your next message".to_string()
+        let heading = if is_note {
+            "Previous thread handoff note"
         } else {
-            format!("Previous thread summary attached:\n{preview}")
+            "Previous thread summary"
+        };
+        let tip = if preview.is_empty() {
+            format!("{heading} will be sent with your next message")
+        } else {
+            format!("{heading} attached:\n{preview}")
         };
         Some(
             row()
@@ -2769,8 +3037,16 @@ impl Workspace {
                         .text_size(px(crate::theme::scaled_ui(11.5)))
                         .text_color(rgb(colors.muted))
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                        .child(icon(IconName::ArrowRight).size(px(11.)))
-                        .child("Handoff context attached")
+                        .child(if is_note {
+                            icon(Glyph::Pencil).size(px(11.))
+                        } else {
+                            icon(IconName::ArrowRight).size(px(11.))
+                        })
+                        .child(if is_note {
+                            "Handoff note attached"
+                        } else {
+                            "Handoff context attached"
+                        })
                         .child(
                             row()
                                 .id("remove-composer-handoff")
@@ -2992,6 +3268,7 @@ impl Workspace {
         // The composer sits low in the window, so its menus open upward.
         let agent_name = self.agent_name(thread);
         let agent_label = match &thread.switch {
+            Some(switch) if switch.fresh_thread => format!("{agent_name} → Fresh thread"),
             Some(switch) => format!("{agent_name} → {}", switch.to),
             None => agent_name.to_string(),
         };
@@ -3025,7 +3302,25 @@ impl Workspace {
                 let current = thread.map(|t| t.agent);
                 let loaded = thread.is_some_and(|t| !t.unloaded);
                 let busy = thread.is_some_and(|t| !t.can_hand_off());
-                let pending = thread.and_then(|t| t.switch.as_ref()).map(|p| (p.agent, p.note != crate::model::NoteStage::None));
+                let pending_agent = thread
+                    .and_then(|t| t.switch.as_ref())
+                    .filter(|p| !p.fresh_thread)
+                    .map(|p| {
+                        (
+                            p.agent,
+                            p.note != crate::model::NoteStage::None,
+                            matches!(p.note, crate::model::NoteStage::Writing(_)),
+                        )
+                    });
+                let pending_fresh = thread
+                    .and_then(|t| t.switch.as_ref())
+                    .filter(|p| p.fresh_thread)
+                    .map(|p| {
+                        (
+                            p.note != crate::model::NoteStage::None,
+                            matches!(p.note, crate::model::NoteStage::Writing(_)),
+                        )
+                    });
                 let mut entries = vec![match (started, busy) {
                     (false, _) => Entry::Section(icon(Glyph::Message), "Agent".into()),
                     (true, false) => Entry::Section(icon(IconName::ArrowRight), "Hand off to".into()),
@@ -3035,11 +3330,33 @@ impl Workspace {
                     for (i, spec) in s.settings.agents.iter().enumerate() {
                         let weak = weak.clone();
                         let signed_out = s.agent_auth(i) == crate::agent::AuthStatus::SignedOut;
-                        let waiting = pending == Some((i, note));
+                        let is_current = current == Some(i);
+                        if started && is_current {
+                            let waiting = pending_fresh.filter(|(n, _)| *n == note);
+                            let mut item = Item::new(spec.name.clone())
+                                .icon(super::chrome::agent_glyph(Some(spec)))
+                                .checked(waiting.is_some())
+                                .disabled(!loaded || (note && signed_out))
+                                .on_click(move |window, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.request_fresh_handoff(note, window, cx);
+                                    });
+                                });
+                            if note && signed_out {
+                                item = item.detail("Not signed in");
+                            } else if let Some((_, writing)) = waiting {
+                                item = item.detail(if writing { "Writing note" } else { "After this turn" });
+                            } else {
+                                item = item.detail("Fresh thread");
+                            }
+                            entries.push(Entry::Item(item));
+                            continue;
+                        }
+                        let waiting = pending_agent.filter(|(a, n, _)| *a == i && *n == note);
                         let mut item = Item::new(spec.name.clone())
                             .icon(super::chrome::agent_glyph(Some(spec)))
-                            .checked(if started { waiting } else { current == Some(i) })
-                            .disabled(signed_out || (started && (current == Some(i) || !loaded)))
+                            .checked(if started { waiting.is_some() } else { is_current })
+                            .disabled(signed_out || (started && !loaded))
                             .on_click(move |window, cx| {
                                 let _ = weak.update(cx, |s, cx| {
                                     if note {
@@ -3051,8 +3368,8 @@ impl Workspace {
                             });
                         if signed_out {
                             item = item.detail("Not signed in");
-                        } else if waiting {
-                            item = item.detail(if note { "Writing note" } else { "After this turn" });
+                        } else if let Some((_, _, writing)) = waiting {
+                            item = item.detail(if writing { "Writing note" } else { "After this turn" });
                         }
                         entries.push(Entry::Item(item));
                     }
@@ -3063,10 +3380,15 @@ impl Workspace {
                     entries.push(Entry::Section(icon(Glyph::Pencil), "Hand off with a note".into()));
                     agent_items(&mut entries, true);
                 }
-                if pending.is_some() {
+                if pending_agent.is_some() || pending_fresh.is_some() {
                     let weak = weak.clone();
+                    let label = if pending_fresh.is_some() {
+                        "Cancel handoff"
+                    } else {
+                        "Cancel switch"
+                    };
                     entries.push(Entry::Separator);
-                    entries.push(Entry::Item(Item::new("Cancel switch").on_click(move |_, cx| {
+                    entries.push(Entry::Item(Item::new(label).on_click(move |_, cx| {
                         let _ = weak.update(cx, |s, cx| s.cancel_agent_switch(cx));
                     })));
                 }
@@ -3208,15 +3530,25 @@ impl Workspace {
         });
         // An interrupted thread with nothing typed offers to carry on instead.
         let resume = empty && thread.interrupted();
+        let interrupt_mode = thread.ready && !thread.supports_steering;
         let primary_send = row()
             .id("send")
+            .debug_selector(|| "send".into())
             .flex_shrink_0()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(busy, |s| s.h(px(28.)).px(px(11.)).gap(px(5.)).text_size(px(crate::theme::scaled_ui(12.))))
             .when(!busy, |s| s.size(px(28.)).rounded_full())
             .map(|s| {
                 if busy {
-                    s.text_color(rgb(if empty { colors.quiet } else { colors.primary_text }))
+                    if empty {
+                        s.text_color(rgb(colors.quiet))
+                    } else {
+                        s.text_color(rgb(colors.primary_text))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Hsla::from(rgb(colors.primary_text)).opacity(0.12)))
+                            .active(|s| s.pt(px(1.)).bg(Hsla::from(rgb(colors.primary_text)).opacity(0.2)))
+                    }
                 } else if empty && !resume {
                     s.bg(rgb(colors.hover)).text_color(rgb(colors.quiet))
                 } else {
@@ -3238,9 +3570,11 @@ impl Workspace {
                 let tip = if resume {
                     "Continue · ↵"
                 } else if !busy {
-                    "Send · ↵"
+                    "Send · ↵ or ⌘↵"
+                } else if interrupt_mode {
+                    "Queue after this turn · ↵\nInterrupt and send now · ⌘↵"
                 } else {
-                    "Queue after this turn · ↵"
+                    "Queue after this turn · ↵\nSteer now · ⌘↵"
                 };
                 Tooltip::new(format!(
                     "{tip}\nStart or continue list · ⇧↵\nPlain newline · ⌥↵\nNumber lines · ⌘⇧7 · Move point · ⌥⇧↑↓"
@@ -3259,6 +3593,7 @@ impl Workspace {
                     .w(px(24.))
                     .flex_shrink_0()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .border_l_1()
                     .border_color(
                         Hsla::from(rgb(if empty {
@@ -3277,7 +3612,9 @@ impl Workspace {
                         if empty {
                             s
                         } else {
-                            s.cursor_pointer().hover(|s| s.bg(rgb(colors.blue_tint)))
+                            s.cursor_pointer()
+                                .hover(|s| s.bg(Hsla::from(rgb(colors.primary_text)).opacity(0.12)))
+                                .active(|s| s.pt(px(1.)).bg(Hsla::from(rgb(colors.primary_text)).opacity(0.2)))
                         }
                     })
                     .child(icon(IconName::ChevronDown).size(px(11.))),
@@ -3286,14 +3623,18 @@ impl Workspace {
                 None,
                 move |s, weak, cx| {
                     let draft_empty = s.composer.read(cx).value().trim().is_empty() && s.composer_images.is_empty();
-                    let can_steer = s
-                        .current_thread()
-                        .filter(|t| t.id == thread_id)
-                        .is_some_and(Thread::can_steer_now);
-                    let steer_detail = if draft_empty {
+                    let active_thread = s.current_thread().filter(|t| t.id == thread_id);
+                    let is_busy = active_thread.is_some_and(|t| t.state.busy());
+                    let interrupt = active_thread.is_some_and(Thread::can_interrupt_now);
+                    let immediate_label = if interrupt {
+                        "Interrupt and send now"
+                    } else {
+                        "Steer now"
+                    };
+                    let immediate_detail = if draft_empty {
                         "Write a message first"
-                    } else if !can_steer {
-                        "Available while the agent is ready and working"
+                    } else if !is_busy {
+                        "Available while working"
                     } else {
                         "⌘↵"
                     };
@@ -3313,9 +3654,9 @@ impl Workspace {
                                 }),
                         ),
                         Entry::Item(
-                            Item::new("Steer now")
-                                .detail(steer_detail)
-                                .disabled(draft_empty || !can_steer)
+                            Item::new(immediate_label)
+                                .detail(immediate_detail)
+                                .disabled(draft_empty || !is_busy)
                                 .on_click(move |window, cx| {
                                     let _ = steer.update(cx, |s, cx| {
                                         if s.current_thread().is_some_and(|t| t.id == thread_id) {
@@ -3369,6 +3710,7 @@ impl Workspace {
         // Soft floating card centered beneath the transcript.
         let composer_anchors = self.anchors.clone();
         let composer = col()
+            .debug_selector(|| "composer-card".into())
             .relative()
             .w_full()
             .max_w(px(COLUMN))
@@ -3383,6 +3725,15 @@ impl Workspace {
             })
             .bg(rgb(colors.panel))
             .shadow_md()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, window, cx| {
+                    window.prevent_default();
+                    if s.popup.is_none() && !s.composer.read(cx).focus_handle(cx).is_focused(window) {
+                        s.composer.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                }),
+            )
             .group_drag_over::<ExternalPaths>(CHAT_DROP, move |s| {
                 s.bg(rgb(colors.blue_tint)).border_color(rgb(colors.blue))
             })
@@ -3398,6 +3749,7 @@ impl Workspace {
                 div()
                     .key_context("Composer")
                     .flex_1()
+                    .cursor_text()
                     .px(px(16.))
                     .pt(px(if self.composer_images.is_empty() && !self.has_pending_handoff() {
                         14.
@@ -3460,7 +3812,7 @@ impl Workspace {
             );
         let composer = self.with_command_menu(composer, colors, window, cx);
         let composer = self.with_mention_menu(composer, colors, window, cx);
-        let shelf = self.composer_context_shelf(colors, thread);
+        let shelf = self.composer_context_shelf(colors, thread, cx);
         let queue = self.queue_tray(colors, thread, shelf.is_none(), cx);
         let shell = col()
             .w_full()
@@ -3869,7 +4221,7 @@ impl Workspace {
                 }
                 content
             }
-            TranscriptRow::Working => self.working_header(colors, thread.ready, thread.turn_began).into_any_element(),
+            TranscriptRow::Working => self.working_header(colors, thread.ready, thread.active_turn_worked_ms()).into_any_element(),
             TranscriptRow::Problem => thread.problem.as_ref().map_or_else(
                 || div().into_any_element(),
                 |problem| {
@@ -4525,6 +4877,30 @@ mod tests {
         assert!(truncated.contains('…'));
         assert!(truncated.ends_with("programme-schedule.ts"));
         assert_eq!(truncated.chars().count(), 36);
+    }
+
+    #[test]
+    fn compact_title_flattens_multiline_commands_and_strips_project_root() {
+        let multiline = "node -e '\nconst fs = require(\"fs\");\n  for (const x of y) {\n    console.log(s.slice(Math.max(0, idx - 60), idx + 320));\n    break;\n  }\n}'";
+        let compact = super::compact_title_for_root(
+            multiline,
+            Some(std::path::Path::new("/Users/TT/project")),
+            76,
+        );
+        assert!(!compact.contains('\n') && !compact.contains('\r'));
+        assert!(compact.starts_with("node -e ' const fs ="));
+        assert!(compact.ends_with("break; } }'"));
+        assert!(compact.chars().count() <= 76);
+
+        let with_root = "rg -n Allow /Users/TT/project/src/workspace/chat.rs";
+        assert_eq!(
+            super::compact_title_for_root(
+                with_root,
+                Some(std::path::Path::new("/Users/TT/project")),
+                76,
+            ),
+            "rg -n Allow src/workspace/chat.rs"
+        );
     }
 
     #[test]

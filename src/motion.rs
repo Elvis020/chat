@@ -752,21 +752,6 @@ where
     }
 }
 
-/// Full-size form of [`pop_in`] for a page inside a fixed-size side panel.
-pub fn pop_in_fill<E>(id: impl Into<ElementId>, child: E) -> PopIn<E>
-where
-    E: IntoElement + 'static,
-{
-    PopIn {
-        id: id.into(),
-        duration: Duration::from_millis(300),
-        offset_y: px(-4.),
-        fill: true,
-        started_at: None,
-        child: Some(child),
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct PopInState {
     started: Instant,
@@ -787,26 +772,6 @@ pub struct PopIn<E> {
     fill: bool,
     started_at: Option<Instant>,
     child: Option<E>,
-}
-
-impl<E> PopIn<E> {
-    /// Override the reveal duration (defaults to 300ms).
-    pub fn duration(mut self, duration: Duration) -> Self {
-        self.duration = duration;
-        self
-    }
-
-    /// Override the initial vertical settle offset (defaults to -4px).
-    pub fn offset_y(mut self, offset_y: Pixels) -> Self {
-        self.offset_y = offset_y;
-        self
-    }
-
-    /// Continue a reveal from the original user action after a remount.
-    pub fn started_at(mut self, started_at: Instant) -> Self {
-        self.started_at = Some(started_at);
-        self
-    }
 }
 
 impl<E: IntoElement + 'static> IntoElement for PopIn<E> {

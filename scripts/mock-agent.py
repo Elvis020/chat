@@ -295,7 +295,7 @@ def main():
         elif method == "initialize":
             client["forms"] = "form" in ((params.get("clientCapabilities") or {}).get("elicitation") or {})
             send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "authMethods": [],
-                                        "_meta": {"steering": {"supported": True}},
+                                        "_meta": {"steering": {"supported": "--no-steering" not in sys.argv}},
                                         "agentInfo": {"name": "mock", "title": "Mock Agent", "version": "0.1.0"}}})
         elif method == "session/new":
             session = f"mock-{len(cwds) + 1}"

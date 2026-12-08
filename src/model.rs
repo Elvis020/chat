@@ -143,6 +143,41 @@ pub fn tally(turn: &[Block], record: &mut TurnRecord) {
     record.denied += denied;
 }
 
+/// Clean an agent-supplied session title, rejecting raw handoff wrappers or
+/// digest headers when the agent echoes a prepended handoff prompt.
+pub(crate) fn sanitize_agent_title(raw: &str) -> Option<String> {
+    let mut scope = raw;
+    if let Some((_, after)) = scope.rsplit_once("Next task:") {
+        scope = after;
+    }
+    if let Some((_, after)) = scope.rsplit_once("</handoff>") {
+        scope = after;
+    }
+    for line in scope.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let internal_tag = lower.starts_with("<handoff")
+            || lower.starts_with("</handoff")
+            || lower.starts_with("<system")
+            || lower.starts_with("</system")
+            || lower.starts_with("<context")
+            || lower.starts_with("</context")
+            || lower.starts_with("<user_request")
+            || lower.starts_with("</user_request");
+        let digest_header = trimmed.starts_with("Continuing from thread \"")
+            || trimmed == "## Working Memory"
+            || trimmed == "Project context:";
+        if internal_tag || digest_header {
+            continue;
+        }
+        return Some(trimmed.replace('\t', " "));
+    }
+    None
+}
+
 /// How a tool call's kind is named in stats.
 pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
@@ -391,6 +426,10 @@ pub struct Thread {
     /// When the running turn began, to tell how long it worked once it ends.
     /// Saved, so a turn cut off by quitting can still say how long it ran.
     pub turn_began: Option<i64>,
+    /// When the running turn entered `Waiting` on a permission or question, if waiting now.
+    waiting_since: Option<i64>,
+    /// Accumulated milliseconds spent waiting on user responses during the running turn.
+    turn_waited_ms: u64,
     /// When the first message was sent, in ms since the epoch. Saved, so the
     /// list can sort without reading the transcript.
     pub created_at: Option<i64>,
@@ -431,11 +470,13 @@ pub struct Thread {
     transcript_revision: Cell<u64>,
 }
 
-/// A switch to another agent that waits on the running turn, or on the note
-/// the current agent writes for the next one. Not saved: a restart drops it.
+/// A switch to another agent, or a handoff to a fresh thread, that waits on
+/// the running turn or on the note the current agent writes first. Not saved:
+/// a restart drops it.
 pub struct PendingSwitch {
     pub agent: usize,
     pub to: String,
+    pub fresh_thread: bool,
     pub note: NoteStage,
 }
 
@@ -467,6 +508,11 @@ impl QueuedMessage {
     fn new(shown: SharedString, prompt: String, steer: bool) -> Self {
         let id = NEXT_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self { id, shown, prompt, steer, editing: false }
+    }
+
+    pub fn prepend_handoff(&mut self, brief: &str) {
+        self.prompt = format!("{brief}\n\nNext task:\n{}", self.prompt);
+        self.steer = false;
     }
 }
 
@@ -515,6 +561,8 @@ impl Thread {
             defaults: Vec::new(),
             turn_start: 0,
             turn_began: None,
+            waiting_since: None,
+            turn_waited_ms: 0,
             created_at: None,
             active_at: None,
             stored: None,
@@ -570,8 +618,11 @@ impl Thread {
         }
         self.turn_start = self.blocks.len();
         self.blocks.push(Block::User(Message::now(shown)));
-        self.turn_began = Some(now_ms());
-        self.mark_active(now_ms());
+        let now = now_ms();
+        self.turn_began = Some(now);
+        self.waiting_since = None;
+        self.turn_waited_ms = 0;
+        self.mark_active(now);
         self.state = ThreadState::Running;
         self.send(Command::Prompt(prompt));
     }
@@ -608,6 +659,22 @@ impl Thread {
                  still undecided, and the next concrete steps. Name files, functions, and commands. Keep it \
                  under 600 words. Don't use tools or change anything; reply with the note only."
             ),
+        );
+        start
+    }
+
+    /// Ask the current agent for a handoff note before opening a fresh thread.
+    /// Returns the block the note turn starts at.
+    pub fn request_fresh_note(&mut self) -> usize {
+        let start = self.blocks.len();
+        self.prompt(
+            "Write a handoff note for a fresh thread".to_string(),
+            "A fresh session takes over this work next in a new thread and hasn't seen any of this conversation. \
+             Write a handoff note for it. Cover what the user wants, what you did and why, the current state \
+             (what works, what is broken, what you verified and how), decisions and constraints the user gave, \
+             anything still undecided, and the next concrete steps. Name files, functions, and commands. Keep it \
+             under 600 words. Don't use tools or change anything; reply with the note only."
+                .to_string(),
         );
         start
     }
@@ -714,6 +781,8 @@ impl Thread {
         self.state = ThreadState::Idle;
         self.turn_start = self.blocks.len();
         self.turn_began = None;
+        self.waiting_since = None;
+        self.turn_waited_ms = 0;
         self.turn_spent = None;
         self.turn_cost = 0.;
         self.invalidate_context_audit();
@@ -879,11 +948,66 @@ impl Thread {
         self.advance_follow_ups();
     }
 
+    /// Queue a follow-up with steer intent ahead of ordinary queued messages,
+    /// so it steers as soon as the session finishes connecting or an in-flight
+    /// steer settles.
+    pub fn queue_steer(&mut self, shown: impl Into<SharedString>, prompt: String) {
+        self.invalidate_context_audit();
+        let pos = self
+            .queued
+            .iter()
+            .position(|message| !message.steer)
+            .unwrap_or(self.queued.len());
+        self.queued
+            .insert(pos, QueuedMessage::new(shown.into(), prompt, true));
+        self.advance_follow_ups();
+    }
+
     /// A steer can be injected only into an already-running, ready session.
     /// Keeping this separate from `submit` lets desktop offer an explicit
     /// interrupt without changing the queued-follow-up contract used elsewhere.
     pub fn can_steer_now(&self) -> bool {
         self.state.busy() && self.ready && self.supports_steering && self.pending_steer.is_none()
+    }
+
+    /// Whether a running turn on an agent without native steering can be
+    /// cancelled so a follow-up dispatches immediately.
+    pub fn can_interrupt_now(&self) -> bool {
+        self.state.busy() && self.ready && !self.supports_steering
+    }
+
+    /// Cancel the running turn on an agent without native steering and place
+    /// this message ahead of ordinary queued work so it dispatches next.
+    pub fn interrupt_now(&mut self, shown: impl Into<SharedString>, prompt: String) -> bool {
+        if !self.can_interrupt_now() {
+            return false;
+        }
+        self.invalidate_context_audit();
+        let pos = self
+            .queued
+            .iter()
+            .position(|message| !message.steer)
+            .unwrap_or(self.queued.len());
+        self.queued
+            .insert(pos, QueuedMessage::new(shown.into(), prompt, true));
+        self.send(Command::Cancel);
+        true
+    }
+
+    /// Cancel the running turn on an agent without native steering and promote
+    /// a queued message to run immediately when the turn ends.
+    pub fn interrupt_queued(&mut self, id: u64) -> bool {
+        if !self.can_interrupt_now() {
+            return false;
+        }
+        let Some(i) = self.queued_index(id) else { return false };
+        let Some(mut message) = self.queued.remove(i) else { return false };
+        message.steer = true;
+        message.editing = false;
+        self.queued.push_front(message);
+        self.invalidate_transcript();
+        self.send(Command::Cancel);
+        true
     }
 
     /// Send this follow-up to the active turn ahead of ordinary queued work.
@@ -913,7 +1037,9 @@ impl Thread {
         // available on retry.
         if self.pending_steer.is_some()
             || self.switch.is_some()
-            || (!self.ready && self.pending_brief().is_some())
+            || (!self.ready
+                && (self.pending_brief().is_some()
+                    || (self.blocks.is_empty() && !self.queued.is_empty())))
         {
             return;
         }
@@ -974,10 +1100,54 @@ impl Thread {
             _ => "Finished".into(),
         }
     }
-    /// Close the running turn with when it ended and how long it took.
+    /// Active work duration of the running turn at `now`, excluding intervals
+    /// spent waiting on user permission or question responses.
+    pub fn active_turn_worked_ms_at(&self, now: i64) -> Option<u64> {
+        let began = self.turn_began?;
+        let elapsed = (now - began).max(0) as u64;
+        let live_wait = self
+            .waiting_since
+            .map_or(0, |since| (now - since).max(0) as u64);
+        Some(elapsed.saturating_sub(self.turn_waited_ms.saturating_add(live_wait)))
+    }
+
+    pub fn active_turn_worked_ms(&self) -> Option<u64> {
+        self.active_turn_worked_ms_at(now_ms())
+    }
+
+    pub(crate) fn begin_user_wait_at(&mut self, now: i64) {
+        if self.turn_began.is_some() && self.waiting_since.is_none() {
+            self.waiting_since = Some(now);
+        }
+        self.state = ThreadState::Waiting;
+    }
+
+    /// Accumulate completed user-wait time and return to `Running` once no
+    /// permission or question remains unanswered.
+    pub fn resume_from_wait(&mut self) {
+        self.resume_from_wait_at(now_ms());
+    }
+
+    pub(crate) fn resume_from_wait_at(&mut self, now: i64) {
+        if !self.awaiting_user() {
+            if let Some(since) = self.waiting_since.take() {
+                self.turn_waited_ms = self
+                    .turn_waited_ms
+                    .saturating_add((now - since).max(0) as u64);
+            }
+            if self.state == ThreadState::Waiting {
+                self.state = ThreadState::Running;
+            }
+        }
+    }
+
+    /// Close the running turn with when it ended and how long it worked.
     fn stamp_turn_at(&mut self, at: i64) {
-        if let Some(began) = self.turn_began.take() {
-            self.blocks.push(Block::TurnEnded { at, worked_ms: (at - began).max(0) as u64 });
+        if let Some(worked_ms) = self.active_turn_worked_ms_at(at) {
+            self.turn_began = None;
+            self.waiting_since = None;
+            self.turn_waited_ms = 0;
+            self.blocks.push(Block::TurnEnded { at, worked_ms });
             self.mark_active(at);
         }
     }
@@ -996,7 +1166,9 @@ impl Thread {
     /// Note the running turn among the finished ones, with what it spent and
     /// did. Called before `stamp_turn_at`, while it still knows when it began.
     fn record_turn(&mut self, stop: &'static str, at: i64) {
-        let Some(started_at) = self.turn_began else { return };
+        let Some(began) = self.turn_began else { return };
+        let worked_ms = self.active_turn_worked_ms_at(at).unwrap_or(0);
+        let started_at = at.saturating_sub(worked_ms as i64).max(began);
         let spent = self.turn_spent.take().unwrap_or_default();
         let start = self.turn_start.min(self.blocks.len());
         let mut record = TurnRecord::default();
@@ -1068,7 +1240,7 @@ impl Thread {
                         }
                     }
                 }
-                if self.state.busy() || self.pending_brief().is_some() {
+                if self.state.busy() || self.pending_brief().is_some() || !self.queued.is_empty() {
                     self.advance_follow_ups();
                 }
             }
@@ -1142,17 +1314,17 @@ impl Thread {
             Event::RateLimit(_) => {}
             Event::Commands(commands) => self.commands = commands,
             Event::Title(title) => {
-                if !title.trim().is_empty() {
-                    self.title = title.into();
+                if let Some(clean) = sanitize_agent_title(&title) {
+                    self.title = clean.into();
                 }
             }
             Event::Permission { id, tool, title, answers } => {
                 self.blocks.push(Block::Permission(Permission { id, title, answers, chosen: None, tool }));
-                self.state = ThreadState::Waiting;
+                self.begin_user_wait_at(now_ms());
             }
             Event::Ask { id, message, questions } => {
                 self.blocks.push(Block::Ask(Ask { id, message, questions, picks: Default::default(), outcome: None }));
-                self.state = ThreadState::Waiting;
+                self.begin_user_wait_at(now_ms());
             }
             Event::TurnEnded(result) => {
                 self.keep_images();
@@ -1280,6 +1452,8 @@ impl Thread {
             self.state = ThreadState::Idle;
         }
         self.turn_began = None;
+        self.waiting_since = None;
+        self.turn_waited_ms = 0;
         self.turn_start = self.blocks.len();
     }
 
@@ -1606,7 +1780,7 @@ impl Thread {
             let meaningful = self.is_active()
                 || tail.iter().any(|b| matches!(b, Block::User(_) | Block::Tool(_) | Block::Text(_) | Block::Thought(_)));
             if meaningful {
-                let worked_ms = self.turn_began.map(|b| (now_ms() - b).max(0) as u64).unwrap_or(0);
+                let worked_ms = self.active_turn_worked_ms().unwrap_or(0);
                 block_turns.push(BlockTurn { blocks: tail, ended_at: None, worked_ms });
             }
         }
@@ -3270,12 +3444,6 @@ impl Thread {
         Some((used, window, limit))
     }
 
-    /// Whether this thread has reached its context handoff threshold.
-    pub fn context_handoff_due(&self, token_cap: u64) -> bool {
-        self.context_handoff_limit(token_cap)
-            .is_some_and(|(used, _, limit)| used >= limit)
-    }
-
     /// Compact digest of this thread's conversation and touched files for
     /// carrying work cleanly into a fresh thread.
     pub fn compact_digest(&self, agent_name: &str) -> String {
@@ -3285,6 +3453,19 @@ impl Thread {
             agent_name,
             format!("Continuing from thread \"{}\".\n", self.title),
             "Files touched",
+        )
+    }
+
+    /// Wrap a note written by `agent_name` for continuing in a fresh thread.
+    pub fn fresh_note_brief(&self, note: &str, agent_name: &str) -> String {
+        let from_name = clip(agent_name, 100);
+        let title = handoff_text(&self.title, 200);
+        format!(
+            "<handoff>\nContinuing from thread \"{title}\", which was being worked on by {from_name}. \
+             Below is the handoff note {from_name} wrote before opening this fresh thread. The files on disk \
+             are as {from_name} left them; read them again rather than trusting the note for their contents. \
+             Pick up from here; the user's new message follows the note.\n\n## Note from {from_name}\n\n{}\n</handoff>",
+            handoff_text(note, BRIEF_BUDGET - 1_000)
         )
     }
 }
@@ -3737,7 +3918,12 @@ mod tests {
         ready(&mut t, "a-1", History::New);
         t.submit("start", "start".into(), false);
         assert_eq!(prompts(&mut a), ["start"]);
-        t.switch = Some(PendingSwitch { agent: 1, to: "B".into(), note: NoteStage::None });
+        t.switch = Some(PendingSwitch {
+            agent: 1,
+            to: "B".into(),
+            fresh_thread: false,
+            note: NoteStage::None,
+        });
         assert!(!t.switch_due());
         t.submit("for whoever is next", "for whoever is next".into(), false);
         t.apply(Event::Text("A worked".into()));
@@ -3773,6 +3959,39 @@ mod tests {
         assert!(brief.contains("## Note from A"));
         assert!(brief.contains("finish src/parse.rs"));
         assert!(!brief.contains("**User:**"), "the note stands in for the digest");
+    }
+
+    #[test]
+    fn fresh_note_brief_wraps_agent_note_and_queued_follow_up_waits_for_ready() {
+        let mut t = Thread::new(1, 0);
+        t.title = "Refactor parser".into();
+        let mut a = listen(&mut t);
+        ready(&mut t, "a-1", History::New);
+        turn(&mut t, "first ask", "A did the first part");
+        let start = t.request_fresh_note();
+        let asked = prompts(&mut a);
+        assert!(asked.last().is_some_and(|p| p.contains("fresh session takes over")));
+        t.apply(Event::Text("Parser AST lives in src/ast.rs; wire tests next.".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        let note = t.take_note(start).expect("a fresh handoff note");
+        let brief = t.fresh_note_brief(&note, "Claude Code");
+        assert!(brief.starts_with("<handoff>\nContinuing from thread \"Refactor parser\""));
+        assert!(brief.contains("## Note from Claude Code"));
+        assert!(brief.contains("Parser AST lives in src/ast.rs"));
+        assert!(brief.ends_with("</handoff>"));
+
+        let mut fresh = Thread::new(2, 0);
+        let mut fresh_rx = listen(&mut fresh);
+        let mut q = QueuedMessage::new("wire tests".into(), "wire tests".into(), false);
+        q.prepend_handoff(&brief);
+        fresh.queued.push_back(q);
+        fresh.submit_queued();
+        assert!(prompts(&mut fresh_rx).is_empty(), "queued follow-up waits until fresh session is ready");
+        ready(&mut fresh, "a-2", History::New);
+        let sent = prompts(&mut fresh_rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("<handoff>"));
+        assert!(sent[0].ends_with("</handoff>\n\nNext task:\nwire tests"));
     }
 
     #[test]
@@ -4120,6 +4339,66 @@ mod tests {
         t.apply(Event::TurnEnded(Ok(Stop::Finished)));
         assert_eq!(said(&t), ["initial", "follow-up"]);
         assert!(matches!(&t.blocks[1], Block::TurnEnded { .. }), "the first turn closes before the follow-up starts");
+    }
+
+    #[test]
+    fn queue_steer_waits_for_ready_and_steers_ahead_of_ordinary_queue() {
+        let mut t = Thread::new(1, 0);
+        let mut rx = listen(&mut t);
+        t.submit("initial", "initial".into(), false);
+        assert_eq!(prompts(&mut rx), ["initial"]);
+        assert!(!t.ready);
+
+        t.submit("queued later", "queued later".into(), false);
+        t.queue_steer("urgent steer", "urgent steer".into());
+        assert_eq!(queue_texts(&t), ["urgent steer", "queued later"]);
+        assert!(t.pending_steer.is_none());
+
+        t.apply(Event::Ready {
+            agent: "agent".into(),
+            settings: Vec::new(),
+            session: "s".into(),
+            history: History::New,
+            supports_steering: true,
+        });
+        assert!(t.pending_steer.is_some());
+        assert_eq!(said(&t), ["initial", "urgent steer"]);
+        assert_eq!(queue_texts(&t), ["queued later"]);
+        assert!(matches!(rx.try_recv(), Ok(Command::Steer(s)) if s == "urgent steer"));
+    }
+
+    #[test]
+    fn interrupt_now_and_interrupt_queued_cancel_turn_and_dispatch_immediately() {
+        let mut t = Thread::new(1, 0);
+        let mut rx = listen(&mut t);
+        ready(&mut t, "s-no-steer", History::New);
+        assert!(!t.supports_steering);
+
+        t.submit("initial", "initial".into(), false);
+        assert_eq!(prompts(&mut rx), ["initial"]);
+        t.submit("queued one", "queued one".into(), false);
+        t.submit("queued two", "queued two".into(), false);
+        assert!(t.can_interrupt_now());
+
+        assert!(t.interrupt_now("urgent replacement", "urgent replacement".into()));
+        assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+        assert_eq!(queue_texts(&t), ["urgent replacement", "queued one", "queued two"]);
+
+        t.apply(Event::TurnEnded(Ok(Stop::Cancelled)));
+        assert_eq!(prompts(&mut rx), ["urgent replacement"]);
+        assert!(t.state == ThreadState::Running);
+        assert_eq!(queue_texts(&t), ["queued one", "queued two"]);
+
+        let two_id = t.queued.iter().find(|m| m.prompt == "queued two").unwrap().id;
+        t.begin_edit_queued(two_id);
+        assert!(t.interrupt_queued(two_id));
+        assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+        assert_eq!(queue_texts(&t), ["queued two", "queued one"]);
+        assert!(!t.queued[0].editing);
+
+        t.apply(Event::TurnEnded(Ok(Stop::Cancelled)));
+        assert_eq!(prompts(&mut rx), ["queued two"]);
+        assert_eq!(queue_texts(&t), ["queued one"]);
     }
 
     #[test]
@@ -4761,6 +5040,88 @@ mod tests {
         assert!(!brief.contains("leaked-in-log"));
         assert!(!brief.contains("plan-secret"));
         assert!(brief.contains(REDACTED));
+    }
+
+    #[test]
+    fn sanitize_agent_title_rejects_handoff_tags_and_extracts_next_task() {
+        use super::sanitize_agent_title;
+
+        assert_eq!(
+            sanitize_agent_title("<handoff-checkpoint nonce=\"bc75f5bd3574da50f75d09e2763b3eb7f7b3\">"),
+            None
+        );
+        assert_eq!(sanitize_agent_title("<handoff>"), None);
+        assert_eq!(sanitize_agent_title("Continuing from thread \"Old\"."), None);
+        assert_eq!(
+            sanitize_agent_title(
+                "<handoff>\n## Working Memory\nObjective: Old\n</handoff>\n\nRemove stale build outputs"
+            ),
+            Some("Remove stale build outputs".into())
+        );
+        assert_eq!(
+            sanitize_agent_title(
+                "Continuing from thread \"Old\".\n\nNext task:\nClean up dead code\nextra detail"
+            ),
+            Some("Clean up dead code".into())
+        );
+        assert_eq!(
+            sanitize_agent_title("A clearer title"),
+            Some("A clearer title".into())
+        );
+
+        let mut t = Thread::new(1, 0);
+        t.title = "Remove stale build outputs".into();
+        t.apply(Event::Title(
+            "<handoff-checkpoint nonce=\"bc75f5bd3574da50f75d09e2763b3eb7f7b3\">".into(),
+        ));
+        assert_eq!(t.title.as_ref(), "Remove stale build outputs");
+    }
+
+    #[test]
+    fn turn_timer_excludes_permission_and_question_wait_intervals() {
+        let mut t = Thread::new(1, 0);
+        t.turn_began = Some(1_000);
+        t.state = ThreadState::Running;
+
+        // 4s of active work before entering permission wait at t = 5_000.
+        assert_eq!(t.active_turn_worked_ms_at(5_000), Some(4_000));
+        t.blocks.push(Block::Permission(Permission {
+            id: 1,
+            title: "Edit src/main.rs".into(),
+            answers: vec![Answer {
+                id: "allow".into(),
+                name: "Allow".into(),
+                allow: true,
+            }],
+            chosen: None,
+            tool: "tool-1".into(),
+        }));
+        t.begin_user_wait_at(5_000);
+
+        // User takes 60s to click Allow: live timer stays frozen at 4_000ms.
+        assert_eq!(t.active_turn_worked_ms_at(35_000), Some(4_000));
+        assert_eq!(t.active_turn_worked_ms_at(65_000), Some(4_000));
+
+        if let Block::Permission(p) = &mut t.blocks[0] {
+            p.chosen = Some("Allow".into());
+        }
+        t.resume_from_wait_at(65_000);
+        assert!(t.state == ThreadState::Running);
+
+        // 6s more active work until turn ends at t = 71_000 -> total worked = 10_000ms.
+        assert_eq!(t.active_turn_worked_ms_at(71_000), Some(10_000));
+        t.record_turn("finished", 71_000);
+        t.stamp_turn_at(71_000);
+
+        assert!(matches!(
+            t.blocks.last(),
+            Some(Block::TurnEnded {
+                at: 71_000,
+                worked_ms: 10_000
+            })
+        ));
+        assert_eq!(t.finished.len(), 1);
+        assert_eq!(t.finished[0].ended_at - t.finished[0].started_at, 10_000);
     }
 }
 
