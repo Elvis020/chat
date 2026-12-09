@@ -59,7 +59,7 @@ Create a new timestamped SQLite migration under `migrations/`:
 
 ## GitHub Releases
 
-Push a version tag (`v*`, such as `v0.1.0`) or run the **Release** workflow manually in GitHub Actions to build `Chat.app` on `macos-14` and publish `.dmg`, `.zip`, and `SHA256SUMS.txt` assets to GitHub Releases.
+Push a version tag (`v*`, such as `v0.1.0`) or run the **Release** workflow manually in GitHub Actions to build `Chat.app` on `macos-latest` and publish `.dmg`, `.zip`, and `SHA256SUMS.txt` assets to GitHub Releases.
 
 ## Environment Variables
 
