@@ -11,6 +11,8 @@ pub enum Command {
     NumberLines,
     MoveUp,
     MoveDown,
+    Indent,
+    Outdent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +63,8 @@ pub fn edit(text: &str, selection: Range<usize>, command: Command) -> Option<Edi
         Command::NumberLines => number_lines(text, selection, &lines),
         Command::MoveUp => move_point(text, selection.start, &lines, true),
         Command::MoveDown => move_point(text, selection.start, &lines, false),
+        Command::Indent => indent_lines(text, selection, &lines, true),
+        Command::Outdent => indent_lines(text, selection, &lines, false),
     }
 }
 
@@ -212,8 +216,6 @@ fn smart_newline(text: &str, selection: Range<usize>, lines: &[Line]) -> Option<
             "{newline}{}",
             &source[..source.len() - source.trim_start_matches([' ', '\t']).len()]
         )
-    } else if source.is_empty() && selection.is_empty() {
-        "1. ".to_string()
     } else if let Some(marker) = marker(source) {
         let task = task_marker(&source[marker.prefix_end..]);
         if task.is_some_and(|length| source[marker.prefix_end + length..].trim().is_empty())
@@ -254,11 +256,7 @@ fn smart_newline(text: &str, selection: Range<usize>, lines: &[Line]) -> Option<
             }
         }
     } else {
-        if text.is_empty() {
-            "1. ".to_string()
-        } else {
-            format!("{newline}1. ")
-        }
+        newline.to_string()
     };
 
     Some(Edit {
@@ -336,6 +334,66 @@ fn number_lines(text: &str, selection: Range<usize>, lines: &[Line]) -> Option<E
         range,
         replacement,
         caret,
+    })
+}
+
+fn indent_lines(text: &str, selection: Range<usize>, lines: &[Line], indent: bool) -> Option<Edit> {
+    let first = line_at(lines, selection.start);
+    let last_position = if selection.is_empty() {
+        selection.start
+    } else {
+        selection.end - 1
+    };
+    let last = line_at(lines, last_position);
+    let has_list_line = lines[first..=last]
+        .iter()
+        .any(|line| !line.fenced && marker(&text[line.start..line.end]).is_some());
+    if !has_list_line {
+        return None;
+    }
+
+    let range = lines[first].start..lines[last].end;
+    let mut replacement = String::new();
+    let mut delta_to_caret: isize = 0;
+
+    for (offset, line) in lines[first..=last].iter().enumerate() {
+        if offset != 0 {
+            replacement.push_str(&text[lines[first + offset - 1].end..line.start]);
+        }
+        let source = &text[line.start..line.end];
+        if line.fenced || marker(source).is_none() {
+            replacement.push_str(source);
+            continue;
+        }
+        if indent {
+            replacement.push_str("  ");
+            replacement.push_str(source);
+            if selection.end >= line.start {
+                delta_to_caret += 2;
+            }
+        } else {
+            let removed = if source.starts_with('\t') {
+                1
+            } else {
+                source.bytes().take(2).take_while(|&b| b == b' ').count()
+            };
+            replacement.push_str(&source[removed..]);
+            if selection.end > line.start {
+                delta_to_caret -= (removed as isize).min((selection.end - line.start) as isize);
+            }
+        }
+    }
+
+    if replacement == text[range.clone()] {
+        return None;
+    }
+    let max_caret = range.start + replacement.len();
+    let caret = ((selection.end as isize) + delta_to_caret)
+        .max(range.start as isize) as usize;
+    Some(Edit {
+        range,
+        replacement,
+        caret: caret.min(max_caret),
     })
 }
 
@@ -557,13 +615,13 @@ mod tests {
     }
 
     #[test]
-    fn smart_newline_starts_continues_tasks_and_exits_empty_points() {
+    fn smart_newline_inserts_plain_newlines_continues_lists_and_exits_empty_points() {
         let scope = "Scope";
         let scope_edit = edit(scope, scope.len()..scope.len(), Command::SmartNewline).unwrap();
-        assert_eq!(apply(scope, &scope_edit), "Scope\n1. ");
+        assert_eq!(apply(scope, &scope_edit), "Scope\n");
 
         let fresh = edit("", 0..0, Command::SmartNewline).unwrap();
-        assert_eq!(apply("", &fresh), "1. ");
+        assert_eq!(apply("", &fresh), "\n");
 
         let done = "- [x] Done";
         let done_edit = edit(done, done.len()..done.len(), Command::SmartNewline).unwrap();
@@ -636,7 +694,7 @@ mod tests {
     fn eof_after_a_terminal_newline_is_an_empty_line() {
         let text = "- item\n";
         let edit = edit(text, text.len()..text.len(), Command::SmartNewline).unwrap();
-        assert_eq!(apply(text, &edit), "- item\n1. ");
+        assert_eq!(apply(text, &edit), "- item\n\n");
     }
 
     #[test]
@@ -721,10 +779,25 @@ mod tests {
     fn smart_newline_uses_an_existing_blank_row_and_its_line_ending_style() {
         let lf = "Intro\n";
         let lf_edit = edit(lf, lf.len()..lf.len(), Command::SmartNewline).unwrap();
-        assert_eq!(apply(lf, &lf_edit), "Intro\n1. ");
+        assert_eq!(apply(lf, &lf_edit), "Intro\n\n");
 
         let crlf = "Intro\r\n";
         let crlf_edit = edit(crlf, crlf.len()..crlf.len(), Command::SmartNewline).unwrap();
-        assert_eq!(apply(crlf, &crlf_edit), "Intro\r\n1. ");
+        assert_eq!(apply(crlf, &crlf_edit), "Intro\r\n\r\n");
+    }
+
+    #[test]
+    fn indent_and_outdent_adjust_list_lines_and_ignore_plain_text() {
+        let plain = "Just text";
+        assert_eq!(edit(plain, 0..plain.len(), Command::Indent), None);
+
+        let bullet = "- item";
+        let indented = edit(bullet, bullet.len()..bullet.len(), Command::Indent).unwrap();
+        assert_eq!(apply(bullet, &indented), "  - item");
+        assert_eq!(indented.caret, "  - item".len());
+
+        let outdented = edit("  - item", 4..4, Command::Outdent).unwrap();
+        assert_eq!(apply("  - item", &outdented), "- item");
+        assert_eq!(outdented.caret, 2);
     }
 }

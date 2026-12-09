@@ -15,18 +15,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.try_apply_composer_command(command, window, cx);
+    }
+
+    pub(super) fn try_apply_composer_command(
+        &mut self,
+        command: points::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.composer.update(cx, |input, cx| {
             if input.marked_text_range(window, cx).is_some() {
-                return;
+                return false;
             }
             let Some(selection) = input.selected_text_range(false, window, cx) else {
-                return;
+                return false;
             };
             let text = input.value().to_string();
             let range = input.text().offset_utf16_to_offset(selection.range.start)
                 ..input.text().offset_utf16_to_offset(selection.range.end);
             let Some(edit) = points::edit(&text, range, command) else {
-                return;
+                return false;
             };
 
             input.replace_text_in_range(
@@ -43,7 +52,87 @@ impl Workspace {
             // Unicode scalars, unlike the UTF-16 range used by the platform
             // edit API. Derive it from the updated rope so emoji stay exact.
             input.set_cursor_position(input.text().offset_to_position(edit.caret), window, cx);
+            true
+        })
+    }
+
+    /// Standard macOS/chat Up arrow behavior when no picker owns the key:
+    /// - On an empty composer, recall the last sent user prompt in the thread.
+    /// - On the first visual line, jump to the beginning of the text.
+    /// - Otherwise let the native input move up one visual line.
+    pub(super) fn handle_composer_move_up(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let recalled = self.current_thread().and_then(|thread| {
+            thread.blocks.iter().rev().find_map(|block| match block {
+                Block::User(msg) if !msg.text.is_empty() => Some(msg.text.clone()),
+                _ => None,
+            })
         });
+        self.composer.update(cx, |input, cx| {
+            if input.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let text = input.value().to_string();
+            if text.is_empty() {
+                if let Some(previous) = recalled {
+                    let end = previous.len();
+                    input.set_value(previous, window, cx);
+                    input.set_cursor_position(input.text().offset_to_position(end), window, cx);
+                    return true;
+                }
+                return false;
+            }
+            let head = input.cursor();
+            if picker_owns_arrows(&text, head) {
+                return false;
+            }
+            let Some(current) = caret_bounds(input, head, window, cx) else {
+                return false;
+            };
+            if adjacent_visual_row(input, &text, current.top(), current.left(), false, window, cx)
+                .is_none()
+            {
+                input.set_cursor_position(input.text().offset_to_position(0), window, cx);
+                return true;
+            }
+            false
+        })
+    }
+
+    /// Standard macOS Down arrow behavior when no picker owns the key:
+    /// - On the last visual line, jump to the end of the text.
+    /// - Otherwise let the native input move down one visual line.
+    pub(super) fn handle_composer_move_down(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.composer.update(cx, |input, cx| {
+            if input.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let text = input.value().to_string();
+            if text.is_empty() {
+                return false;
+            }
+            let head = input.cursor();
+            if picker_owns_arrows(&text, head) {
+                return false;
+            }
+            let Some(current) = caret_bounds(input, head, window, cx) else {
+                return false;
+            };
+            if adjacent_visual_row(input, &text, current.top(), current.left(), true, window, cx)
+                .is_none()
+            {
+                input.set_cursor_position(input.text().offset_to_position(text.len()), window, cx);
+                return true;
+            }
+            false
+        })
     }
 
     pub(super) fn select_composer_visual_row(
@@ -70,8 +159,8 @@ impl Workspace {
                 })
                 .map(|(_, _, x)| x)
                 .unwrap_or_else(|| current.left());
-            let target =
-                adjacent_visual_row(input, &text, current.top(), preferred_x, down, window, cx)?;
+            let target = adjacent_visual_row(input, &text, current.top(), preferred_x, down, window, cx)
+                .unwrap_or_else(|| if down { text.len() } else { 0 });
             (target != head).then(|| {
                 (
                     input.focus_handle(cx),

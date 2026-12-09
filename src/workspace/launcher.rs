@@ -2,7 +2,11 @@
 //! any of the app's commands. With nothing typed it offers the open tabs, the
 //! threads touched last and every command; typing ranks them all together.
 use super::{ui::*, *};
-use crate::{icons::Glyph, pstack::PStackPhase};
+use crate::{
+    icons::Glyph,
+    pstack::PStackPhase,
+    settings::{AppearanceMode, LightThemePreset, ThemePreset},
+};
 use gpui_component::{
     Icon, IconName,
     input::{Input, InputState},
@@ -52,13 +56,23 @@ impl LauncherCategory {
     }
 }
 
+/// What the ⌘K panel is currently showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum LauncherMode {
+    #[default]
+    Normal,
+    Themes,
+}
+
 pub(super) struct Launcher {
     pub input: Entity<InputState>,
     restore_focus: Option<FocusHandle>,
     pub open: bool,
+    pub mode: LauncherMode,
     pub category: LauncherCategory,
     pub selected: usize,
     pub scroll: ScrollHandle,
+    theme_restore: Option<(AppearanceMode, ThemePreset, LightThemePreset, bool)>,
 }
 
 impl Launcher {
@@ -78,9 +92,11 @@ impl Launcher {
             input,
             restore_focus: None,
             open: false,
+            mode: LauncherMode::Normal,
             category: LauncherCategory::All,
             selected: 0,
             scroll: ScrollHandle::new(),
+            theme_restore: None,
         }
     }
 }
@@ -109,6 +125,16 @@ enum Target {
     GitDiff(PathBuf, bool),
     /// Open the native commit graph for a repository root.
     Commits(PathBuf),
+    /// Flip immediately between Light and Dark mode.
+    ToggleLightDark,
+    /// Open the Color Theme picker (⌘K ⌘T).
+    OpenThemePicker,
+    /// Set appearance mode (System, Light, or Dark).
+    SetAppearanceMode(AppearanceMode),
+    /// Switch to a specific dark theme preset.
+    SetDarkTheme(ThemePreset),
+    /// Switch to a specific light theme preset.
+    SetLightTheme(LightThemePreset),
 }
 
 struct Item {
@@ -224,6 +250,20 @@ fn commands() -> Vec<Item> {
         items.push(new_thread);
     }
     items.push(Item {
+        icon: IconName::Palette.into(),
+        name: "Color Theme".into(),
+        detail: "Choose a light or dark theme".into(),
+        target: Target::OpenThemePicker,
+        section: "Commands",
+    });
+    items.push(Item {
+        icon: IconName::Palette.into(),
+        name: "Toggle Light / Dark Mode".into(),
+        detail: "Flip between your Light and Dark themes".into(),
+        target: Target::ToggleLightDark,
+        section: "Commands",
+    });
+    items.push(Item {
         icon: Glyph::Archive.into(),
         name: "Compact & Continue".into(),
         detail: "Start a fresh thread with a compact digest of the current thread".into(),
@@ -304,24 +344,73 @@ fn score(query: &[char], text: &str) -> Option<i32> {
 
 impl Workspace {
     pub(super) fn open_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.launcher.open {
+        if self.launcher.open && self.launcher.mode == LauncherMode::Normal {
             return self.close_launcher(window, cx);
         }
-        self.launcher.restore_focus = window.focused(cx);
+        if !self.launcher.open {
+            self.launcher.restore_focus = window.focused(cx);
+        }
+        self.launcher.theme_restore = None;
         self.launcher.open = true;
+        self.launcher.mode = LauncherMode::Normal;
         self.launcher.category = LauncherCategory::All;
         self.launcher.selected = 0;
         self.launcher.scroll.scroll_to_item(0);
         self.ensure_mention_index(cx);
         self.launcher.input.update(cx, |s, cx| {
+            s.set_placeholder("Search tabs, threads, files and commands…", window, cx);
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
         cx.notify();
     }
 
+    pub(super) fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.launcher.open {
+            self.launcher.restore_focus = window.focused(cx);
+        }
+        if self.launcher.theme_restore.is_none() {
+            self.launcher.theme_restore = Some((
+                self.settings.appearance_mode,
+                self.settings.theme_preset,
+                self.settings.light_theme_preset,
+                palette(cx).dark,
+            ));
+        }
+        self.launcher.open = true;
+        self.launcher.mode = LauncherMode::Themes;
+        self.launcher.input.update(cx, |s, cx| {
+            s.set_placeholder("Select Color Theme", window, cx);
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        let colors = palette(cx);
+        let items = self.theme_picker_items(colors);
+        let active = items
+            .iter()
+            .position(|item| match item.target {
+                Target::SetLightTheme(p) => !colors.dark && self.settings.light_theme_preset == p,
+                Target::SetDarkTheme(p) => colors.dark && self.settings.theme_preset == p,
+                _ => false,
+            })
+            .unwrap_or(0);
+        self.launcher.selected = active;
+        self.launcher.scroll.scroll_to_item(active);
+        cx.notify();
+    }
+
     pub(super) fn close_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((mode, dark, light, _)) = self.launcher.theme_restore.take() {
+            self.settings.appearance_mode = mode;
+            self.settings.theme_preset = dark;
+            self.settings.light_theme_preset = light;
+            self.apply_theme(window, cx);
+        }
         self.launcher.open = false;
+        self.launcher.mode = LauncherMode::Normal;
+        self.launcher.input.update(cx, |s, cx| {
+            s.set_placeholder("Search tabs, threads, files and commands…", window, cx);
+        });
         if let Some(focus) = self.launcher.restore_focus.take() {
             focus.focus(window);
         } else {
@@ -437,14 +526,138 @@ impl Workspace {
         items
     }
 
+    fn theme_launcher_items(&self, colors: Palette) -> Vec<Item> {
+        let mut items = Vec::new();
+        for mode in AppearanceMode::ALL {
+            let icon: Icon = match mode {
+                AppearanceMode::System => Glyph::Monitor.into(),
+                AppearanceMode::Light => IconName::Sun.into(),
+                AppearanceMode::Dark => IconName::Moon.into(),
+            };
+            let detail = if self.settings.appearance_mode == mode {
+                "Appearance · Active".to_string()
+            } else {
+                match mode {
+                    AppearanceMode::System => "Appearance · Follow macOS".to_string(),
+                    AppearanceMode::Light => format!("Appearance · {}", self.settings.light_theme_preset.label()),
+                    AppearanceMode::Dark => format!("Appearance · {}", self.settings.theme_preset.label()),
+                }
+            };
+            items.push(Item {
+                icon,
+                name: format!("Appearance: {}", mode.label()),
+                detail,
+                target: Target::SetAppearanceMode(mode),
+                section: "Themes",
+            });
+        }
+        for preset in LightThemePreset::ALL {
+            let active = self.settings.light_theme_preset == preset && !colors.dark;
+            let detail = if active {
+                format!("Light · {} · Active", preset.subtitle())
+            } else {
+                format!("Light · {}", preset.subtitle())
+            };
+            items.push(Item {
+                icon: IconName::Sun.into(),
+                name: format!("Theme: {}", preset.label()),
+                detail,
+                target: Target::SetLightTheme(preset),
+                section: "Themes",
+            });
+        }
+        for preset in ThemePreset::ALL {
+            let active = self.settings.theme_preset == preset && colors.dark;
+            let detail = if active {
+                format!("Dark · {} · Active", preset.subtitle())
+            } else {
+                format!("Dark · {}", preset.subtitle())
+            };
+            items.push(Item {
+                icon: IconName::Moon.into(),
+                name: format!("Theme: {}", preset.label()),
+                detail,
+                target: Target::SetDarkTheme(preset),
+                section: "Themes",
+            });
+        }
+        items
+    }
+
+    fn theme_picker_items(&self, colors: Palette) -> Vec<Item> {
+        let (saved_dark, saved_light, saved_is_dark) = match self.launcher.theme_restore {
+            Some((_, dark, light, was_dark)) => (dark, light, was_dark),
+            None => (
+                self.settings.theme_preset,
+                self.settings.light_theme_preset,
+                colors.dark,
+            ),
+        };
+        let mut items = Vec::with_capacity(LightThemePreset::ALL.len() + ThemePreset::ALL.len());
+        for preset in LightThemePreset::ALL {
+            let active = saved_light == preset && !saved_is_dark;
+            items.push(Item {
+                icon: IconName::Sun.into(),
+                name: preset.label().to_string(),
+                detail: if active {
+                    format!("{} · Current", preset.subtitle())
+                } else {
+                    preset.subtitle().to_string()
+                },
+                target: Target::SetLightTheme(preset),
+                section: "light themes",
+            });
+        }
+        for preset in ThemePreset::ALL {
+            let active = saved_dark == preset && saved_is_dark;
+            items.push(Item {
+                icon: IconName::Moon.into(),
+                name: preset.label().to_string(),
+                detail: if active {
+                    format!("{} · Current", preset.subtitle())
+                } else {
+                    preset.subtitle().to_string()
+                },
+                target: Target::SetDarkTheme(preset),
+                section: "dark themes",
+            });
+        }
+        items
+    }
+
     /// Everything the panel offers for what's typed, best first.
     fn launcher_items(&self, cx: &App) -> Vec<Item> {
+        let colors = palette(cx);
         let raw_query = self.launcher.input.read(cx).value();
         let query: Vec<char> = raw_query
             .to_lowercase()
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
+        if self.launcher.mode == LauncherMode::Themes {
+            let items = self.theme_picker_items(colors);
+            if query.is_empty() {
+                return items;
+            }
+            let mut light = Vec::new();
+            let mut dark = Vec::new();
+            for item in items {
+                if let Some(s) = score(&query, &item.name) {
+                    if matches!(item.target, Target::SetLightTheme(_)) {
+                        light.push((s, item));
+                    } else {
+                        dark.push((s, item));
+                    }
+                }
+            }
+            light.sort_by(|a, b| b.0.cmp(&a.0));
+            dark.sort_by(|a, b| b.0.cmp(&a.0));
+            return light
+                .into_iter()
+                .chain(dark)
+                .map(|(_, item)| item)
+                .collect();
+        }
         let mut items = match self.launcher.category {
             LauncherCategory::Files => {
                 return self
@@ -463,7 +676,11 @@ impl Workspace {
                     .collect();
             }
             LauncherCategory::Threads => self.thread_launcher_items(query.is_empty(), Some(SHOWN)),
-            LauncherCategory::Actions => commands(),
+            LauncherCategory::Actions => {
+                let mut all = commands();
+                all.extend(self.theme_launcher_items(colors));
+                all
+            }
             LauncherCategory::Git => self.git_launcher_items(),
             LauncherCategory::All => {
                 let mut all = Vec::new();
@@ -486,6 +703,7 @@ impl Workspace {
                 all.extend(self.thread_launcher_items(query.is_empty(), Some(RECENT_THREADS)));
                 all.extend(commands());
                 if !query.is_empty() {
+                    all.extend(self.theme_launcher_items(colors));
                     for (i, project) in self
                         .projects
                         .iter()
@@ -520,14 +738,65 @@ impl Workspace {
         items
     }
 
-    pub(super) fn launcher_step(&mut self, step: isize, cx: &mut Context<Self>) {
-        let n = self.launcher_items(cx).len();
+    fn preview_theme_target(
+        &mut self,
+        target: &Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *target {
+            Target::SetLightTheme(preset) => {
+                if self.settings.light_theme_preset == preset && !palette(cx).dark {
+                    return;
+                }
+                self.settings.light_theme_preset = preset;
+                self.settings.appearance_mode = AppearanceMode::Light;
+                self.apply_theme(window, cx);
+            }
+            Target::SetDarkTheme(preset) => {
+                if self.settings.theme_preset == preset && palette(cx).dark {
+                    return;
+                }
+                self.settings.theme_preset = preset;
+                self.settings.appearance_mode = AppearanceMode::Dark;
+                self.apply_theme(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn preview_theme_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.launcher.mode != LauncherMode::Themes {
+            return;
+        }
+        let items = self.launcher_items(cx);
+        let Some(item) = items.get(index) else {
+            return;
+        };
+        self.launcher.selected = index;
+        self.preview_theme_target(&item.target, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn launcher_step(
+        &mut self,
+        step: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.launcher_items(cx);
+        let n = items.len();
         if n == 0 {
             return;
         }
         self.launcher.selected =
             (self.launcher.selected as isize + step).rem_euclid(n as isize) as usize;
         self.launcher.scroll.scroll_to_item(self.launcher.selected);
+        if self.launcher.mode == LauncherMode::Themes
+            && let Some(item) = items.get(self.launcher.selected)
+        {
+            self.preview_theme_target(&item.target, window, cx);
+        }
         cx.notify();
     }
 
@@ -543,6 +812,11 @@ impl Workspace {
             return;
         }
         let item = items.swap_remove(index);
+        if matches!(item.target, Target::OpenThemePicker) {
+            self.open_theme_picker(window, cx);
+            return;
+        }
+        self.launcher.theme_restore = None;
         self.close_launcher(window, cx);
         match item.target {
             Target::Command(action) => window.dispatch_action(action, cx),
@@ -575,12 +849,18 @@ impl Workspace {
             Target::File(path) => self.open(TabKind::File(path), cx),
             Target::GitDiff(path, staged) => self.open(TabKind::GitDiff(path, staged), cx),
             Target::Commits(root) => self.open(TabKind::Commits(root), cx),
+            Target::ToggleLightDark => self.toggle_light_dark(window, cx),
+            Target::OpenThemePicker => self.open_theme_picker(window, cx),
+            Target::SetAppearanceMode(mode) => self.set_appearance_mode(mode, window, cx),
+            Target::SetDarkTheme(preset) => self.set_theme_preset(preset, true, window, cx),
+            Target::SetLightTheme(preset) => self.set_light_theme_preset(preset, true, window, cx),
         }
         cx.notify();
     }
 
     pub(super) fn launcher_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
+        let theme_mode = self.launcher.mode == LauncherMode::Themes;
         let items = self.launcher_items(cx);
         let typed = !self.launcher.input.read(cx).value().trim().is_empty();
         let selected = self.launcher.selected.min(items.len().saturating_sub(1));
@@ -593,19 +873,53 @@ impl Workspace {
         let mut list = col().py_1();
         let mut section = "";
         for (i, item) in items.iter().enumerate() {
-            let heading = (!typed && item.section != section).then(|| {
+            let heading = if theme_mode && item.section != section {
                 section = item.section;
-                label(colors, item.section)
-                    .px_3()
-                    .pt(px(if i == 0 { 2. } else { 8. }))
-                    .pb_1()
-                    .text_size(small)
-                    .text_color(rgb(colors.quiet))
-            });
+                Some(
+                    row()
+                        .px_3()
+                        .pt(px(if i == 0 { 4. } else { 8. }))
+                        .pb_1()
+                        .when(i > 0, |s| s.mt_1().border_t_1().border_color(rgb(colors.row_border)))
+                        .justify_end()
+                        .child(
+                            div()
+                                .text_size(small)
+                                .text_color(rgb(colors.quiet))
+                                .child(item.section),
+                        ),
+                )
+            } else if !theme_mode && !typed && item.section != section {
+                section = item.section;
+                Some(
+                    label(colors, item.section)
+                        .px_3()
+                        .pt(px(if i == 0 { 2. } else { 8. }))
+                        .pb_1()
+                        .text_size(small)
+                        .text_color(rgb(colors.quiet)),
+                )
+            } else {
+                None
+            };
             let shortcut = match &item.target {
                 Target::Command(action) => Kbd::binding_for_action(action.as_ref(), None, window),
                 _ => None,
             };
+            let chord_hint = matches!(item.target, Target::OpenThemePicker).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgb(colors.background))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .font_family(crate::theme::mono())
+                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                    .text_color(rgb(colors.muted))
+                    .child("⌘K ⌘T")
+            });
             let row = row()
                 .id(("launcher-item", i))
                 .h(px(30.))
@@ -652,6 +966,14 @@ impl Workspace {
                             .font_family(crate::theme::mono())
                             .child(kbd),
                     )
+                })
+                .children(chord_hint)
+                .when(theme_mode, |s| {
+                    s.on_hover(cx.listener(move |s, hovered: &bool, window, cx| {
+                        if *hovered {
+                            s.preview_theme_at(i, window, cx);
+                        }
+                    }))
                 })
                 .on_click(
                     cx.listener(move |s, _, window, cx| s.launcher_pick(Some(i), window, cx)),
@@ -708,19 +1030,34 @@ impl Workspace {
                 .on_click(cx.listener(move |s, _, _, cx| s.set_launcher_category(cat, cx)));
             category_bar = category_bar.child(pill);
         }
-        let footer = row()
-            .flex_shrink_0()
-            .h(px(28.))
-            .px_3()
-            .gap(px(12.))
-            .items_center()
-            .border_t_1()
-            .border_color(rgb(colors.row_border))
-            .bg(rgb(colors.panel))
-            .child(legend_chip(colors, "↑↓", "Select"))
-            .child(legend_chip(colors, "Tab", "Filter"))
-            .child(legend_chip(colors, "↵", "Open"))
-            .child(legend_chip(colors, "Esc", "Close"));
+        let footer = if theme_mode {
+            row()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_3()
+                .gap(px(12.))
+                .items_center()
+                .border_t_1()
+                .border_color(rgb(colors.row_border))
+                .bg(rgb(colors.panel))
+                .child(legend_chip(colors, "↑↓", "Preview"))
+                .child(legend_chip(colors, "↵", "Apply"))
+                .child(legend_chip(colors, "Esc", "Cancel"))
+        } else {
+            row()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_3()
+                .gap(px(12.))
+                .items_center()
+                .border_t_1()
+                .border_color(rgb(colors.row_border))
+                .bg(rgb(colors.panel))
+                .child(legend_chip(colors, "↑↓", "Select"))
+                .child(legend_chip(colors, "Tab", "Filter"))
+                .child(legend_chip(colors, "↵", "Open"))
+                .child(legend_chip(colors, "Esc", "Close"))
+        };
         div()
             .absolute()
             .inset_0()
@@ -776,10 +1113,15 @@ impl Workspace {
                                 Input::new(&self.launcher.input)
                                     .flex_1()
                                     .appearance(false)
-                                    .prefix(icon(IconName::Search).text_color(rgb(colors.muted))),
+                                    .prefix(icon(if theme_mode {
+                                        IconName::Palette
+                                    } else {
+                                        IconName::Search
+                                    })
+                                    .text_color(rgb(colors.muted))),
                             ),
                     )
-                    .child(category_bar)
+                    .when(!theme_mode, |s| s.child(category_bar))
                     .child(
                         div()
                             .relative()

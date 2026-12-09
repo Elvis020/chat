@@ -716,9 +716,65 @@ fn option(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl 
         .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
 }
 
+fn model_family(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("orchestrator") {
+        "Orchestrator"
+    } else if lower.contains("gemini") {
+        "Gemini"
+    } else if lower.contains("claude") {
+        "Claude"
+    } else if lower.contains("gpt") || lower.contains("codex") || lower.starts_with('o') {
+        "OpenAI"
+    } else {
+        "Models"
+    }
+}
+
 /// A menu of everything a session setting can be, the current value checked.
-/// Descriptions are left out where the names say enough, as for models.
+/// Model lists are grouped by family when multiple families are present.
 pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: bool) -> Vec<Entry> {
+    if setting.role == Role::Model && setting.choices.len() > 4 {
+        let families: Vec<&'static str> = setting
+            .choices
+            .iter()
+            .map(|c| model_family(&c.name))
+            .collect();
+        let distinct = {
+            let mut seen = Vec::new();
+            for &f in &families {
+                if !seen.contains(&f) {
+                    seen.push(f);
+                }
+            }
+            seen
+        };
+        if distinct.len() > 1 {
+            let mut entries = Vec::new();
+            for (group_idx, family) in distinct.into_iter().enumerate() {
+                if group_idx > 0 {
+                    entries.push(Entry::Separator);
+                }
+                entries.push(Entry::Label(family.into()));
+                for (choice, &f) in setting.choices.iter().zip(&families) {
+                    if f != family {
+                        continue;
+                    }
+                    let (weak, id, value) = (weak.clone(), setting.id.clone(), choice.id.clone());
+                    let mut item = Item::new(choice.name.clone())
+                        .checked(choice.id == setting.current)
+                        .on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.set_setting(id.clone(), value.clone(), cx));
+                        });
+                    if describe && let Some(detail) = &choice.detail {
+                        item = item.description(detail.clone());
+                    }
+                    entries.push(Entry::Item(item));
+                }
+            }
+            return entries;
+        }
+    }
     let mut entries = vec![Entry::Label(setting.name.clone().into())];
     for choice in &setting.choices {
         let (weak, id, value) = (weak.clone(), setting.id.clone(), choice.id.clone());
@@ -3146,12 +3202,8 @@ impl Workspace {
     }
 
     pub(super) fn image_lightbox_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (path, label_text) = self.preview_image.as_ref()?;
-        let colors = palette(cx);
-        let tab_path = path.clone();
-        let sys_path = path.clone();
+        let (path, _label_text) = self.preview_image.as_ref()?;
         let img_path = path.clone();
-        let title_str = label_text.clone();
 
         Some(
             div()
@@ -3160,7 +3212,7 @@ impl Workspace {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(Hsla::from(rgb(colors.scrim)).opacity(0.76))
+                .bg(Hsla::from(rgb(0x000000)).opacity(0.72))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3170,91 +3222,23 @@ impl Workspace {
                     cx.notify();
                 }))
                 .child(
-                    col()
+                    div()
                         .id("image-lightbox-card")
-                        .w(relative(0.84))
-                        .max_w(px(920.))
-                        .h(relative(0.82))
-                        .max_h(px(680.))
-                        .rounded(px(14.))
-                        .bg(rgb(colors.popover))
-                        .border_1()
-                        .border_color(rgb(colors.popover_border))
-                        .shadow_xl()
-                        .overflow_hidden()
+                        .max_w(relative(0.86))
+                        .max_h(relative(0.84))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.stop_propagation();
                         }))
                         .child(
-                            row()
-                                .flex_shrink_0()
-                                .h(px(42.))
-                                .px(px(14.))
-                                .gap(px(8.))
-                                .items_center()
-                                .border_b_1()
-                                .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.7))
-                                .child(icon(Glyph::FileImage).size(px(14.)).text_color(rgb(colors.muted)))
-                                .child(
-                                    one_line(title_str, 18.)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(colors.text)),
-                                )
-                                .child(
-                                    div()
-                                        .id("lightbox-open-tab")
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded(px(6.))
-                                        .text_size(px(crate::theme::scaled_ui(11.5)))
-                                        .text_color(rgb(colors.muted))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
-                                        .child("Open in tab")
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.preview_image = None;
-                                            s.open(TabKind::File(tab_path.clone()), cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("lightbox-open-system")
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded(px(6.))
-                                        .text_size(px(crate::theme::scaled_ui(11.5)))
-                                        .text_color(rgb(colors.muted))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(colors.text)))
-                                        .child("Open in default app")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_with_system(&sys_path);
-                                        }),
-                                )
-                                .child(
-                                    icon_button(colors, "lightbox-close", IconName::Close, "Close · esc")
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            s.preview_image = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .p(px(16.))
-                                .bg(rgb(colors.background))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    img(img_path)
-                                        .size_full()
-                                        .object_fit(ObjectFit::ScaleDown),
-                                ),
+                            img(img_path)
+                                .max_w_full()
+                                .max_h_full()
+                                .rounded(px(10.))
+                                .shadow_xl()
+                                .object_fit(ObjectFit::ScaleDown),
                         ),
                 )
                 .into_any_element(),
@@ -3439,7 +3423,7 @@ impl Workspace {
                     }),
                 Corner::BottomRight,
                 300.,
-                None,
+                (setting.choices.len() > 5).then_some("Filter models…"),
                 move |s, weak, _| {
                     s.setting(Role::Model)
                         .map(|setting| choices(setting, weak, false))
@@ -3481,13 +3465,7 @@ impl Workspace {
                         }),
                     )
                     .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
-                        if s.dismissed.take().is_some_and(|(a, at)| a == "effort" && at.elapsed() < Duration::from_secs(2)) {
-                            return;
-                        }
-                        s.effort_open = !s.effort_open;
-                        s.effort_motion =
-                            (s.effort_open && !e.is_keyboard()).then(|| s.next_motion_action());
-                        cx.notify();
+                        s.toggle_effort(!e.is_keyboard(), cx);
                     })),
             )
         });
@@ -3748,6 +3726,21 @@ impl Workspace {
             .child(
                 div()
                     .key_context("Composer")
+                    .capture_action(cx.listener(|s, _: &gpui_component::input::MoveUp, window, cx| {
+                        if s.handle_composer_move_up(window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|s, _: &gpui_component::input::MoveDown, window, cx| {
+                        if s.handle_composer_move_down(window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|s, _: &gpui_component::input::IndentInline, window, cx| {
+                        if s.try_apply_composer_command(points::Command::Indent, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .flex_1()
                     .cursor_text()
                     .px(px(16.))
@@ -4258,6 +4251,167 @@ impl Workspace {
         }
     }
 
+    /// Collapsible live task checklist card above the composer when the active thread has a plan.
+    fn chat_plan_card(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::agent::Step;
+        if thread.plan.is_empty() {
+            return None;
+        }
+        let total = thread.plan.len();
+        let done = thread.plan.iter().filter(|(s, _)| *s == Step::Done).count();
+        let active_step = thread
+            .plan
+            .iter()
+            .find(|(s, _)| *s == Step::Doing)
+            .map(|(_, text)| text.as_str());
+        let all_done = done == total;
+        let open = self.chat_plan_open;
+
+        let header_status: AnyElement = if active_step.is_some() {
+            working_dots(("chat-plan-header", thread.id), colors.blue)
+        } else if all_done {
+            icon(IconName::CircleCheck)
+                .size(px(14.))
+                .text_color(rgb(colors.green))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(13.))
+                .rounded_full()
+                .border_1()
+                .border_color(Hsla::from(rgb(colors.muted)).opacity(0.7))
+                .into_any_element()
+        };
+
+        let header_title = if !open {
+            active_step
+                .map(str::to_string)
+                .unwrap_or_else(|| if all_done { "All tasks done".into() } else { "Tasks".into() })
+        } else if all_done {
+            "Tasks · All done".into()
+        } else {
+            "Tasks".into()
+        };
+
+        let header = row()
+            .id("chat-plan-toggle")
+            .debug_selector(|| "chat-plan-toggle".into())
+            .gap(px(8.))
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.chat_plan_open = !s.chat_plan_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(header_status),
+            )
+            .child(
+                one_line(header_title, 18.)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if !open && active_step.is_some() {
+                        colors.text
+                    } else {
+                        colors.muted
+                    })),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .text_color(rgb(colors.quiet))
+                    .child(format!("{done}/{total}")),
+            )
+            .child(
+                icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(13.))
+                .text_color(rgb(colors.quiet)),
+            );
+
+        let mut card = col()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .bg(Hsla::from(rgb(colors.panel)).opacity(0.65))
+            .border_1()
+            .border_color(Hsla::from(rgb(colors.border)).opacity(0.65))
+            .child(header);
+
+        if open {
+            let mut list = col().pt(px(8.)).gap(px(8.));
+            for (idx, (step, text)) in thread.plan.iter().enumerate() {
+                let mark: AnyElement = match step {
+                    Step::Done => icon(IconName::CircleCheck)
+                        .size(px(14.))
+                        .text_color(rgb(colors.muted))
+                        .into_any_element(),
+                    Step::Doing => working_dots(
+                        ("chat-plan-step", thread.id.saturating_mul(64).saturating_add(idx)),
+                        colors.blue,
+                    ),
+                    Step::Todo => div()
+                        .size(px(13.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(Hsla::from(rgb(colors.muted)).opacity(0.7))
+                        .into_any_element(),
+                };
+                let label = div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(crate::theme::scaled_ui(13.)))
+                    .line_height(px(18.))
+                    .text_color(match step {
+                        Step::Done => Hsla::from(rgb(colors.muted)),
+                        Step::Doing => Hsla::from(rgb(colors.text)),
+                        Step::Todo => Hsla::from(rgb(colors.text)).opacity(0.85),
+                    })
+                    .when(*step == Step::Doing, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(text.clone());
+
+                list = list.child(
+                    row()
+                        .gap(px(10.))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(mark),
+                        )
+                        .child(label),
+                );
+            }
+            card = card.child(list);
+        }
+
+        Some(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .px_5()
+                .pb(px(6.))
+                .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(card)),
+        )
+    }
+
     pub(super) fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
@@ -4467,14 +4621,18 @@ impl Workspace {
                     d
                 })
                 // Any scroll up lets go of the end; reaching it again takes hold.
-                .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, _| {
+                .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
                     s.smooth_scroll_generation = s.smooth_scroll_generation.wrapping_add(1);
+                    let prev_follow = s.follow;
                     let dy = e.delta.pixel_delta(px(16.)).y;
                     if dy > px(0.) {
                         s.follow = false;
                     } else if dy < px(0.) {
                         let end = -s.transcript.max_offset().height;
                         s.follow = s.transcript.offset().y + dy <= end + px(2.);
+                    }
+                    if s.follow != prev_follow {
+                        cx.notify();
                     }
                 }))
                 // Dragging over text selects it; ⌘ C copies it.
@@ -4589,6 +4747,50 @@ impl Workspace {
                         )),
                 )
         });
+        let show_scroll_to_latest = !(thread.blocks.is_empty() && thread.problem.is_none())
+            && !self.follow
+            && self.transcript.max_offset().height > px(24.)
+            && self.transcript.offset().y > -self.transcript.max_offset().height + px(24.);
+        let scroll_to_latest = show_scroll_to_latest.then(|| {
+            div()
+                .absolute()
+                .bottom(px(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("scroll-to-latest")
+                        .debug_selector(|| "scroll-to-latest".into())
+                        .occlude()
+                        .size(px(34.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(Hsla::from(rgb(colors.popover)).opacity(0.92))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(colors.border)).opacity(0.85))
+                        .shadow_md()
+                        .text_color(rgb(colors.muted))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(colors.popover_hover))
+                                .border_color(rgb(colors.border))
+                                .text_color(rgb(colors.text))
+                        })
+                        .active(|s| s.opacity(0.85))
+                        .tooltip(|w, cx| Tooltip::new("Scroll to latest").build(w, cx))
+                        .child(icon(IconName::ArrowDown).size(px(15.)))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.smooth_scroll_generation = s.smooth_scroll_generation.wrapping_add(1);
+                            s.follow = true;
+                            s.transcript.scroll_to_bottom();
+                            cx.notify();
+                        })),
+                )
+        });
         col()
             .id(CHAT_DROP)
             .group(CHAT_DROP)
@@ -4598,7 +4800,7 @@ impl Workspace {
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 s.insert_dropped_paths(paths.paths(), window, cx);
             }))
-            .child(div().relative().flex_1().min_h_0().child(transcript).children(prompt_rail).children(find_bar).when_some(selection_ends, |s, (start, end)| {
+            .child(div().relative().flex_1().min_h_0().child(transcript).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
                 let view = self.transcript.bounds();
@@ -4619,9 +4821,15 @@ impl Workspace {
                     .with_priority(1),
                 )
             }))
+            .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
             .when(self.snow_on(), |c| {
-                c.child(super::snow::SnowField::new(colors, self.anchors.clone()))
+                c.child(super::snow::SnowField::new(
+                    colors,
+                    self.anchors.clone(),
+                    self.snow_typing_pulse,
+                    self.snow_typing_u,
+                ))
             })
             .into_any_element()
     }

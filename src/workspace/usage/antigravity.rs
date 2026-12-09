@@ -248,7 +248,7 @@ pub(super) fn header(
     colors: Palette,
     cx: &mut Context<Workspace>,
 ) -> Div {
-    let refreshing = snapshot.is_some_and(|usage| usage.refreshing);
+    let refreshing = snapshot.is_some_and(|usage| usage.manual_refresh);
     let refresh = if refreshing {
         let icon = gpui_component::Icon::new(Glyph::RotateCcw)
             .size(px(13.))
@@ -284,7 +284,7 @@ pub(super) fn header(
             "Refresh Antigravity usage",
         )
         .debug_selector(|| "usage-refresh".into())
-        .on_click(cx.listener(|workspace, _, _, cx| workspace.refresh_antigravity_usage(cx)))
+        .on_click(cx.listener(|workspace, _, _, cx| workspace.refresh_antigravity_usage_manually(cx)))
         .into_any_element()
     };
     let error = snapshot.and_then(|usage| usage.error.as_deref());

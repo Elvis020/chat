@@ -3,21 +3,10 @@
 use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use gpui_component::{
     Icon, IconName, Sizable, TitleBar, input::Input, tooltip::Tooltip,
 };
-
-static ACTIVITY_CARD_OPEN: AtomicBool = AtomicBool::new(false);
-
-fn activity_card_open() -> bool {
-    ACTIVITY_CARD_OPEN.load(Ordering::Relaxed)
-}
-
-fn set_activity_card_open(open: bool) {
-    ACTIVITY_CARD_OPEN.store(open, Ordering::Relaxed);
-}
 
 #[derive(Clone)]
 struct ActivityEntry {
@@ -39,20 +28,6 @@ fn format_elapsed(ms: i64) -> String {
         format!("{}:{:02}", secs / 60, secs % 60)
     } else {
         format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
-    }
-}
-
-fn activity_pill_label(running: usize, waiting: usize, unread: usize) -> String {
-    if waiting > 0 && running > 0 {
-        format!("Needs you · {waiting} · {running} live")
-    } else if waiting > 0 {
-        format!("Needs you · {waiting}")
-    } else if running > 0 {
-        format!("Working · {running}")
-    } else if unread > 0 {
-        format!("Unread · {unread}")
-    } else {
-        "Ready".to_string()
     }
 }
 
@@ -294,6 +269,12 @@ impl Workspace {
                     let _ = rename.update(cx, |s, cx| s.start_rename(index, position, window, cx));
                 }),
             ));
+            let emoji = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Change emoji…").icon(Glyph::Sparkle).on_click(move |window, cx| {
+                    let _ = emoji.update(cx, |s, cx| s.open_emoji_picker(index, position, window, cx));
+                }),
+            ));
             let add = weak.clone();
             entries.push(crate::menu::Entry::Item(
                 crate::menu::Item::new("Add folder…").icon(Glyph::FolderPlus).on_click(move |window, cx| {
@@ -498,15 +479,86 @@ impl Workspace {
         }
     }
 
-    pub(super) fn title(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = palette(cx);
-        let project = self.current_project();
-        let dashboard = self.dashboard_open();
-        let now_ms = crate::model::now_ms();
+    /// Right-click context menu for a sidebar thread row.
+    fn thread_menu(
+        &mut self,
+        proj_idx: usize,
+        thread_idx: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.projects.get(proj_idx).and_then(|p| p.threads.get(thread_idx)) else {
+            return;
+        };
+        let pinned = t.is_pinned();
+        let pin_limit_reached = !pinned && self.pinned_thread_count() >= 5;
+        let thread_id = t.id;
+        let deletable = self.project == proj_idx && self.can_delete_unused_thread(thread_id, cx);
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_: &App| {
+            let rename = weak.clone();
+            let emoji = weak.clone();
+            let toggle = weak.clone();
+            let mut entries = vec![
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new("Rename…")
+                        .icon(Glyph::Pencil)
+                        .on_click(move |window, cx| {
+                            let _ = rename.update(cx, |s, cx| s.start_rename_thread(proj_idx, thread_idx, window, cx));
+                        }),
+                ),
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new("Change emoji…")
+                        .icon(Glyph::Sparkle)
+                        .on_click(move |window, cx| {
+                            let _ = emoji.update(cx, |s, cx| s.open_emoji_picker(proj_idx, position, window, cx));
+                        }),
+                ),
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new(if pinned {
+                        "Unpin thread"
+                    } else if pin_limit_reached {
+                        "Pin limit reached (5/5)"
+                    } else {
+                        "Pin thread"
+                    })
+                        .icon(Glyph::Pin)
+                        .on_click(move |_, cx| {
+                            let _ = toggle.update(cx, |s, cx| s.toggle_pin_thread(proj_idx, thread_idx, cx));
+                        }),
+                ),
+            ];
+            if deletable {
+                let del = weak.clone();
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Delete new thread")
+                        .icon(IconName::Delete)
+                        .on_click(move |window, cx| {
+                            let _ = del.update(cx, |s, cx| s.delete_unused_thread(thread_id, window, cx));
+                        }),
+                ));
+            }
+            entries
+        });
+        self.open_popover(
+            true,
+            "thread-menu",
+            position,
+            Corner::TopLeft,
+            175.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
 
+    /// Collect active and recently finished threads across visible projects for the Agent Activity panel.
+    fn collect_activity_entries(&self, colors: Palette) -> (Vec<ActivityEntry>, usize, usize) {
+        let now_ms = crate::model::now_ms();
         let mut running_count = 0usize;
         let mut waiting_count = 0usize;
-        let mut unread_count = 0usize;
         let mut active_entries: Vec<ActivityEntry> = Vec::new();
         let mut recent_entries: Vec<ActivityEntry> = Vec::new();
 
@@ -539,9 +591,6 @@ impl Workspace {
                         active_entries.push(entry);
                     }
                     _ => {
-                        if t.unread {
-                            unread_count += 1;
-                        }
                         if t.active_at.is_some() {
                             recent_entries.push(entry);
                         }
@@ -550,7 +599,6 @@ impl Workspace {
             }
         }
 
-        // Put waiting threads first, then running, then longest/most recent.
         active_entries.sort_by_key(|e| {
             let priority = match e.state {
                 ThreadState::Waiting => 0,
@@ -560,102 +608,20 @@ impl Workspace {
             (priority, std::cmp::Reverse(e.elapsed_ms))
         });
 
-        let card_entries = if !active_entries.is_empty() {
-            active_entries.into_iter().take(6).collect()
+        let entries = if !active_entries.is_empty() {
+            active_entries.into_iter().take(12).collect()
         } else {
             recent_entries.sort_by_key(|e| e.elapsed_ms);
-            recent_entries.into_iter().take(4).collect()
+            recent_entries.into_iter().take(12).collect()
         };
 
-        let card_open = activity_card_open();
-        let pill_label = activity_pill_label(running_count, waiting_count, unread_count);
-        let pill_fg = if waiting_count > 0 {
-            colors.blue
-        } else if running_count > 0 {
-            colors.text
-        } else if unread_count > 0 {
-            colors.blue
-        } else {
-            colors.muted
-        };
-        let pill_glyph: AnyElement = if waiting_count > 0 {
-            pulsating_dot("activity-pill-dot", colors.blue)
-        } else if running_count > 0 {
-            pulsating_dot("activity-pill-dot", colors.orange)
-        } else if unread_count > 0 {
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(rgb(colors.blue))
-                .into_any_element()
-        } else {
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(rgb(colors.green))
-                .into_any_element()
-        };
+        (entries, running_count, waiting_count)
+    }
 
-        let activity_pill = self.anchor(
-            "activity-pill",
-            row()
-                .id("activity-pill")
-                .debug_selector(|| "activity-pill".into())
-                .h(px(24.))
-                .px(px(9.))
-                .gap(px(6.))
-                .flex_shrink_0()
-                .rounded_full()
-                .border_1()
-                .border_color(Hsla::from(rgb(if card_open {
-                    colors.blue
-                } else {
-                    colors.border
-                }))
-                .opacity(if card_open { 0.75 } else { 0.85 }))
-                .bg(Hsla::from(rgb(if card_open {
-                    colors.selected
-                } else {
-                    colors.panel
-                }))
-                .opacity(0.92))
-                .text_color(rgb(pill_fg))
-                .text_size(px(crate::theme::scaled_ui(11.5)))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                .tooltip(|w, cx| Tooltip::new("Agent activity across threads").build(w, cx))
-                .on_click(cx.listener(|_, _, _, cx| {
-                    set_activity_card_open(!activity_card_open());
-                    cx.notify();
-                }))
-                .child(pill_glyph)
-                .child(div().font_family(mono()).child(pill_label)),
-        );
-
-        let activity_card = card_open.then(|| {
-            let at = self
-                .anchors
-                .borrow()
-                .get("activity-pill")
-                .map(|b| point(b.right(), b.bottom() + px(6.)));
-            let card = self.activity_card_view(
-                colors,
-                card_entries,
-                running_count,
-                waiting_count,
-                cx,
-            );
-            deferred(
-                anchored()
-                    .anchor(Corner::TopRight)
-                    .position(at.unwrap_or_else(|| point(px(640.), px(38.))))
-                    .snap_to_window_with_margin(px(10.))
-                    .child(crate::motion::pop_in("activity-card", card)),
-            )
-            .with_priority(3)
-        });
+    pub(super) fn title(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let project = self.current_project();
+        let dashboard = self.dashboard_open();
 
         TitleBar::new()
             .bg(rgb(colors.chrome))
@@ -694,7 +660,6 @@ impl Workspace {
                             .child(div().min_w_0().truncate().child(t.title.clone()))
                     })
                     .child(div().flex_1())
-                    .child(activity_pill)
                     .child(
                         self.anchor(
                             TERMINAL_BUTTON,
@@ -713,16 +678,6 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        div().debug_selector(|| "title-open-files".into()).child(
-                            icon_button(colors, "new-tab", IconName::Plus, "Open a file")
-                                .debug_selector(|| "new-tab".into())
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.side = Side::Files;
-                                    s.set_side_open(true, true, cx);
-                                })),
-                        ),
-                    )
-                    .child(
                         chrome_icon_button(
                             colors,
                             "toggle-side",
@@ -736,18 +691,12 @@ impl Workspace {
                         })),
                     ),
             )
-            .when_some(activity_card, |bar, card| bar.child(card))
             .into_any_element()
     }
 
-    fn activity_card_view(
-        &self,
-        colors: Palette,
-        entries: Vec<ActivityEntry>,
-        running_count: usize,
-        waiting_count: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn sidebar_activity_section(&self, colors: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (entries, running_count, waiting_count) = self.collect_activity_entries(colors);
+        let open = self.activity_panel_open;
         let max_elapsed = entries
             .iter()
             .map(|e| e.elapsed_ms)
@@ -756,17 +705,17 @@ impl Workspace {
             .max(1_000);
         let entry_count = entries.len();
 
-        let mut list = col().py(px(4.));
+        let mut list = col().py(px(3.));
         if entries.is_empty() {
             list = list.child(
                 row()
-                    .px(px(14.))
-                    .py(px(20.))
+                    .px(px(10.))
+                    .py(px(14.))
                     .gap(px(8.))
                     .justify_center()
                     .text_color(rgb(colors.muted))
-                    .text_size(px(crate::theme::scaled_ui(12.)))
-                    .child(icon(Glyph::Sparkle).size(px(14.)).text_color(rgb(colors.green)))
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .child(icon(Glyph::Sparkle).size(px(13.)).text_color(rgb(colors.green)))
                     .child("All agents are ready"),
             );
         } else {
@@ -794,25 +743,23 @@ impl Workspace {
                 list = list.child(
                     row()
                         .id(("activity-row", idx))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(10.))
+                        .px(px(9.))
+                        .py(px(6.))
+                        .gap(px(8.))
                         .items_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(colors.popover_hover)))
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            set_activity_card_open(false);
                             if s.project != proj_idx {
                                 s.select_project(proj_idx, cx);
                             }
                             s.select_thread(thread_idx, cx);
                             cx.notify();
                         }))
-                        // Hairline step connector + project-tinted provider badge
                         .child(
                             col()
-                                .w(px(24.))
-                                .h(px(36.))
+                                .w(px(22.))
+                                .h(px(34.))
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(
@@ -828,8 +775,8 @@ impl Workspace {
                                 .child(
                                     div()
                                         .relative()
-                                        .size(px(24.))
-                                        .rounded(px(7.))
+                                        .size(px(22.))
+                                        .rounded(px(6.))
                                         .bg(Hsla::from(rgb(entry.project_hue)).opacity(0.14))
                                         .border_1()
                                         .border_color(Hsla::from(rgb(entry.project_hue)).opacity(0.28))
@@ -839,15 +786,15 @@ impl Workspace {
                                         .child(
                                             entry
                                                 .agent_glyph
-                                                .size(px(12.))
+                                                .size(px(11.))
                                                 .text_color(rgb(entry.project_hue)),
                                         )
                                         .when(is_live, |b| {
                                             b.child(
                                                 div()
                                                     .absolute()
-                                                    .top(px(-4.))
-                                                    .right(px(-4.))
+                                                    .top(px(-3.))
+                                                    .right(px(-3.))
                                                     .child(pulsating_dot(("card-dot", idx), bar_color)),
                                             )
                                         }),
@@ -863,20 +810,20 @@ impl Workspace {
                                         }),
                                 ),
                         )
-                        // Thread title, project, live bar or clean finished metadata
                         .child(
                             col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(4.))
+                                .gap(px(2.))
                                 .child(
                                     row()
-                                        .gap(px(6.))
+                                        .gap(px(5.))
                                         .items_center()
                                         .child(
-                                            one_line(entry.thread_title, 16.)
+                                            one_line(entry.thread_title, 15.)
                                                 .flex_1()
                                                 .min_w_0()
+                                                .text_size(px(crate::theme::scaled_ui(12.)))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(colors.text)),
                                         )
@@ -884,14 +831,14 @@ impl Workspace {
                                             div()
                                                 .flex_shrink_0()
                                                 .font_family(mono())
-                                                .text_size(px(crate::theme::scaled_mono(11.)))
+                                                .text_size(px(crate::theme::scaled_mono(10.)))
                                                 .text_color(rgb(if is_live { bar_color } else { colors.muted }))
                                                 .child(format_elapsed(entry.elapsed_ms)),
                                         ),
                                 )
                                 .child(
                                     row()
-                                        .gap(px(6.))
+                                        .gap(px(4.))
                                         .items_center()
                                         .when(!is_live, |r| {
                                             r.child(
@@ -900,7 +847,7 @@ impl Workspace {
                                                 } else {
                                                     IconName::Check
                                                 })
-                                                .size(px(11.))
+                                                .size(px(10.))
                                                 .text_color(rgb(if entry.state == ThreadState::Failed {
                                                     colors.red
                                                 } else {
@@ -910,7 +857,9 @@ impl Workspace {
                                         })
                                         .child(
                                             div()
-                                                .text_size(px(crate::theme::scaled_ui(11.)))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(crate::theme::scaled_ui(10.5)))
                                                 .text_color(rgb(if is_live { bar_color } else { colors.quiet }))
                                                 .truncate()
                                                 .child(format!("{} · {}", entry.project_name, status_label)),
@@ -918,8 +867,9 @@ impl Workspace {
                                         .when(is_live, |r| {
                                             r.child(
                                                 div()
-                                                    .flex_1()
+                                                    .w(px(34.))
                                                     .h(px(3.))
+                                                    .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(Hsla::from(rgb(colors.row_border)).opacity(0.8))
                                                     .overflow_hidden()
@@ -934,66 +884,80 @@ impl Workspace {
                                         }),
                                 ),
                         )
-                        // Subtle chevron affordance
                         .child(
                             icon(IconName::ChevronRight)
-                                .size(px(13.))
+                                .size(px(12.))
                                 .text_color(rgb(colors.quiet)),
                         ),
                 );
             }
         }
 
-        let pill = match (waiting_count, running_count) {
-            (0, 0) => Some(("All clear".to_string(), colors.green, colors.green_tint)),
+        let live_badge = match (waiting_count, running_count) {
             (w, _) if w > 0 => Some((format!("{w} waiting"), colors.blue, colors.blue_tint)),
+            (_, r) if r > 0 => Some((format!("{r} live"), colors.orange, colors.amber_tint)),
             _ => None,
         };
+        let has_overflow = entry_count > 4;
 
         col()
-            .id("activity-card")
-            .occlude()
-            .w(px(348.))
-            .rounded(px(11.))
-            .bg(rgb(colors.popover))
-            .border_1()
-            .border_color(rgb(colors.popover_border))
-            .shadow_lg()
-            .overflow_hidden()
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| {
-                set_activity_card_open(false);
-                cx.notify();
-            }))
+            .id("sidebar-activity-card")
+            .debug_selector(|| "sidebar-activity-card".into())
+            .flex_shrink_0()
+            .w_full()
+            .border_t_1()
+            .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.55))
             .child(
                 row()
-                    .h(px(38.))
-                    .px(px(12.))
+                    .id("sidebar-activity-header")
+                    .h(px(32.))
+                    .px(px(14.))
                     .justify_between()
-                    .bg(Hsla::from(rgb(colors.panel)).opacity(0.65))
-                    .border_b_1()
-                    .border_color(rgb(colors.row_border))
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.5)))
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_activity_panel(cx)))
                     .child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .items_center()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(colors.text))
-                                    .child("Agent Activity"),
+                                    .text_size(px(crate::theme::scaled_ui(12.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.quiet))
+                                    .child("Activity"),
                             )
-                            .when_some(pill, |r, (text, fg, bg)| r.child(semantic_pill(text, fg, bg))),
+                            .when_some(live_badge, |r, (text, fg, bg)| r.child(semantic_pill(text, fg, bg))),
                     )
                     .child(
-                        compact_icon_button(colors, "activity-card-close", IconName::Close, "Close")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                set_activity_card_open(false);
-                                cx.notify();
-                            })),
+                        icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronUp
+                        })
+                        .size(px(12.))
+                        .text_color(rgb(colors.quiet)),
                     ),
             )
-            .child(list)
+            .when(open, |section| {
+                section.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .when(has_overflow, |d| d.h(px(184.)))
+                        .child(
+                            div()
+                                .id("sidebar-activity-list")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.activity_scroll)
+                                .child(list),
+                        )
+                        .when(has_overflow, |d| d.slim_vertical_scrollbar(&self.activity_scroll)),
+                )
+            })
     }
 
     /// The thread at the top of the list as it's sorted.
@@ -1331,13 +1295,24 @@ impl Workspace {
                     .child(list),
             )
             .child(
-                row()
-                    .h(px(BAR + 4.))
+                col()
                     .flex_shrink_0()
-                    .justify_center()
+                    .py(px(6.))
+                    .gap(px(4.))
                     .items_center()
+                    .justify_center()
                     .border_t_1()
                     .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.5))
+                    .child({
+                        let (theme_icon, tip) = if colors.dark {
+                            (IconName::Sun, "Switch to Light mode")
+                        } else {
+                            (IconName::Moon, "Switch to Dark mode")
+                        };
+                        icon_button(colors, "toggle-theme", theme_icon, tip)
+                            .debug_selector(|| "toggle-theme".into())
+                            .on_click(cx.listener(|s, _, w, cx| s.toggle_light_dark(w, cx)))
+                    })
                     .child(
                         icon_button(colors, "open-prefs", IconName::Settings, "Settings · ⌘ ,")
                             .debug_selector(|| "open-prefs".into())
@@ -1427,10 +1402,17 @@ impl Workspace {
                                 .justify_center()
                                 .child(state_mark(colors, t.state, t.unread)),
                         )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(crate::theme::scaled_ui(13.)))
+                                .line_height(px(18.))
+                                .child(p.emoji.clone()),
+                        )
                         .child(one_line(t.title.clone(), 17.).flex_1().min_w_0())
                         .map(|s| {
                             if t.state == ThreadState::Running {
-                                s.child(pulsating_dot(("rail-live-dot", t.id), colors.orange))
+                                s.child(working_dots(("rail-live-dot", t.id), colors.blue))
                             } else if t.state == ThreadState::Waiting {
                                 s.child(pulsating_dot(("rail-wait-dot", t.id), colors.blue))
                             } else if t.unread && !active {
@@ -1542,6 +1524,7 @@ impl Workspace {
         proj_idx: usize,
         ti: usize,
         soft_tail: bool,
+        in_pinned_section: bool,
         now_ms: i64,
         hits: Option<&search::Results>,
         cx: &mut Context<Self>,
@@ -1550,60 +1533,145 @@ impl Workspace {
         let t = &p.threads[ti];
         let active_project = self.project == proj_idx;
         let active = active_project && self.thread == ti;
+        let pinned = t.is_pinned();
+        let pin_limit_reached = !pinned && self.pinned_thread_count() >= 5;
         let deletable = active_project && self.can_delete_unused_thread(t.id, cx);
         let delete_armed = self.thread_delete_armed == Some(t.id);
         let stale = !active
+            && !pinned
             && !t.unread
             && !t.state.busy()
             && t.last_active().is_some_and(|at| now_ms - at > STALE_THREAD_MS);
-        let thread_tip = format!(
-            "{} · {}",
-            self.agent_name(t),
-            match t.state {
-                ThreadState::Running => "Working",
-                ThreadState::Waiting => "Waiting for your answer",
-                ThreadState::Done => "Finished",
-                ThreadState::Failed => "Failed",
-                ThreadState::Idle => "Idle",
-            }
-        );
-        let row_id: ElementId = if active_project {
+        let proj_label = if p.path.is_some() { p.name.as_str() } else { "Chats" };
+        let state_label = match t.state {
+            ThreadState::Running => "Working",
+            ThreadState::Waiting => "Waiting for your answer",
+            ThreadState::Done => "Finished",
+            ThreadState::Failed => "Failed",
+            ThreadState::Idle => "Idle",
+        };
+        let thread_tip = if in_pinned_section {
+            format!("{} · {} · {}", proj_label, self.agent_name(t), state_label)
+        } else {
+            format!("{} · {}", self.agent_name(t), state_label)
+        };
+        let row_id: ElementId = if in_pinned_section {
+            ("pinned-thread", (proj_idx * 100_000) + ti).into()
+        } else if active_project {
             ("thread", ti).into()
         } else {
             ("proj-thread", (proj_idx * 100_000) + ti).into()
         };
+        let renaming = self.renaming_thread == Some((proj_idx, ti));
 
+        if renaming {
+            let edit_row = row()
+                .id(row_id)
+                .occlude()
+                .h(px(30.))
+                .px(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(7.))
+                .bg(rgb(active_row_bg))
+                .border_1()
+                .border_color(rgb(colors.blue))
+                .on_mouse_down_out(cx.listener(|s, _, window, cx| s.finish_rename_thread(true, window, cx)))
+                .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        s.finish_rename_thread(false, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .line_height(px(18.))
+                        .child(p.emoji.clone()),
+                )
+                .child(
+                    Input::new(&self.thread_rename_input)
+                        .flex_1()
+                        .small()
+                        .appearance(false)
+                        .p_0(),
+                );
+            return (div().child(edit_row), 31.);
+        }
+
+        let emoji_id: ElementId = (
+            "thread-emoji",
+            (proj_idx * 100_000) + ti + if in_pinned_section { 50_000_000 } else { 0 },
+        )
+            .into();
         let thread_row = row()
             .id(row_id)
-            .h(px(31.))
+            .group("thread-row")
+            .h(px(30.))
             .px(px(8.))
-            .gap(px(8.))
+            .gap(px(6.))
             .items_center()
             .rounded(px(7.))
-            .border_1()
-            .border_color(if active {
-                Hsla::from(rgb(colors.border)).opacity(0.7)
-            } else {
-                transparent_black()
-            })
             .cursor_pointer()
             .text_color(rgb(if active { colors.text } else { colors.muted }))
             .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
             .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
-            .when(stale, |s| s.opacity(0.55))
+            .when(stale, |s| s.opacity(0.6))
             .when(!stale && !active && soft_tail, |s| s.opacity(0.82))
             .child(
                 div()
-                    .size(px(20.))
+                    .id(emoji_id)
                     .flex_shrink_0()
-                    .rounded(px(5.))
-                    .bg(Hsla::from(rgb(colors.panel)).opacity(0.85))
+                    .w(px(18.))
+                    .h(px(20.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(state_mark(colors, t.state, t.unread)),
+                    .rounded(px(4.))
+                    .text_size(px(crate::theme::scaled_ui(13.)))
+                    .line_height(px(18.))
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .tooltip(|w, cx| Tooltip::new("Change project emoji").build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        s.open_emoji_picker(proj_idx, e.position(), window, cx);
+                    }))
+                    .child(p.emoji.clone()),
             )
-            .child(one_line(t.title.clone(), 17.).flex_1().min_w_0())
+            .child(
+                one_line(t.title.clone(), 18.)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(crate::theme::scaled_ui(13.))),
+            )
+            .child(
+                compact_icon_button(
+                    colors,
+                    ("pin-thread-btn", (proj_idx * 100_000) + ti),
+                    Glyph::Pin,
+                    if pinned {
+                        "Unpin thread"
+                    } else if pin_limit_reached {
+                        "Pin limit reached (max 5)"
+                    } else {
+                        "Pin thread"
+                    },
+                )
+                .debug_selector(move || format!("pin-thread-{proj_idx}-{ti}"))
+                .opacity(0.)
+                .group_hover("thread-row", |s| s.opacity(if pin_limit_reached { 0.35 } else { 1. }))
+                .when(pinned, |s| s.text_color(rgb(colors.blue)))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    s.toggle_pin_thread(proj_idx, ti, cx);
+                })),
+            )
             .when(deletable, |s| {
                 let id = t.id;
                 s.child(
@@ -1623,26 +1691,25 @@ impl Workspace {
             })
             .map(|s| {
                 if t.state == ThreadState::Running {
-                    s.child(pulsating_dot(("sidebar-live-dot", t.id), colors.orange))
+                    s.child(working_dots(("sidebar-live-dot", t.id), colors.blue))
                 } else if t.state == ThreadState::Waiting {
                     s.child(pulsating_dot(("sidebar-wait-dot", t.id), colors.blue))
                 } else if t.unread && !active {
-                    s.child(semantic_pill("new", colors.blue, colors.blue_tint))
-                } else if let Some(at) = t.last_active() {
-                    s.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(mono())
-                            .text_size(px(crate::theme::scaled_mono(11.)))
-                            .text_color(rgb(colors.quiet))
-                            .child(short_age(at, now_ms)),
-                    )
+                    s.child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgb(colors.green)))
                 } else {
                     s
                 }
             })
             .tooltip(move |w, cx| Tooltip::new(thread_tip.clone()).build(w, cx))
-            .on_click(cx.listener(move |s, _, _, cx| {
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                s.thread_menu(proj_idx, ti, e.position, window, cx);
+            }))
+            .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                if e.click_count() == 2 {
+                    s.start_rename_thread(proj_idx, ti, window, cx);
+                    return;
+                }
                 if s.project != proj_idx {
                     s.select_project(proj_idx, cx);
                 }
@@ -1705,7 +1772,150 @@ impl Workspace {
             return (col().gap(px(1.)).child(thread_row).child(group), height);
         }
 
-        (div().child(thread_row), 32.)
+        (div().child(thread_row), 31.)
+    }
+
+    /// Compact 17-week activity heatmap at the top of the sidebar, matching the overview style.
+    fn sidebar_mini_activity(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        use chrono::Datelike;
+        const MINI_WEEKS: usize = 17;
+        const CELL: f32 = 9.;
+        const GAP: f32 = 3.;
+        let level_color = |level: u8| -> Rgba {
+            match level {
+                0 => super::dashboard::mix(colors.background, colors.row_border, 0.55),
+                1 => super::dashboard::mix(colors.row_border, colors.blue, 0.28),
+                2 => super::dashboard::mix(colors.row_border, colors.blue, 0.52),
+                3 => super::dashboard::mix(colors.row_border, colors.blue, 0.76),
+                _ => rgb(colors.blue),
+            }
+        };
+
+        let stats = self
+            .dashboard
+            .as_ref()
+            .and_then(|d| d.stats.as_ref())
+            .or(self.sidebar_stats.as_ref());
+
+        let mut months: Vec<AnyElement> = Vec::new();
+        let columns: Vec<Div> = if let Some(s) = stats {
+            let total_weeks = s.heat.len() / 7;
+            let start_week = total_weeks.saturating_sub(MINI_WEEKS);
+            let shown_weeks = total_weeks - start_week;
+            let mut last_month = None;
+            for (offset, w) in (start_week..total_weeks).enumerate() {
+                if offset + 2 > shown_weeks {
+                    break;
+                }
+                let day = s.heat[w * 7].date;
+                if last_month != Some(day.month()) && (offset == 0 || day.day() <= 7) {
+                    last_month = Some(day.month());
+                    months.push(
+                        div()
+                            .absolute()
+                            .left(px(offset as f32 * (CELL + GAP)))
+                            .text_size(px(crate::theme::scaled_ui(9.)))
+                            .text_color(rgb(colors.quiet))
+                            .child(day.format("%b").to_string())
+                            .into_any_element(),
+                    );
+                }
+            }
+            (start_week..total_weeks)
+                .map(|w| {
+                    col().gap(px(GAP)).children((0..7).map(|d| {
+                        let i = w * 7 + d;
+                        let day = &s.heat[i];
+                        let cell = div().id(("mini-heat", i)).size(px(CELL)).rounded(px(2.));
+                        if day.future {
+                            return cell.border_1().border_dashed().border_color(rgb(colors.row_border));
+                        }
+                        let tip = day.clone();
+                        cell.bg(level_color(s.level(day)))
+                            .hover(|s| s.border_1().border_color(rgb(colors.text)))
+                            .tooltip(move |w, cx| {
+                                let tip = tip.clone();
+                                Tooltip::element(move |_, _| super::dashboard::heat_tip(colors, &tip)).build(w, cx)
+                            })
+                    }))
+                })
+                .collect()
+        } else {
+            (0..MINI_WEEKS)
+                .map(|w| {
+                    col().gap(px(GAP)).children((0..7).map(|d| {
+                        div()
+                            .id(("mini-heat-empty", w * 7 + d))
+                            .size(px(CELL))
+                            .rounded(px(2.))
+                            .bg(level_color(0))
+                    }))
+                })
+                .collect()
+        };
+
+        let days = col()
+            .w(px(22.))
+            .flex_shrink_0()
+            .gap(px(GAP))
+            .children(["", "Mon", "", "Wed", "", "Fri", ""].map(|t| {
+                div()
+                    .h(px(CELL))
+                    .text_size(px(crate::theme::scaled_ui(8.5)))
+                    .line_height(px(CELL))
+                    .text_color(rgb(colors.quiet))
+                    .child(t)
+            }));
+
+        let footer = row()
+            .mt(px(5.))
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("sidebar-activity-open")
+                    .text_size(px(crate::theme::scaled_ui(10.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.quiet))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(colors.text)))
+                    .tooltip(|w, cx| Tooltip::new("Open activity dashboard").build(w, cx))
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_dashboard(true, cx)))
+                    .child("Activity"),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(2.5))
+                    .text_size(px(crate::theme::scaled_ui(9.)))
+                    .text_color(rgb(colors.quiet))
+                    .child(div().mr(px(2.)).child("Less"))
+                    .children((0..5).map(|l| div().size(px(CELL)).rounded(px(2.)).bg(level_color(l))))
+                    .child(div().ml(px(2.)).child("More")),
+            );
+
+        col()
+            .id("sidebar-mini-activity")
+            .debug_selector(|| "sidebar-mini-activity".into())
+            .flex_shrink_0()
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(6.))
+            .border_b_1()
+            .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.45))
+            .child(
+                row()
+                    .child(div().w(px(22.)).flex_shrink_0())
+                    .child(div().relative().flex_1().h(px(12.)).children(months)),
+            )
+            .child(
+                row()
+                    .mt(px(3.))
+                    .items_start()
+                    .child(days)
+                    .child(row().gap(px(GAP)).children(columns)),
+            )
+            .child(footer)
     }
 
     /// Expanded single-column sidebar inspired by Kubilay Sapayer's Project Panel UI:
@@ -1724,48 +1934,197 @@ impl Workspace {
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
 
-        let mut tree = col()
-            .id("sidebar-project-scroll")
-            .debug_selector(|| "sidebar-project-list".into())
-            .py(px(4.))
-            .gap(px(2.))
-            .track_scroll(&self.project_scroll);
+        let mut pinned_section = col().flex_shrink_0().pt(px(4.)).gap(px(2.));
 
-        // "Projects" section header with inline Add Project button
-        tree = tree.child(
-            row()
-                .px(px(14.))
-                .pt(px(4.))
+        // Collapsible "Pinned" section at the top of the sidebar
+        let mut pinned_threads: Vec<(i64, usize, usize)> = Vec::new();
+        for &proj_idx in &visible_projects {
+            let p = &self.projects[proj_idx];
+            let active_project = self.project == proj_idx;
+            for (ti, t) in p.threads.iter().enumerate() {
+                let Some(pinned_at) = t.pinned_at else { continue };
+                if !q.is_empty() {
+                    let content_hit = active_project && hits.and_then(|h| h.get(t.id)).is_some();
+                    if !content_hit
+                        && search::find(&t.title, &q).is_empty()
+                        && search::find(&p.name, &q).is_empty()
+                    {
+                        continue;
+                    }
+                }
+                pinned_threads.push((pinned_at, proj_idx, ti));
+            }
+        }
+        pinned_threads.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let pinned_expanded = if !q.is_empty() {
+            !pinned_threads.is_empty()
+        } else {
+            self.pinned_open
+        };
+
+        let mut any_search_match = !q.is_empty() && !pinned_threads.is_empty();
+
+        if q.is_empty() || !pinned_threads.is_empty() {
+            pinned_section = pinned_section.child(
+                row()
+                    .id("sidebar-pinned-header")
+                    .debug_selector(|| "sidebar-pinned-header".into())
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .pb(px(4.))
+                    .gap(px(5.))
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(rgb(colors.quiet))
+                    .hover(|s| s.text_color(rgb(colors.text)))
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_pinned_section(cx)))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Pinned"),
+                    )
+                    .child(
+                        icon(if pinned_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.)),
+                    ),
+            );
+
+            if pinned_expanded {
+                let mut pinned_list = col().mx(px(8.)).pb(px(6.)).gap(px(1.));
+                if pinned_threads.is_empty() {
+                    pinned_list = pinned_list.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .text_color(rgb(colors.quiet))
+                            .child("No pinned threads"),
+                    );
+                } else {
+                    for (_, proj_idx, ti) in pinned_threads {
+                        let (entry, _) = self.render_sidebar_thread_entry(
+                            colors,
+                            active_row_bg,
+                            proj_idx,
+                            ti,
+                            false,
+                            true,
+                            now_ms,
+                            hits,
+                            cx,
+                        );
+                        pinned_list = pinned_list.child(entry);
+                    }
+                }
+                pinned_section = pinned_section.child(pinned_list);
+            }
+        }
+
+        let projects_open = if !q.is_empty() {
+            true
+        } else {
+            self.projects_open
+        };
+        let projects_closing = q.is_empty() && !projects_open && self.projects_closing.is_some();
+
+        let any_project_expanded = visible_projects
+            .iter()
+            .any(|i| self.expanded_projects.contains(i));
+
+        // Collapsible "Projects" section header with chevron, collapse/expand all, and FolderPlus button
+        let projects_header = row()
+            .id("sidebar-projects-header")
+            .debug_selector(|| "sidebar-projects-header".into())
+            .flex_shrink_0()
+                .pl(px(14.))
+                .pr(px(18.))
+                .pt(px(10.))
                 .pb(px(4.))
                 .items_center()
                 .justify_between()
+                .cursor_pointer()
+                .text_color(rgb(colors.quiet))
+                .hover(|s| s.text_color(rgb(colors.text)))
+                .on_click(cx.listener(|s, _, _, cx| s.toggle_projects_section(cx)))
                 .child(
-                    div()
-                        .text_size(px(crate::theme::scaled_ui(11.)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.quiet))
-                        .child("Projects"),
+                    row()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(12.)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Projects"),
+                        )
+                        .child(
+                            icon(if projects_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(px(12.)),
+                        ),
                 )
                 .child(
-                    div()
-                        .id("add-project")
-                        .debug_selector(|| "add-project".into())
-                        .size(px(24.))
-                        .flex()
+                    row()
+                        .gap(px(2.))
                         .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .text_color(rgb(colors.quiet))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                        .tooltip(|w, cx| Tooltip::new("Add project · ⌘ O").build(w, cx))
-                        .child(icon(IconName::Plus).size(px(13.)))
-                        .on_click(cx.listener(|s, _, w, cx| s.add_project(&AddProject, w, cx))),
-                ),
-        );
+                        .child(
+                            div()
+                                .id("toggle-all-projects")
+                                .debug_selector(|| "toggle-all-projects".into())
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .text_color(rgb(colors.quiet))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(if any_project_expanded {
+                                        "Collapse all projects"
+                                    } else {
+                                        "Expand all projects"
+                                    })
+                                    .build(w, cx)
+                                })
+                                .child(icon(IconName::ChevronsUpDown).size(px(14.)))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    s.toggle_all_project_folders(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("add-project")
+                                .debug_selector(|| "add-project".into())
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .text_color(rgb(colors.quiet))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .tooltip(|w, cx| Tooltip::new("Add project · ⌘ O").build(w, cx))
+                                .child(icon(Glyph::FolderPlus).size(px(14.)))
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.add_project(&AddProject, w, cx);
+                                })),
+                        ),
+                );
 
-        let mut any_search_match = false;
-
+        let mut projects_list = col().gap(px(2.));
+        let mut projects_est_height = 0.0_f32;
+        if projects_open || projects_closing {
         for (visible_index, proj_idx) in visible_projects.iter().copied().enumerate() {
             let p = &self.projects[proj_idx];
             let active_project = self.project == proj_idx;
@@ -1783,10 +2142,14 @@ impl Workspace {
                 .into_iter()
                 .map(|(_, ti)| ti)
                 .filter(|&ti| {
+                    let t = &p.threads[ti];
+                    // Pinned threads appear exclusively in the Pinned section above.
+                    if t.is_pinned() {
+                        return false;
+                    }
                     if q.is_empty() {
                         return true;
                     }
-                    let t = &p.threads[ti];
                     let content_hit = active_project && hits.and_then(|h| h.get(t.id)).is_some();
                     content_hit || !search::find(&t.title, &q).is_empty()
                 })
@@ -1819,7 +2182,6 @@ impl Workspace {
             let running = p.threads.iter().any(|t| t.state == ThreadState::Running);
             let review = p.threads.iter().any(|t| t.state == ThreadState::Waiting);
             let unread = p.threads.iter().filter(|t| t.unread).count();
-            let display_count = if q.is_empty() { p.threads.len() } else { matching_threads.len() };
             let title_label = if path_project { p.name.clone() } else { "Chats".to_string() };
             let tip = match &p.path {
                 Some(path) if p.folders.is_empty() => format!("{} · {}", p.name, tilde(path)),
@@ -1827,6 +2189,11 @@ impl Workspace {
                 None => "Chats · not tied to a project".to_string(),
             };
             let bounds_store = self.project_bounds.clone();
+            let folder_icon: Icon = if path_project {
+                if folder_open { IconName::FolderOpen.into() } else { IconName::Folder.into() }
+            } else {
+                Glyph::Message.into()
+            };
 
             let folder_row = row()
                 .id(("project", proj_idx))
@@ -1835,13 +2202,12 @@ impl Workspace {
                 .relative()
                 .h(px(34.))
                 .mx(px(8.))
-                .px(px(8.))
-                .gap(px(7.))
+                .px(px(10.))
+                .gap(px(10.))
                 .items_center()
-                .rounded(px(8.))
+                .rounded(px(9.))
                 .cursor_pointer()
-                .when(active_project && !folder_open, |s| s.bg(rgb(active_row_bg)))
-                .when(active_project && folder_open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.6)))
+                .when(active_project, |s| s.bg(rgb(active_row_bg)))
                 .when(!active_project, |s| s.hover(|s| s.bg(rgb(colors.hover))))
                 .child(
                     canvas(
@@ -1854,49 +2220,50 @@ impl Workspace {
                     .inset_0(),
                 )
                 .child(
-                    div()
-                        .id(("project-chevron", proj_idx))
-                        .size(px(16.))
+                    folder_icon
+                        .size(px(15.))
                         .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .text_color(rgb(colors.quiet))
-                        .hover(|s| s.text_color(rgb(colors.text)))
-                        .child(
-                            icon(if folder_open { IconName::ChevronDown } else { IconName::ChevronRight })
-                                .size(px(12.)),
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            cx.stop_propagation();
-                            s.toggle_project_folder(proj_idx, cx);
-                        })),
+                        .text_color(rgb(if active_project || folder_open { colors.text } else { colors.muted })),
                 )
-                .child(folder_badge(path_project, folder_open, hue, 22., 13., active_project))
                 .child(
                     one_line(title_label, 18.)
                         .flex_1()
                         .min_w_0()
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .font_weight(if active_project { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                         .text_color(rgb(if active_project || folder_open { colors.text } else { colors.muted })),
                 )
-                .when(review, |s| {
-                    s.child(semantic_pill("waiting", colors.blue, colors.blue_tint))
-                })
-                .when(!running && !review && unread > 0, |s| {
-                    s.child(semantic_pill(format!("{unread} new"), colors.blue, colors.blue_tint))
+                .map(|s| {
+                    if running {
+                        s.child(working_dots(("project-live-dot", proj_idx), colors.blue))
+                    } else if review {
+                        s.child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(rgb(colors.blue)))
+                    } else if unread > 0 {
+                        s.child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(rgb(colors.green)))
+                    } else {
+                        s
+                    }
                 })
                 .child(
                     div()
+                        .id(("project-new-thread", proj_idx))
+                        .debug_selector(move || format!("project-new-thread-{visible_index}"))
+                        .size(px(22.))
                         .flex_shrink_0()
-                        .min_w(px(18.))
-                        .font_family(mono())
-                        .text_size(px(crate::theme::scaled_mono(11.)))
-                        .text_color(rgb(colors.quiet))
                         .flex()
-                        .justify_end()
-                        .child(display_count.to_string()),
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .text_color(rgb(colors.quiet))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                        .tooltip(|w, cx| Tooltip::new("New thread in project").build(w, cx))
+                        .child(icon(IconName::Plus).size(px(13.)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.new_thread_in_project(proj_idx, w, cx);
+                        })),
                 )
                 .map(|s| match dash {
                     Some(below) => s.child(
@@ -1954,18 +2321,16 @@ impl Workspace {
                 });
 
             let mut project_group = col().gap(px(1.)).child(folder_row);
+            let mut group_est_height = 34.0_f32;
 
             if render_nested {
                 let mut est_height = 35.;
                 let mut nested = col()
                     .relative()
-                    .ml(px(24.))
+                    .ml(px(30.))
                     .mr(px(8.))
-                    .pl(px(10.))
                     .py(px(2.))
-                    .gap(px(1.))
-                    .border_l_1()
-                    .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.8));
+                    .gap(px(1.));
 
                 if matching_threads.is_empty() {
                     nested = nested.child(
@@ -1991,6 +2356,7 @@ impl Workspace {
                                 active_row_bg,
                                 proj_idx,
                                 ti,
+                                false,
                                 false,
                                 now_ms,
                                 hits,
@@ -2025,6 +2391,7 @@ impl Workspace {
                                 proj_idx,
                                 ti,
                                 soft_tail,
+                                false,
                                 now_ms,
                                 hits,
                                 cx,
@@ -2068,6 +2435,7 @@ impl Workspace {
                                     active_row_bg,
                                     proj_idx,
                                     ti,
+                                    false,
                                     false,
                                     now_ms,
                                     hits,
@@ -2157,14 +2525,47 @@ impl Workspace {
                         None => reveal.into_any_element(),
                     }
                 };
+                if folder_open {
+                    group_est_height += 1. + est_height;
+                }
                 project_group = project_group.child(nested_element);
             }
 
-            tree = tree.child(project_group);
+            if projects_est_height > 0. {
+                projects_est_height += 2.;
+            }
+            projects_est_height += group_est_height;
+            projects_list = projects_list.child(project_group);
+        }
+        }
+
+        let mut projects_tree = col().pb(px(4.)).gap(px(2.));
+        if projects_open || projects_closing {
+            let projects_el: AnyElement = if !q.is_empty() || crate::motion::reduced() {
+                projects_list.into_any_element()
+            } else {
+                let motion = if projects_open {
+                    self.projects_motion
+                } else {
+                    self.projects_closing.map(|(m, _)| m)
+                };
+                let reveal = crate::motion::slide_height(
+                    ("projects-section-accordion", 0usize),
+                    projects_open,
+                    px(projects_est_height.max(1.)),
+                    crate::motion::Surface::Accordion,
+                    projects_list,
+                );
+                match motion {
+                    Some(m) => reveal.started_at(m.started_at()).into_any_element(),
+                    None => reveal.into_any_element(),
+                }
+            };
+            projects_tree = projects_tree.child(projects_el);
         }
 
         if searching {
-            tree = tree.child(
+            projects_tree = projects_tree.child(
                 row()
                     .h(px(30.))
                     .mx_2()
@@ -2175,112 +2576,13 @@ impl Workspace {
                     .child("Searching…"),
             );
         } else if !q.is_empty() && !any_search_match {
-            tree = tree.child(div().px(px(14.)).py_2().text_color(rgb(colors.muted)).child("No matches"));
+            projects_tree = projects_tree.child(div().px(px(14.)).py_2().text_color(rgb(colors.muted)).child("No matches"));
         }
 
-        // Cross-project "Recent" section pinned at the bottom right above Settings (3 most recent chats)
-        let recent_section = if q.is_empty() {
-            let mut recents: Vec<(i64, usize, usize)> = Vec::new();
-            for &proj_idx in &visible_projects {
-                for (ti, t) in self.projects[proj_idx].threads.iter().enumerate() {
-                    if let Some(at) = t.last_active() {
-                        recents.push((at, proj_idx, ti));
-                    }
-                }
-            }
-            recents.sort_by(|a, b| b.0.cmp(&a.0));
-            recents.truncate(3);
-
-            if recents.is_empty() {
-                None
-            } else {
-                let mut bottom_recent = col()
-                    .flex_shrink_0()
-                    .pt(px(8.))
-                    .pb(px(6.))
-                    .gap(px(2.))
-                    .border_t_1()
-                    .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.45))
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .pb(px(2.))
-                            .text_size(px(crate::theme::scaled_ui(11.)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.quiet))
-                            .child("Recent"),
-                    );
-
-                for (at, proj_idx, ti) in recents {
-                    let p = &self.projects[proj_idx];
-                    let t = &p.threads[ti];
-                    let active = self.project == proj_idx && self.thread == ti;
-                    let proj_hue = match p.path.as_deref() {
-                        Some(path) => project_hue(colors, path),
-                        None => colors.blue,
-                    };
-                    let proj_label = if p.path.is_some() { p.name.as_str() } else { "Chats" };
-                    let recent_tip = format!("{} · {}", proj_label, self.agent_name(t));
-
-                    bottom_recent = bottom_recent.child(
-                        row()
-                            .id(("recent-thread", (proj_idx * 100_000) + ti))
-                            .h(px(31.))
-                            .mx(px(8.))
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .text_color(rgb(if active { colors.text } else { colors.muted }))
-                            .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
-                            .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
-                            .child(
-                                div()
-                                    .size(px(20.))
-                                    .flex_shrink_0()
-                                    .rounded(px(5.))
-                                    .bg(Hsla::from(rgb(colors.panel)).opacity(0.85))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(state_mark(colors, t.state, t.unread)),
-                            )
-                            .child(one_line(t.title.clone(), 17.).flex_1().min_w_0())
-                            .child(
-                                row()
-                                    .flex_shrink_0()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .child(div().size(px(6.)).rounded_full().bg(rgb(proj_hue)))
-                                    .child(
-                                        div()
-                                            .w(px(26.))
-                                            .flex()
-                                            .justify_end()
-                                            .text_size(px(crate::theme::scaled_ui(11.)))
-                                            .text_color(rgb(colors.quiet))
-                                            .child(short_age(at, now_ms)),
-                                    ),
-                            )
-                            .tooltip(move |w, cx| Tooltip::new(recent_tip.clone()).build(w, cx))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.project != proj_idx {
-                                    s.select_project(proj_idx, cx);
-                                }
-                                s.select_thread(ti, cx);
-                            })),
-                    );
-                }
-                Some(bottom_recent)
-            }
-        } else {
-            None
-        };
-
-        let scroll_body = div()
+        let projects_scroll_body = div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .on_drop(cx.listener(|s, d: &DraggedProject, window, cx| {
                 s.drop_slot = None;
                 let slot = s.project_drop_slot(window.mouse_position());
@@ -2292,8 +2594,22 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .child(div().id("thread-list").size_full().overflow_y_scroll().track_scroll(&self.thread_scroll).child(tree))
-            .slim_vertical_scrollbar(&self.thread_scroll);
+            .child(
+                div()
+                    .id("sidebar-project-scroll")
+                    .debug_selector(|| "sidebar-project-list".into())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.project_scroll)
+                    .child(projects_tree),
+            )
+            .slim_vertical_scrollbar(&self.project_scroll);
+
+        let sidebar_body = col()
+            .size_full()
+            .child(pinned_section)
+            .child(projects_header)
+            .child(projects_scroll_body);
 
         div()
             .size_full()
@@ -2311,55 +2627,8 @@ impl Workspace {
                     .border_1()
                     .border_color(Hsla::from(rgb(colors.border)).opacity(0.65))
                     .overflow_hidden()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .px(px(8.))
-                            .pt(px(8.))
-                            .pb(px(4.))
-                            .gap(px(4.))
-                            .items_center()
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .h(px(30.))
-                                    .pl(px(9.))
-                                    .pr(px(4.))
-                                    .gap(px(2.))
-                                    .items_center()
-                                    .rounded(px(8.))
-                                    .bg(rgb(colors.panel))
-                                    .child(
-                                        Input::new(&self.thread_search)
-                                            .flex_1()
-                                            .small()
-                                            .appearance(false)
-                                            .prefix(icon(IconName::Search).text_color(rgb(colors.quiet)))
-                                            .cleanable(true),
-                                    )
-                                    .child(self.thread_sort_menu(colors, cx)),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-new-thread")
-                                    .debug_selector(|| "sidebar-new-thread".into())
-                                    .size(px(30.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.))
-                                    .bg(rgb(colors.panel))
-                                    .text_color(rgb(colors.muted))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                                    .tooltip(|w, cx| Tooltip::new("New thread · ⌘ N").build(w, cx))
-                                    .child(icon(IconName::Plus).size(px(14.)))
-                                    .on_click(cx.listener(|s, _, w, cx| s.new_thread(&NewThread, w, cx))),
-                            ),
-                    )
-                    .child(div().flex_1().min_h_0().child(scroll_body))
-                    .when_some(recent_section, |s, section| s.child(section))
+                    .child(self.sidebar_mini_activity(colors, cx))
+                    .child(div().flex_1().min_h_0().child(sidebar_body))
                     .child(
                         row()
                             .id("open-prefs")
@@ -3074,17 +3343,11 @@ mod thread_order_tests {
     }
 
     #[test]
-    fn activity_helpers_format_elapsed_and_pill_labels() {
+    fn activity_helpers_format_elapsed() {
         assert_eq!(super::format_elapsed(-100), "0:00");
         assert_eq!(super::format_elapsed(4_200), "0:04");
         assert_eq!(super::format_elapsed(83_000), "1:23");
         assert_eq!(super::format_elapsed(3_720_000), "1h02m");
-
-        assert_eq!(super::activity_pill_label(0, 0, 0), "Ready");
-        assert_eq!(super::activity_pill_label(0, 0, 3), "Unread · 3");
-        assert_eq!(super::activity_pill_label(2, 0, 1), "Working · 2");
-        assert_eq!(super::activity_pill_label(0, 1, 0), "Needs you · 1");
-        assert_eq!(super::activity_pill_label(2, 1, 0), "Needs you · 1 · 2 live");
     }
 
     #[test]

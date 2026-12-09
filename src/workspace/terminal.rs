@@ -299,6 +299,15 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        // Let workspace-level terminal toggle shortcuts bubble out of the PTY.
+        if key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+            && !key.modifiers.platform
+            && matches!(key.key.as_str(), "j" | "`")
+        {
+            return;
+        }
         // Let the IME finish composition before interpreting terminal control keys.
         if !self.marked.is_empty() && !key.modifiers.control && !key.modifiers.alt {
             return;

@@ -32,6 +32,7 @@ pub(super) struct AntigravityUsage {
     pub(super) attempted_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(super) error: Option<String>,
     pub(super) refreshing: bool,
+    pub(super) manual_refresh: bool,
 }
 
 impl AntigravityUsage {
@@ -88,6 +89,15 @@ impl Workspace {
 
     /// Share one background request per agent across automatic and manual refreshes.
     pub(super) fn refresh_antigravity_usage(&mut self, cx: &mut Context<Self>) {
+        self.refresh_current_antigravity_usage(false, cx);
+    }
+
+    /// Manual refresh triggered by clicking the popover's refresh button.
+    pub(super) fn refresh_antigravity_usage_manually(&mut self, cx: &mut Context<Self>) {
+        self.refresh_current_antigravity_usage(true, cx);
+    }
+
+    fn refresh_current_antigravity_usage(&mut self, manual: bool, cx: &mut Context<Self>) {
         let Some(spec) = self
             .current_thread()
             .and_then(|thread| self.settings.agents.get(thread.agent))
@@ -96,7 +106,7 @@ impl Workspace {
         else {
             return;
         };
-        self.refresh_antigravity_usage_for(spec, cx);
+        self.start_antigravity_usage_refresh(spec, manual, cx);
     }
 
     /// Refresh the active Gemini agent's quota when missing or older than `STALE_SECS`.
@@ -130,6 +140,15 @@ impl Workspace {
     }
 
     pub(super) fn refresh_antigravity_usage_for(&mut self, spec: AgentSpec, cx: &mut Context<Self>) {
+        self.start_antigravity_usage_refresh(spec, false, cx);
+    }
+
+    fn start_antigravity_usage_refresh(
+        &mut self,
+        spec: AgentSpec,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !spec.uses_antigravity_adapter() {
             return;
         }
@@ -140,7 +159,13 @@ impl Workspace {
             .iter_mut()
             .find(|usage| usage.spec == spec)
         {
-            Some(snapshot) if snapshot.refreshing => return,
+            Some(snapshot) if snapshot.refreshing => {
+                if manual && !snapshot.manual_refresh {
+                    snapshot.manual_refresh = true;
+                    cx.notify();
+                }
+                return;
+            }
             Some(snapshot) => snapshot,
             None => {
                 self.antigravity_usage.push(AntigravityUsage {
@@ -150,6 +175,7 @@ impl Workspace {
                     attempted_at: None,
                     error: None,
                     refreshing: false,
+                    manual_refresh: false,
                 });
                 self.antigravity_usage
                     .last_mut()
@@ -157,6 +183,7 @@ impl Workspace {
             }
         };
         snapshot.refreshing = true;
+        snapshot.manual_refresh = manual;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -177,6 +204,7 @@ impl Workspace {
                 };
                 let finished_at = chrono::Utc::now();
                 snapshot.refreshing = false;
+                snapshot.manual_refresh = false;
                 snapshot.attempted_at = Some(finished_at);
                 match report {
                     Ok(group) => {
@@ -395,7 +423,7 @@ impl Workspace {
         });
 
         let header = is_antigravity.then(|| antigravity::header(antigravity, colors, cx));
-        let refreshing = is_antigravity && antigravity.is_some_and(|snapshot| snapshot.refreshing);
+        let refreshing = is_antigravity && antigravity.is_some_and(|snapshot| snapshot.manual_refresh);
         let body = col()
             .relative()
             .when(refreshing, |s| s.opacity(0.35))
@@ -406,6 +434,7 @@ impl Workspace {
             .when(refreshing, |s| {
                 s.child(
                     div()
+                        .debug_selector(|| "usage-refresh-overlay".into())
                         .absolute()
                         .inset_0()
                         .bg(gpui::Hsla::from(rgb(colors.popover)).opacity(0.45)),
@@ -662,6 +691,7 @@ mod tests {
             attempted_at: None,
             error: None,
             refreshing: false,
+            manual_refresh: false,
         };
         assert!(usage.is_stale(now), "never-fetched snapshot is stale");
 

@@ -137,10 +137,10 @@ impl Workspace {
                 .child(
                     row()
                         .mt(px(44.))
-                        .gap(px(40.))
+                        .gap(px(36.))
                         .items_start()
-                        .child(div().flex_1().min_w_0().child(projects_section(colors, s)))
-                        .child(div().w(relative(0.38)).flex_shrink_0().child(mix_section(colors, s))),
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(projects_section(colors, s)))
+                        .child(div().w(relative(0.36)).min_w(px(240.)).flex_shrink_0().overflow_hidden().child(mix_section(colors, s))),
                 )
                 .child(trio(colors, s))
                 .child(self.bests_section(colors, s, cx)),
@@ -760,7 +760,7 @@ fn heat_section(colors: Palette, s: &Stats) -> Div {
 
 /// A day on the grid, up close: the same width every time, so it doesn't
 /// jump about as the pointer crosses the grid.
-fn heat_tip(colors: Palette, day: &crate::stats::Day) -> Div {
+pub(super) fn heat_tip(colors: Palette, day: &crate::stats::Day) -> Div {
     const SHOWN: usize = 4;
     let total = if day.turns == 0 {
         "Nothing".to_string()
@@ -811,13 +811,13 @@ fn projects_section(colors: Palette, s: &Stats) -> Div {
         .border_color(rgb(colors.border))
         .text_size(small(11.))
         .text_color(rgb(colors.quiet))
-        .child(div().w(px(22.)))
-        .child(div().flex_1().child("Project"))
-        .child(div().w(px(110.)).child("Share"))
-        .child(div().w(px(64.)).text_right().child(if by_turns { "Turns" } else { "Tokens" }))
-        .child(div().w(px(64.)).text_right().child("Spend"))
-        .child(div().w(px(60.)).text_right().child("Threads"))
-        .child(div().w(px(100.)).pl(px(16.)).child("30 days"));
+        .child(div().w(px(20.)).flex_shrink_0())
+        .child(div().flex_1().min_w_0().child("Project"))
+        .child(div().w(px(84.)).flex_shrink_0().child("Share"))
+        .child(div().w(px(56.)).flex_shrink_0().text_right().child(if by_turns { "Turns" } else { "Tokens" }))
+        .child(div().w(px(52.)).flex_shrink_0().text_right().child("Spend"))
+        .child(div().w(px(52.)).flex_shrink_0().text_right().child("Threads"))
+        .child(div().w(px(84.)).flex_shrink_0().pl(px(12.)).child("30 days"));
     let rows = s.projects_top.iter().map(|p| (p, false)).chain(s.projects_rest.iter().map(|p| (p, true))).enumerate().map(|(i, (p, rest))| {
         let tip = format!("{} · {:.0}% of {} · {} tokens · last active {}", p.name, p.weight as f64 / all as f64 * 100., s.unit.word(), fmt_tokens(p.tokens), ago(p.last_active));
         let daily = p.daily.clone();
@@ -830,25 +830,26 @@ fn projects_section(colors: Palette, s: &Stats) -> Div {
             .text_size(small(12.))
             .hover(|s| s.bg(rgb(colors.hover)))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-            .child(div().w(px(22.)).pl(px(4.)).text_size(small(11.)).text_color(rgb(colors.quiet)).child(if rest { String::new() } else { (i + 1).to_string() }))
+            .child(div().w(px(20.)).flex_shrink_0().pl(px(4.)).text_size(small(11.)).text_color(rgb(colors.quiet)).child(if rest { String::new() } else { (i + 1).to_string() }))
             .child(
                 col()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(div().font_weight(FontWeight::MEDIUM).truncate().child(p.name.clone()))
                     .when(!detail.is_empty(), |c| c.child(div().text_size(small(11.)).text_color(rgb(colors.quiet)).truncate().child(detail))),
             )
             .child(
-                div().w(px(110.)).pr(px(10.)).child(
+                div().w(px(84.)).flex_shrink_0().pr(px(10.)).child(
                     div().h(px(6.)).w_full().rounded(px(3.)).bg(rgb(colors.row_border)).child(
                         div().h_full().w(relative(p.weight as f32 / top as f32)).rounded(px(3.)).bg(rgb(if rest { colors.quiet } else { colors.blue })),
                     ),
                 ),
             )
-            .child(div().w(px(64.)).text_right().child(if by_turns { p.turns.to_string() } else { fmt_tokens(p.tokens) }))
-            .child(div().w(px(64.)).text_right().child(fmt_money(p.cost, &s.currency)))
-            .child(div().w(px(60.)).text_right().child(p.threads.to_string()))
-            .child(div().w(px(100.)).pl(px(16.)).h(px(20.)).child(canvas(|_, _, _| {}, move |b, _, window, _| paint_spark(b, &daily, colors, window)).size_full()))
+            .child(div().w(px(56.)).flex_shrink_0().text_right().child(if by_turns { p.turns.to_string() } else { fmt_tokens(p.tokens) }))
+            .child(div().w(px(52.)).flex_shrink_0().text_right().child(fmt_money(p.cost, &s.currency)))
+            .child(div().w(px(52.)).flex_shrink_0().text_right().child(p.threads.to_string()))
+            .child(div().w(px(84.)).flex_shrink_0().pl(px(12.)).h(px(20.)).child(canvas(|_, _, _| {}, move |b, _, window, _| paint_spark(b, &daily, colors, window)).size_full()))
     });
     col().child(section_head(colors, "Top projects", format!("by {}", s.unit.word()))).child(header).children(rows)
 }
@@ -1033,7 +1034,7 @@ fn with_alpha(color: u32, a: f32) -> Hsla {
 }
 
 /// `a` blended toward `b` by `t`, in RGB.
-fn mix(a: u32, b: u32, t: f32) -> Rgba {
+pub(super) fn mix(a: u32, b: u32, t: f32) -> Rgba {
     let (a, b) = (rgb(a), rgb(b));
     Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: 1. }
 }

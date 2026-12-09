@@ -84,6 +84,19 @@ pub fn ease_out_snappy(t: f32) -> f32 {
     cubic_bezier(0.23, 1.0, 0.32, 1.0, t)
 }
 
+/// Critically-damped spring curve for fluid accordion and list height transitions
+/// (inspired by Revisit animation 2119889892113273275#beat-1).
+pub fn spring_fluid(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    if t <= 0. || t >= 1. {
+        return t;
+    }
+    // Normalized critically-damped spring: 1 - (1 + ωt) * e^(-ωt), rescaled to hit 1.0 at t=1.
+    let omega = 6.2_f32;
+    let raw = |x: f32| 1. - (1. + omega * x) * (-omega * x).exp();
+    (raw(t) / raw(1.)).clamp(0., 1.)
+}
+
 impl Surface {
     /// Picks the correct vertical entrance for an anchored popover.
     pub fn popover(corner: Corner) -> Self {
@@ -125,6 +138,7 @@ impl Surface {
             Self::Popover | Self::PopoverAbove | Self::SubmenuRight | Self::SubmenuLeft => {
                 ease_out_snappy(t)
             }
+            Self::Accordion => spring_fluid(t),
             _ => ease_out(t),
         }
     }
@@ -144,8 +158,8 @@ impl Surface {
             (Self::Popover | Self::PopoverAbove, false) => Duration::from_millis(150),
             (Self::SubmenuRight | Self::SubmenuLeft, true) => Duration::from_millis(190),
             (Self::SubmenuRight | Self::SubmenuLeft, false) => Duration::from_millis(140),
-            (Self::Accordion, true) => Duration::from_millis(240),
-            (Self::Accordion, false) => Duration::from_millis(160),
+            (Self::Accordion, true) => Duration::from_millis(280),
+            (Self::Accordion, false) => Duration::from_millis(220),
         }
     }
 }
@@ -648,17 +662,17 @@ impl<E: IntoElement + 'static> Element for AccordionReveal<E> {
             }
 
             let inner_child = self.child.take().expect("accordion child taken once");
-            let mut elem = if progress >= 0.995 {
+            let mut elem = if !state.running(surface, now, reduce) && open {
                 div().w_full().child(inner_child).into_any_element()
             } else {
                 let current_h = (self.height * progress).max(px(0.));
-                let drift_y = px(-6. * (1. - progress));
+                let alpha = progress.clamp(0., 1.).powf(0.75);
                 div()
                     .w_full()
                     .h(current_h)
                     .overflow_hidden()
-                    .opacity(progress.clamp(0., 1.))
-                    .child(visual_offset(point(px(0.), drift_y), inner_child))
+                    .opacity(alpha)
+                    .child(inner_child)
                     .into_any_element()
             };
             let layout = elem.request_layout(window, cx);

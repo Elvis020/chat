@@ -4,9 +4,13 @@
 use super::ui::*;
 use super::*;
 use crate::{
+    icons::Glyph,
     menu::{Entry as MenuEntry, Item},
     motion::{self, Surface},
-    settings::{AgentSpec, NotificationKind, NotificationSound, ThemePreset},
+    settings::{
+        AgentSpec, AppearanceMode, LightThemePreset, NotificationKind, NotificationSound,
+        ThemePreset,
+    },
     theme::SYSTEM_UI,
 };
 use gpui_component::{
@@ -15,6 +19,7 @@ use gpui_component::{
     kbd::Kbd,
     radio::Radio,
     switch::Switch,
+    tooltip::Tooltip,
 };
 
 /// Monospace families worth offering first, where installed.
@@ -302,11 +307,135 @@ impl Workspace {
         );
     }
 
-    fn set_theme_preset(&mut self, preset: ThemePreset, window: &Window, cx: &mut Context<Self>) {
-        self.settings.theme_preset = preset;
+    pub(super) fn apply_theme(&self, window: &Window, cx: &mut Context<Self>) {
+        crate::theme::set_theme(
+            self.settings.appearance_mode,
+            self.settings.theme_preset,
+            self.settings.light_theme_preset,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn set_appearance_mode(
+        &mut self,
+        mode: AppearanceMode,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.appearance_mode = mode;
         let _ = self.settings.save();
-        crate::theme::set_preset(preset, window, cx);
+        self.apply_theme(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn toggle_light_dark(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let next = if palette(cx).dark {
+            AppearanceMode::Light
+        } else {
+            AppearanceMode::Dark
+        };
+        self.set_appearance_mode(next, window, cx);
+    }
+
+    pub(super) fn set_theme_preset(
+        &mut self,
+        preset: ThemePreset,
+        switch_to_dark: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.theme_preset = preset;
+        if switch_to_dark && !palette(cx).dark {
+            self.settings.appearance_mode = AppearanceMode::Dark;
+        }
+        let _ = self.settings.save();
+        self.apply_theme(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_light_theme_preset(
+        &mut self,
+        preset: LightThemePreset,
+        switch_to_light: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.light_theme_preset = preset;
+        if switch_to_light && palette(cx).dark {
+            self.settings.appearance_mode = AppearanceMode::Light;
+        }
+        let _ = self.settings.save();
+        self.apply_theme(window, cx);
+        cx.notify();
+    }
+
+    /// Expanding pill segmented control for System / Light / Dark mode.
+    /// Inactive modes stay as compact icons while the active mode expands to reveal its label.
+    fn appearance_mode_pill(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current = self.settings.appearance_mode;
+        let mut track = row()
+            .id("pref-appearance-mode")
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded_full()
+            .bg(rgb(colors.chrome))
+            .border_1()
+            .border_color(rgb(colors.border));
+
+        for mode in AppearanceMode::ALL {
+            let active = current == mode;
+            let glyph: gpui_component::Icon = match mode {
+                AppearanceMode::System => Glyph::Monitor.into(),
+                AppearanceMode::Light => IconName::Sun.into(),
+                AppearanceMode::Dark => IconName::Moon.into(),
+            };
+            let tip = match mode {
+                AppearanceMode::System => "Follow macOS appearance",
+                AppearanceMode::Light => "Use Light mode",
+                AppearanceMode::Dark => "Use Dark mode",
+            };
+            let id = match mode {
+                AppearanceMode::System => "pref-mode-system",
+                AppearanceMode::Light => "pref-mode-light",
+                AppearanceMode::Dark => "pref-mode-dark",
+            };
+            let mut seg = row()
+                .id(id)
+                .h(px(26.))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(move |s, _, w, cx| s.set_appearance_mode(mode, w, cx)));
+
+            if active {
+                seg = seg
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .bg(rgb(colors.background))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .child(icon(glyph).size(px(13.)).text_color(rgb(colors.blue)))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .child(mode.label()),
+                    );
+            } else {
+                seg = seg
+                    .w(px(30.))
+                    .text_color(rgb(colors.muted))
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                    .child(icon(glyph).size(px(13.)));
+            }
+            track = track.child(seg);
+        }
+        div().child(track)
     }
 
     fn theme_preset_picker(&self, cx: &mut Context<Self>) -> Div {
@@ -332,8 +461,9 @@ impl Workspace {
                             Item::new(preset.label())
                                 .checked(s.settings.theme_preset == preset)
                                 .on_click(move |window, cx| {
-                                    let _ = weak
-                                        .update(cx, |s, cx| s.set_theme_preset(preset, window, cx));
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.set_theme_preset(preset, true, window, cx)
+                                    });
                                 }),
                         )
                     })
@@ -341,6 +471,297 @@ impl Workspace {
             },
             cx,
         )
+    }
+
+    fn light_theme_preset_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let preset = self.settings.light_theme_preset;
+        self.popover_trigger(
+            "pref-light-theme-preset",
+            picker(
+                colors,
+                "pref-light-theme-preset-button",
+                crate::theme::ui_font(),
+                preset.label().into(),
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                LightThemePreset::ALL
+                    .iter()
+                    .map(|&preset| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(
+                            Item::new(preset.label())
+                                .checked(s.settings.light_theme_preset == preset)
+                                .on_click(move |window, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.set_light_theme_preset(preset, true, window, cx)
+                                    });
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    /// Miniature workspace swatch card for a single light or dark theme.
+    fn theme_swatch_card(
+        colors: Palette,
+        id: (&'static str, usize),
+        preview: Palette,
+        name: &'static str,
+        subtitle: &'static str,
+        selected: bool,
+        active_now: bool,
+    ) -> Stateful<Div> {
+        let card_bg = if selected {
+            colors.selected
+        } else {
+            colors.panel
+        };
+        let card_border = if active_now {
+            colors.blue
+        } else if selected {
+            colors.border
+        } else {
+            colors.row_border
+        };
+        let mini_workspace = row()
+            .w_full()
+            .h(px(54.))
+            .rounded(px(6.))
+            .overflow_hidden()
+            .bg(rgb(preview.background))
+            .border_1()
+            .border_color(rgb(preview.border))
+            .child(
+                col()
+                    .w(px(14.))
+                    .h_full()
+                    .bg(rgb(preview.chrome))
+                    .border_r_1()
+                    .border_color(rgb(preview.row_border))
+                    .items_center()
+                    .pt(px(6.))
+                    .gap(px(4.))
+                    .child(div().size(px(5.)).rounded_full().bg(rgb(preview.lanes[0])))
+                    .child(div().size(px(5.)).rounded_full().bg(rgb(preview.lanes[1])))
+                    .child(div().size(px(5.)).rounded_full().bg(rgb(preview.lanes[2]))),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .child(
+                        row()
+                            .h(px(13.))
+                            .w_full()
+                            .px(px(5.))
+                            .gap(px(4.))
+                            .items_center()
+                            .bg(rgb(preview.chrome))
+                            .border_b_1()
+                            .border_color(rgb(preview.row_border))
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .h(px(7.))
+                                    .rounded(px(2.))
+                                    .bg(rgb(preview.background)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(18.))
+                                    .h(px(5.))
+                                    .rounded(px(2.))
+                                    .bg(Hsla::from(rgb(preview.muted)).opacity(0.35)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .p(px(6.))
+                            .gap(px(4.))
+                            .justify_center()
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(26.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(rgb(preview.blue)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(Hsla::from(rgb(preview.text)).opacity(0.75)),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(54.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(Hsla::from(rgb(preview.muted)).opacity(0.6)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(16.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(rgb(preview.green)),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(18.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(rgb(preview.amber)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(30.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(Hsla::from(rgb(preview.quiet)).opacity(0.65)),
+                                    ),
+                            ),
+                    ),
+            );
+
+        col()
+            .id(id)
+            .w(px(206.))
+            .p(px(8.))
+            .gap(px(7.))
+            .rounded(px(9.))
+            .bg(rgb(card_bg))
+            .border_1()
+            .border_color(rgb(card_border))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(colors.blue)))
+            .child(mini_workspace)
+            .child(
+                row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(crate::theme::scaled_ui(11.)))
+                                    .text_color(rgb(colors.muted))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when(selected, |s| {
+                        s.child(
+                            div()
+                                .size(px(18.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(if active_now {
+                                    colors.blue
+                                } else {
+                                    colors.border
+                                }))
+                                .child(
+                                    icon(IconName::Check)
+                                        .size(px(11.))
+                                        .text_color(rgb(if active_now {
+                                            colors.primary_text
+                                        } else {
+                                            colors.text
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn theme_gallery(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let mut light_grid = div().w(px(PAGE)).flex().flex_wrap().gap(px(10.));
+        for (i, &preset) in LightThemePreset::ALL.iter().enumerate() {
+            let selected = self.settings.light_theme_preset == preset;
+            let active_now = selected && !colors.dark;
+            light_grid = light_grid.child(
+                Self::theme_swatch_card(
+                    colors,
+                    ("pref-light-swatch", i),
+                    Palette::light(preset),
+                    preset.label(),
+                    preset.subtitle(),
+                    selected,
+                    active_now,
+                )
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.set_light_theme_preset(preset, true, w, cx);
+                })),
+            );
+        }
+
+        let mut dark_grid = div().w(px(PAGE)).flex().flex_wrap().gap(px(10.));
+        for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
+            let selected = self.settings.theme_preset == preset;
+            let active_now = selected && colors.dark;
+            dark_grid = dark_grid.child(
+                Self::theme_swatch_card(
+                    colors,
+                    ("pref-dark-swatch", i),
+                    Palette::dark(preset),
+                    preset.label(),
+                    preset.subtitle(),
+                    selected,
+                    active_now,
+                )
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.set_theme_preset(preset, true, w, cx);
+                })),
+            );
+        }
+
+        col()
+            .w(px(PAGE))
+            .pt_2()
+            .pb_2()
+            .child(card_section_header(colors, "Light themes"))
+            .child(light_grid)
+            .child(card_section_header(colors, "Dark themes"))
+            .child(dark_grid)
     }
 
     fn font_size(&self, role: FontRole) -> f32 {
@@ -2013,6 +2434,20 @@ impl Workspace {
             row(
                 Appearance,
                 "Theme",
+                "Appearance",
+                "Follow macOS or pin Chat to Light or Dark mode.",
+                self.appearance_mode_pill(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Theme",
+                "Light palette",
+                "Used when Chat is in light mode.",
+                self.light_theme_preset_picker(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
+                "Theme",
                 "Dark palette",
                 "Used when Chat is in dark mode.",
                 self.theme_preset_picker(cx).into_any_element(),
@@ -2221,12 +2656,20 @@ impl Workspace {
             let section = self.prefs_section;
             page = page.child(title(section.title().into()));
             let mut last = None;
+            let mut gallery_shown = false;
             for r in rows.into_iter().filter(|r| r.section == section) {
                 if last != Some(r.group) {
+                    if section == Section::Appearance && last == Some("Theme") && !gallery_shown {
+                        page = page.child(self.theme_gallery(colors, cx));
+                        gallery_shown = true;
+                    }
                     last = Some(r.group);
                     page = page.child(group(colors, r.group));
                 }
                 page = page.child(setting(colors, r.title, &r.description, r.control));
+            }
+            if section == Section::Appearance && !gallery_shown {
+                page = page.child(self.theme_gallery(colors, cx));
             }
             if section == Section::Appearance {
                 let customised = self.settings.ui_font.is_some()

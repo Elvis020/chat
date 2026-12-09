@@ -45,3 +45,58 @@ fn borrowed_launcher_preserves_chat_until_pick(cx: &mut TestAppContext) {
     );
     let _ = std::fs::remove_dir_all(project.parent().expect("fixture parent"));
 }
+
+#[gpui::test]
+fn theme_picker_chord_previews_and_applies_light_and_dark_themes(cx: &mut TestAppContext) {
+    use crate::settings::{AppearanceMode, LightThemePreset, ThemePreset};
+
+    let _one = E2E.lock().unwrap_or_else(|error| error.into_inner());
+    let (project, config) = fixture();
+    let mut driver = boot(cx, &config);
+    driver.settle();
+
+    let initial_mode = driver.read(|s| s.settings.appearance_mode);
+    let initial_dark = driver.read(|s| s.settings.theme_preset);
+    let initial_light = driver.read(|s| s.settings.light_theme_preset);
+
+    // ⌘K ⌘T opens the Color Theme picker with light and dark sections.
+    driver.keys("cmd-k cmd-t");
+    assert!(driver.read(|s| s.launcher.open && s.launcher.mode == super::super::launcher::LauncherMode::Themes));
+    let light_count = LightThemePreset::ALL.len();
+    let dark_count = ThemePreset::ALL.len();
+    assert_eq!(driver.read(|s| s.launcher.selected), light_count.min(light_count + dark_count - 1).min(driver.read(|s| s.launcher.selected)));
+
+    // Navigating down previews the next theme, and Escape reverts it.
+    driver.keys("down");
+    let previewed = driver.read(|s| (s.settings.appearance_mode, s.settings.theme_preset, s.settings.light_theme_preset));
+    assert_ne!(previewed, (initial_mode, initial_dark, initial_light));
+
+    driver.keys("escape");
+    assert!(!driver.read(|s| s.launcher.open));
+    let reverted = driver.read(|s| (s.settings.appearance_mode, s.settings.theme_preset, s.settings.light_theme_preset));
+    assert_eq!(reverted, (initial_mode, initial_dark, initial_light));
+
+    // Re-open with ⌘K ⌘T, pick the first light theme, and confirm with Enter.
+    driver.keys("cmd-k cmd-t");
+    driver.act(|s, cx| {
+        s.launcher.selected = 0;
+        cx.notify();
+    });
+    driver.keys("enter");
+    assert!(!driver.read(|s| s.launcher.open));
+    assert!(driver.cx.update(|_, cx| !cx.global::<crate::theme::Palette>().dark));
+    assert_eq!(driver.read(|s| s.settings.light_theme_preset), LightThemePreset::ALL[0]);
+
+    // Pick a dark theme from the dark section and confirm with Enter.
+    driver.keys("cmd-k cmd-t");
+    driver.act(|s, cx| {
+        s.launcher.selected = light_count + 1;
+        cx.notify();
+    });
+    driver.keys("enter");
+    assert!(!driver.read(|s| s.launcher.open));
+    assert!(driver.cx.update(|_, cx| cx.global::<crate::theme::Palette>().dark));
+    assert_eq!(driver.read(|s| s.settings.theme_preset), ThemePreset::ALL[1]);
+
+    let _ = std::fs::remove_dir_all(project.parent().expect("fixture parent"));
+}

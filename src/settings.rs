@@ -43,13 +43,41 @@ pub enum ActivityMode {
     Visible,
 }
 
-/// The dark palette used when the system appearance (or `CHAT_THEME`) is dark.
+/// Whether Chat follows macOS appearance or pins light or dark mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+/// The dark palette used when Chat is in dark mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
     /// Chat's default: the soft, high-contrast Dracula palette.
     #[default]
     DraculaSoft,
+    Ink,
+    CatppuccinMocha,
+    TokyoNight,
+    GruvboxDark,
+    RosePine,
+    FlexokiDark,
     OneDark,
     Midnight,
 }
@@ -57,13 +85,98 @@ pub enum ThemePreset {
 impl gpui::Global for ThemePreset {}
 
 impl ThemePreset {
-    pub const ALL: [Self; 3] = [Self::DraculaSoft, Self::OneDark, Self::Midnight];
+    pub const ALL: [Self; 9] = [
+        Self::DraculaSoft,
+        Self::Ink,
+        Self::CatppuccinMocha,
+        Self::TokyoNight,
+        Self::GruvboxDark,
+        Self::RosePine,
+        Self::FlexokiDark,
+        Self::OneDark,
+        Self::Midnight,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::DraculaSoft => "Dracula Soft",
+            Self::Ink => "Ink",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::TokyoNight => "Tokyo Night",
+            Self::GruvboxDark => "Gruvbox Dark",
+            Self::RosePine => "Rosé Pine",
+            Self::FlexokiDark => "Flexoki Dark",
             Self::OneDark => "One Dark",
             Self::Midnight => "Midnight",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::DraculaSoft => "Soft violet",
+            Self::Ink => "Forest charcoal",
+            Self::CatppuccinMocha => "Soothing pastel",
+            Self::TokyoNight => "Blue slate",
+            Self::GruvboxDark => "Warm retro",
+            Self::RosePine => "Muted plum",
+            Self::FlexokiDark => "Deep ink",
+            Self::OneDark => "Classic slate",
+            Self::Midnight => "Pure neutral",
+        }
+    }
+}
+
+/// The light palette used when Chat is in light mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightThemePreset {
+    /// Chat's default neutral light palette.
+    #[default]
+    CrispLight,
+    Paper,
+    CatppuccinLatte,
+    GruvboxLight,
+    TokyoNightDay,
+    RosePineDawn,
+    FlexokiLight,
+    OneLight,
+}
+
+impl LightThemePreset {
+    pub const ALL: [Self; 8] = [
+        Self::CrispLight,
+        Self::Paper,
+        Self::CatppuccinLatte,
+        Self::GruvboxLight,
+        Self::TokyoNightDay,
+        Self::RosePineDawn,
+        Self::FlexokiLight,
+        Self::OneLight,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CrispLight => "Crisp Light",
+            Self::Paper => "Paper",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::GruvboxLight => "Gruvbox Light",
+            Self::TokyoNightDay => "Tokyo Night Day",
+            Self::RosePineDawn => "Rosé Pine Dawn",
+            Self::FlexokiLight => "Flexoki Light",
+            Self::OneLight => "One Light",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::CrispLight => "Clean neutral",
+            Self::Paper => "Warm stone",
+            Self::CatppuccinLatte => "Soft cream",
+            Self::GruvboxLight => "Warm parchment",
+            Self::TokyoNightDay => "Cool silver",
+            Self::RosePineDawn => "Rosy ivory",
+            Self::FlexokiLight => "Book paper",
+            Self::OneLight => "Classic light",
         }
     }
 }
@@ -294,6 +407,8 @@ pub struct ProjectEntry {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
 }
 
 /// Earlier settings listed projects as bare paths.
@@ -307,13 +422,15 @@ enum SavedEntry {
         name: Option<String>,
         #[serde(default)]
         folders: Vec<PathBuf>,
+        #[serde(default)]
+        emoji: Option<String>,
     },
 }
 impl From<SavedEntry> for ProjectEntry {
     fn from(saved: SavedEntry) -> Self {
         match saved {
-            SavedEntry::Path(path) => Self { path, name: None, folders: Vec::new() },
-            SavedEntry::Full { path, name, folders } => Self { path, name, folders },
+            SavedEntry::Path(path) => Self { path, name: None, folders: Vec::new(), emoji: None },
+            SavedEntry::Full { path, name, folders, emoji } => Self { path, name, folders, emoji },
         }
     }
 }
@@ -322,6 +439,9 @@ impl From<SavedEntry> for ProjectEntry {
 #[serde(default)]
 pub struct Settings {
     pub projects: Vec<ProjectEntry>,
+    /// Custom emoji for the top-level Chats project; unset uses the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chats_emoji: Option<String>,
     /// Folder projects deliberately removed from the sidebar. They are kept
     /// only to restore their display name and additional roots if re-added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -336,9 +456,15 @@ pub struct Settings {
     /// Base sizes for interface copy and monospace content; unset means the default.
     pub ui_font_size: Option<f32>,
     pub mono_font_size: Option<f32>,
-    /// The palette to use for dark appearance. Light follows the system palette.
+    /// Whether Chat follows macOS appearance or pins light or dark mode.
+    #[serde(default)]
+    pub appearance_mode: AppearanceMode,
+    /// The palette to use for dark appearance.
     #[serde(default)]
     pub theme_preset: ThemePreset,
+    /// The palette to use for light appearance.
+    #[serde(default)]
+    pub light_theme_preset: LightThemePreset,
     /// How messages sent during a running turn are delivered.
     pub follow_up_mode: FollowUpMode,
     /// How thinking and tool calls show in the transcript.
@@ -428,6 +554,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             projects: Vec::new(),
+            chats_emoji: None,
             removed_projects: Vec::new(),
             agents: Vec::new(),
             agent: 0,
@@ -435,7 +562,9 @@ impl Default for Settings {
             mono_font: None,
             ui_font_size: None,
             mono_font_size: None,
+            appearance_mode: AppearanceMode::default(),
             theme_preset: ThemePreset::default(),
+            light_theme_preset: LightThemePreset::default(),
             follow_up_mode: FollowUpMode::default(),
             activity: ActivityMode::default(),
             thread_sort: ThreadSort::default(),
@@ -689,28 +818,47 @@ mod tests {
     #[test]
     fn old_settings_default_to_dracula_soft() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.appearance_mode, AppearanceMode::System);
         assert_eq!(settings.theme_preset, ThemePreset::DraculaSoft);
+        assert_eq!(settings.light_theme_preset, LightThemePreset::CrispLight);
     }
 
     #[test]
     fn theme_preset_round_trips() {
         let settings = Settings {
-            theme_preset: ThemePreset::Midnight,
+            appearance_mode: AppearanceMode::Light,
+            theme_preset: ThemePreset::CatppuccinMocha,
+            light_theme_preset: LightThemePreset::Paper,
             ..Default::default()
         };
         let restored: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        assert_eq!(restored.theme_preset, ThemePreset::Midnight);
+        assert_eq!(restored.appearance_mode, AppearanceMode::Light);
+        assert_eq!(restored.theme_preset, ThemePreset::CatppuccinMocha);
+        assert_eq!(restored.light_theme_preset, LightThemePreset::Paper);
     }
 
     #[test]
     fn projects_read_bare_paths_and_full_entries() {
         let settings: Settings =
             serde_json::from_str(r#"{"projects": ["/a", {"path": "/b", "name": "Bee", "folders": ["/c"]}]}"#).unwrap();
-        assert_eq!(settings.projects[0], ProjectEntry { path: "/a".into(), name: None, folders: vec![] });
+        assert_eq!(settings.projects[0], ProjectEntry { path: "/a".into(), name: None, folders: vec![], emoji: None });
         assert_eq!(settings.projects[1].name.as_deref(), Some("Bee"));
         assert_eq!(settings.projects[1].folders, [PathBuf::from("/c")]);
         let again: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(again.projects, settings.projects);
+    }
+
+    #[test]
+    fn project_emoji_round_trips() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"chats_emoji": "🧠", "projects": [{"path": "/a", "emoji": "🦊"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.chats_emoji.as_deref(), Some("🧠"));
+        assert_eq!(settings.projects[0].emoji.as_deref(), Some("🦊"));
+        let again: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(again.chats_emoji, settings.chats_emoji);
         assert_eq!(again.projects, settings.projects);
     }
 

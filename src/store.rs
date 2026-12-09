@@ -175,6 +175,7 @@ impl Store {
                 thread.turn_began = row.turn_began;
                 thread.created_at = row.created_at;
                 thread.active_at = row.active_at;
+                thread.pinned_at = row.pinned_at;
                 thread.disabled_skills = row.disabled_skills;
                 if thread.state.busy() {
                     self.load_blocks(&mut thread);
@@ -188,7 +189,7 @@ impl Store {
     fn read_threads(&self, project: &str) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
-                    turn_began, created_at, active_at, disabled_skills, saved_at
+                    turn_began, created_at, active_at, disabled_skills, pinned_at, saved_at
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
@@ -210,7 +211,8 @@ impl Store {
                 created_at: r.get(12)?,
                 active_at: r.get(13)?,
                 disabled_skills: parse(json(14)?).unwrap_or_default(),
-                saved_at: r.get(15)?,
+                pinned_at: r.get(15)?,
+                saved_at: r.get(16)?,
             })
         })?;
         rows.collect()
@@ -357,6 +359,7 @@ impl Store {
                             turn_began: t.turn_began,
                             created_at: t.created_at,
                             active_at: t.active_at,
+                            pinned_at: t.pinned_at,
                             disabled_skills: json(&t.disabled_skills),
                             blocks,
                             turns: std::mem::take(&mut t.finished),
@@ -599,6 +602,7 @@ struct ThreadRow {
     turn_began: Option<i64>,
     created_at: Option<i64>,
     active_at: Option<i64>,
+    pinned_at: Option<i64>,
     disabled_skills: Vec<PathBuf>,
     saved_at: i64,
 }
@@ -642,6 +646,7 @@ struct ThreadPlan {
     turn_began: Option<i64>,
     created_at: Option<i64>,
     active_at: Option<i64>,
+    pinned_at: Option<i64>,
     disabled_skills: String,
     /// `None` for a thread whose blocks aren't read in: they stay as they are.
     blocks: Option<BlockChanges>,
@@ -684,6 +689,7 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
         for t in &project.threads {
             write_thread(&tx, project_id, t, plan.saved_at)?;
             write_thread_skill_snapshot(&tx, t)?;
+            write_thread_pinned(&tx, t)?;
             for turn in &t.turns {
                 write_turn(&tx, t.id, &project.key, &t.agent, turn)?;
             }
@@ -939,6 +945,16 @@ fn write_thread_skill_snapshot(tx: &rusqlite::Transaction, t: &ThreadPlan) -> ru
     Ok(())
 }
 
+/// Pin state was also added after the original thread schema, so it is written
+/// separately from `write_thread` to keep legacy JSON migration safe.
+fn write_thread_pinned(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE threads SET pinned_at = ?1 WHERE id = ?2",
+        params![t.pinned_at, t.id],
+    )?;
+    Ok(())
+}
+
 /// The saved text of `project`'s threads that holds `needle`, ignoring case,
 /// as (thread id, block, text), in order. Opens its own connection, so it can
 /// run off the main thread while saves go on.
@@ -1059,6 +1075,7 @@ fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::Result<Vec<P
                 turn_began: s.turn_began,
                 created_at: s.created_at,
                 active_at: s.active_at,
+                pinned_at: None,
                 disabled_skills: "[]".into(),
                 blocks: Some(BlockChanges { len: s.blocks.len() as i64, writes }),
                 turns: Vec::new(),

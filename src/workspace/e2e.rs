@@ -3315,6 +3315,7 @@ esac
     d.wait("the manual quota refresh", 10, |d| finished(d, 8));
     d.read(|s| {
         let usage = &s.antigravity_usage[0];
+        assert!(!usage.manual_refresh);
         assert!(usage.error.is_some());
         assert_eq!(usage.fetched_at, Some(updated));
         assert_eq!(usage.group.as_ref().unwrap().buckets.len(), 2);
@@ -3326,6 +3327,35 @@ esac
     });
     d.wait("two overlapping requests share one report", 10, |d| finished(d, 10));
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "--version\nusage\n".repeat(5));
+
+    // A background refresh never dims the popover; clicking refresh promotes it to manual.
+    d.act(|s, cx| {
+        let usage = &mut s.antigravity_usage[0];
+        usage.refreshing = true;
+        usage.manual_refresh = false;
+        cx.notify();
+    });
+    d.settle();
+    assert!(
+        d.cx.debug_bounds("usage-refresh-overlay").is_none(),
+        "background refresh does not dim the popover"
+    );
+    let refresh = d.cx.debug_bounds("usage-refresh").expect("refresh button stays clickable");
+    d.cx.simulate_click(refresh.center(), Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.antigravity_usage[0].manual_refresh));
+    assert!(
+        d.cx.debug_bounds("usage-refresh-overlay").is_some(),
+        "manual refresh dims the popover"
+    );
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "--version\nusage\n".repeat(5));
+    d.act(|s, cx| {
+        let usage = &mut s.antigravity_usage[0];
+        usage.refreshing = false;
+        usage.manual_refresh = false;
+        cx.notify();
+    });
+    assert!(!d.read(|s| s.antigravity_usage[0].manual_refresh));
 
     d.act(|s, cx| {
         let buckets = &mut s.antigravity_usage[0].group.as_mut().unwrap().buckets;

@@ -78,6 +78,7 @@ actions!(
         CancelQueuedEdit,
         SmartNewline,
         NumberLines,
+        OutdentList,
         MovePointUp,
         MovePointDown,
         SelectComposerVisualUp,
@@ -88,6 +89,7 @@ actions!(
         ShowBudget,
         ShowSkills,
         OpenTerminal,
+        ToggleTerminal,
         OpenPreferences,
         AddToChat,
         GoToDefinition,
@@ -111,6 +113,7 @@ actions!(
         FoundUp,
         FoundDown,
         OpenLauncher,
+        OpenThemePicker,
         CloseLauncher,
         LauncherUp,
         LauncherDown,
@@ -342,6 +345,19 @@ pub struct Workspace {
     side_width: Pixels,
     /// Projects whose folder rows are expanded to show nested threads in the sidebar.
     expanded_projects: HashSet<usize>,
+    /// Whether the sidebar's Pinned threads section is expanded.
+    pinned_open: bool,
+    /// Whether the sidebar's Projects section is expanded.
+    projects_open: bool,
+    /// Active open animation for the Projects section.
+    projects_motion: Option<MotionAction>,
+    /// Projects section closing transition `(motion, generation)`.
+    projects_closing: Option<(MotionAction, u64)>,
+    projects_exit_generation: u64,
+    /// Whether the inline Activity panel at the bottom of the sidebar is expanded.
+    activity_panel_open: bool,
+    /// Scroll handle for the inline Activity list when more than 4 items are shown.
+    activity_scroll: ScrollHandle,
     /// Active open animations per project folder index.
     folder_motions: HashMap<usize, MotionAction>,
     /// Project folders currently animating shut `(motion, generation)`.
@@ -393,8 +409,12 @@ pub struct Workspace {
     show_blame: bool,
     /// Lines a link jumped to, lit briefly so the eye finds them.
     flash: Option<Flash>,
+    /// Whether the inline task checklist card above the chat composer is expanded.
+    chat_plan_open: bool,
     /// The project's shells, by the folder each started in.
     terminals: Terminals,
+    /// Tab id active right before opening a terminal via `ToggleTerminal`.
+    pre_terminal_tab: Option<usize>,
     /// Projects not showing, by index, as they were left.
     views: HashMap<usize, ProjectView>,
     thread_search: Entity<InputState>,
@@ -582,12 +602,21 @@ pub struct Workspace {
     antigravity_usage_poll: Option<Task<()>>,
     /// The dashboard, while it shows in place of the threads and tabs.
     dashboard: Option<dashboard::Dashboard>,
-    /// Where the effort slider's track was last painted, to map the pointer to a step.
-    effort_track: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    effort_dragging: bool,
+    /// Cached activity stats for the compact sidebar heatmap.
+    sidebar_stats: Option<Rc<crate::stats::Stats>>,
+    /// Anchored screen position captured when the effort popover opens so it never shifts.
+    effort_anchor: Option<Point<Pixels>>,
+    /// Live spring & drag state for the canvas-painted effort slider element.
+    effort_slider: effort::SliderState,
     /// The project being renamed, and the field its new name is typed in.
     renaming: Option<usize>,
     rename_input: Entity<InputState>,
+    /// The thread currently being renamed inline `(project_idx, thread_idx)`.
+    renaming_thread: Option<(usize, usize)>,
+    thread_rename_input: Entity<InputState>,
+    /// Project emoji picker popover: `(project_idx, screen_position)`.
+    emoji_picker: Option<(usize, Point<Pixels>)>,
+    emoji_input: Entity<InputState>,
     /// The text fields of questions still waiting, by thread, question set and field.
     ask_inputs: HashMap<(usize, u64, String), Entity<InputState>>,
     /// Why a set of questions couldn't be sent yet, by thread and question set.
@@ -613,6 +642,8 @@ pub struct Workspace {
     /// Observers are attached only while their editor is on screen. This
     /// avoids inactive drafts changing the visible command or mention menus.
     composer_subscriptions: Vec<Subscription>,
+    snow_typing_pulse: u64,
+    snow_typing_u: Option<f32>,
     restore_draft: bool,
     focus_draft: bool,
     /// Seed text queued for a freshly auto-handed-off thread's composer.
@@ -743,10 +774,33 @@ impl Workspace {
             }
         })
         .detach();
+        let thread_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread name"));
+        cx.subscribe_in(&thread_rename_input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
+            if let gpui_component::input::InputEvent::PressEnter { .. } = e {
+                s.finish_rename_thread(true, window, cx);
+            }
+        })
+        .detach();
+        let emoji_input = cx.new(|cx| InputState::new(window, cx).placeholder("Custom emoji…"));
+        cx.subscribe_in(&emoji_input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
+            if let gpui_component::input::InputEvent::PressEnter { .. } = e {
+                if let Some((proj_idx, _)) = s.emoji_picker {
+                    let val = s.emoji_input.read(cx).value().trim().to_string();
+                    if !val.is_empty() {
+                        s.set_project_emoji(proj_idx, val, window, cx);
+                    }
+                }
+            }
+        })
+        .detach();
         let settings = Settings::load();
         let revisit_status = crate::revisit::detect(None, settings.revisit_ui_script.as_deref());
         let commit_message = git_panel::commit_input(settings.commit_box_height.is_some(), window, cx);
-        let mut projects = vec![Project::chats()];
+        let mut chats = Project::chats();
+        if let Some(emoji) = settings.chats_emoji.as_ref().filter(|e| !e.trim().is_empty()) {
+            chats.emoji = emoji.clone();
+        }
+        let mut projects = vec![chats];
         projects.extend(settings.projects.iter().filter(|p| p.path.is_dir()).cloned().map(Project::open));
         let mut next_thread = 0;
         let store = store::Store::open();
@@ -793,6 +847,13 @@ impl Workspace {
             threads_width: px(268.),
             side_width: px(300.),
             expanded_projects: HashSet::from([initial_project]),
+            pinned_open: false,
+            projects_open: true,
+            projects_motion: None,
+            projects_closing: None,
+            projects_exit_generation: 0,
+            activity_panel_open: true,
+            activity_scroll: ScrollHandle::new(),
             folder_motions: HashMap::new(),
             closing_projects: HashMap::new(),
             folder_exit_generation: 0,
@@ -819,7 +880,9 @@ impl Workspace {
             history_search,
             show_blame: true,
             flash: None,
+            chat_plan_open: true,
             terminals: HashMap::new(),
+            pre_terminal_tab: None,
             views: HashMap::new(),
             thread_search,
             launcher,
@@ -932,10 +995,15 @@ impl Workspace {
             antigravity_usage: Vec::new(),
             antigravity_usage_poll: None,
             dashboard: None,
-            effort_track: Rc::default(),
-            effort_dragging: false,
+            sidebar_stats: None,
+            effort_anchor: None,
+            effort_slider: effort::SliderState::default(),
             renaming: None,
             rename_input,
+            renaming_thread: None,
+            thread_rename_input,
+            emoji_picker: None,
+            emoji_input,
             ask_inputs: HashMap::new(),
             ask_errors: HashMap::new(),
             ask_focus: cx.focus_handle(),
@@ -947,6 +1015,8 @@ impl Workspace {
             replace_deleted_draft: false,
             drafts: HashMap::new(),
             composer_subscriptions: Vec::new(),
+            snow_typing_pulse: 0,
+            snow_typing_u: None,
             restore_draft: false,
             focus_draft: false,
             pending_handoff_seed: None,
@@ -996,6 +1066,7 @@ impl Workspace {
             });
         })
         .detach();
+        workspace.refresh_sidebar_stats(cx);
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, _| {
             s.save_now();
@@ -1009,7 +1080,13 @@ impl Workspace {
             workspace.settings.mono_font_size,
             cx,
         );
-        crate::theme::set_preset(workspace.settings.theme_preset, window, cx);
+        crate::theme::set_theme(
+            workspace.settings.appearance_mode,
+            workspace.settings.theme_preset,
+            workspace.settings.light_theme_preset,
+            window,
+            cx,
+        );
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),
@@ -1222,6 +1299,16 @@ impl Workspace {
         let composer = self.composer.clone();
         self.composer_subscriptions
             .push(cx.observe(&composer, |_, _, cx| cx.notify()));
+        self.composer_subscriptions.push(cx.subscribe(
+            &composer,
+            |s, input, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) && s.snow_on() {
+                    s.snow_typing_pulse = s.snow_typing_pulse.wrapping_add(1);
+                    let col = input.read(cx).cursor_position().character as f32;
+                    s.snow_typing_u = Some((0.08 + (col / 64.0).min(0.84)).clamp(0.08, 0.92));
+                }
+            },
+        ));
         self.observe_command_draft(cx);
         self.observe_mention_draft(cx);
         self.observe_composer_visual_selection(cx);
@@ -1324,6 +1411,95 @@ impl Workspace {
             }
         });
         self.thread_searching = Some((project, query, task));
+    }
+
+    pub(super) fn toggle_pinned_section(&mut self, cx: &mut Context<Self>) {
+        self.pinned_open = !self.pinned_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_activity_panel(&mut self, cx: &mut Context<Self>) {
+        self.activity_panel_open = !self.activity_panel_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_projects_section(&mut self, cx: &mut Context<Self>) {
+        if self.projects_open {
+            self.projects_open = false;
+            if !crate::motion::reduced() {
+                self.projects_exit_generation = self.projects_exit_generation.wrapping_add(1);
+                let generation = self.projects_exit_generation;
+                let action = self.next_motion_action();
+                self.projects_closing = Some((action, generation));
+                let weak = cx.weak_entity();
+                let dur = crate::motion::Surface::Accordion.duration(false) + Duration::from_millis(20);
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(dur).await;
+                    let _ = weak.update(cx, |s, cx| {
+                        if s.projects_closing.is_some_and(|(_, g)| g == generation) {
+                            s.projects_closing = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                self.projects_closing = None;
+            }
+        } else {
+            self.projects_closing = None;
+            self.projects_open = true;
+            if !crate::motion::reduced() {
+                let action = self.next_motion_action();
+                self.projects_motion = Some(action);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn pinned_thread_count(&self) -> usize {
+        self.projects
+            .iter()
+            .flat_map(|p| &p.threads)
+            .filter(|t| t.is_pinned())
+            .count()
+    }
+
+    pub(super) fn toggle_pin_thread(&mut self, proj_idx: usize, thread_idx: usize, cx: &mut Context<Self>) {
+        let already_pinned = self
+            .projects
+            .get(proj_idx)
+            .and_then(|p| p.threads.get(thread_idx))
+            .is_some_and(|t| t.pinned_at.is_some());
+        if !already_pinned && self.pinned_thread_count() >= 5 {
+            return;
+        }
+        let Some(thread) = self.projects.get_mut(proj_idx).and_then(|p| p.threads.get_mut(thread_idx)) else {
+            return;
+        };
+        if thread.pinned_at.is_some() {
+            thread.pinned_at = None;
+        } else {
+            thread.pinned_at = Some(crate::model::now_ms());
+            self.pinned_open = true;
+        }
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_all_project_folders(&mut self, cx: &mut Context<Self>) {
+        let visible: Vec<usize> = self.visible_project_indices().collect();
+        let any_expanded = visible.iter().any(|i| self.expanded_projects.contains(i));
+        if any_expanded {
+            self.expanded_projects.clear();
+            self.closing_projects.clear();
+        } else {
+            self.projects_closing = None;
+            self.projects_open = true;
+            self.closing_projects.clear();
+            self.expanded_projects.extend(visible);
+        }
+        cx.notify();
     }
 
     pub(super) fn toggle_project_folder(&mut self, proj_idx: usize, cx: &mut Context<Self>) {
@@ -1494,6 +1670,18 @@ impl Workspace {
         if !self.restore_draft {
             self.composer.update(cx, |s, cx| s.focus(window, cx));
         }
+    }
+
+    pub(super) fn new_thread_in_project(&mut self, proj_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if proj_idx >= self.projects.len() {
+            return;
+        }
+        if self.project != proj_idx {
+            self.select_project(proj_idx, cx);
+        }
+        self.expanded_projects.insert(proj_idx);
+        self.closing_projects.remove(&proj_idx);
+        self.new_thread(&NewThread, window, cx);
     }
 
     fn build_handoff_digest(&self, thread: &Thread) -> String {
@@ -1949,6 +2137,7 @@ impl Workspace {
                         path,
                         name: None,
                         folders: Vec::new(),
+                        emoji: None,
                     });
                 let mut project = Project::open(entry);
                 // A folder added after a restart reloads its history from the
@@ -2028,9 +2217,17 @@ impl Workspace {
                 })
                 .cloned(),
         );
+        let default_chats_emoji = crate::model::default_project_emoji(None);
+        let chats_emoji = self
+            .projects
+            .first()
+            .filter(|p| p.path.is_none() && p.emoji != default_chats_emoji)
+            .map(|p| p.emoji.clone());
         let previous = std::mem::replace(&mut self.settings.projects, entries);
+        let previous_chats_emoji = std::mem::replace(&mut self.settings.chats_emoji, chats_emoji);
         if let Err(error) = self.settings.save() {
             self.settings.projects = previous;
+            self.settings.chats_emoji = previous_chats_emoji;
             return Err(error);
         }
         Ok(())
@@ -2172,7 +2369,116 @@ impl Workspace {
         cx.notify();
     }
 
-    // ── Agent sessions ──────────────────────────────────────────────────────
+    /// Start renaming a thread inline in the sidebar.
+    pub(super) fn start_rename_thread(
+        &mut self,
+        proj_idx: usize,
+        thread_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self
+            .projects
+            .get(proj_idx)
+            .and_then(|p| p.threads.get(thread_idx))
+            .map(|t| t.title.clone())
+        else {
+            return;
+        };
+        self.renaming_thread = Some((proj_idx, thread_idx));
+        self.thread_rename_input.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+        cx.notify();
+    }
+
+    /// Commit or cancel the inline thread rename.
+    pub(super) fn finish_rename_thread(
+        &mut self,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((proj_idx, thread_idx)) = self.renaming_thread.take() else {
+            return;
+        };
+        if keep && let Some(thread) = self.projects.get_mut(proj_idx).and_then(|p| p.threads.get_mut(thread_idx)) {
+            let name = self.thread_rename_input.read(cx).value().trim().to_string();
+            if !name.is_empty() {
+                thread.title = name.into();
+                self.save_soon(cx);
+            }
+        }
+        self.composer.update(cx, |c, cx| c.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn refresh_sidebar_stats(&self, cx: &mut Context<Self>) {
+        let Some(db) = self.store.as_ref().map(|s| s.path().to_path_buf()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let read = cx.background_executor().spawn(async move { crate::store::history(&db) }).await;
+            if let Ok(history) = read {
+                let _ = this.update(cx, |s, cx| {
+                    s.sidebar_stats = Some(Rc::new(crate::stats::Stats::compute(
+                        &history,
+                        crate::stats::Range::Month,
+                        chrono::Local::now(),
+                    )));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Open the project emoji picker at `position`.
+    pub(super) fn open_emoji_picker(
+        &mut self,
+        proj_idx: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.projects.get(proj_idx).map(|p| p.emoji.clone()) else {
+            return;
+        };
+        self.emoji_picker = Some((proj_idx, position));
+        self.emoji_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+            input.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+        cx.notify();
+    }
+
+    /// Update the project's emoji (used by all threads in the project) and save.
+    pub(super) fn set_project_emoji(
+        &mut self,
+        proj_idx: usize,
+        emoji: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = emoji.trim().to_string();
+        if !trimmed.is_empty()
+            && let Some(project) = self.projects.get_mut(proj_idx)
+        {
+            project.emoji = trimmed;
+            self.save_projects_logged();
+        }
+        self.close_emoji_picker(window, cx);
+    }
+
+    pub(super) fn close_emoji_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.emoji_picker.take().is_some() {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+            cx.notify();
+        }
+    }
 
     /// Start the thread's agent and fold its events into the thread as they arrive.
     fn connect(&mut self, project: usize, thread: usize, cx: &mut Context<Self>) {
@@ -3441,6 +3747,29 @@ impl Workspace {
             });
         }
     }
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_terminal = matches!(
+            self.tabs.get(self.active).map(|t| &t.kind),
+            Some(TabKind::Terminal(_) | TabKind::TerminalSession { .. } | TabKind::LoginTerminal { .. })
+        );
+        if on_terminal {
+            let active = self.active;
+            self.close(active, cx);
+            if let Some(prev_id) = self.pre_terminal_tab.take()
+                && let Some(idx) = self.tabs.iter().position(|t| t.id == prev_id)
+            {
+                self.active = idx;
+            }
+            if matches!(self.tabs.get(self.active).map(|t| &t.kind), Some(TabKind::Chat)) {
+                self.composer.update(cx, |c, cx| c.focus(window, cx));
+            }
+            cx.notify();
+        } else {
+            self.pre_terminal_tab = self.tabs.get(self.active).map(|t| t.id);
+            self.open_terminal(false, window, cx);
+        }
+    }
+
     /// Open a terminal: straight away in a single-folder project, otherwise
     /// asking which folder to start it in.
     fn open_terminal(&mut self, pointer_opened: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -3998,8 +4327,8 @@ impl Workspace {
             // Back to where the menu was opened from.
             if s.prefs_open {
                 s.prefs_focus.focus(window);
-            } else if s.renaming.is_some() {
-                // The menu's Rename item has just put the caret in the name field.
+            } else if s.renaming.is_some() || s.renaming_thread.is_some() || s.emoji_picker.is_some() {
+                // The menu's Rename or Emoji item has just focused its own field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
                 // Back to the code the list was opened from.
                 s.focus.focus(window);
@@ -4358,6 +4687,77 @@ impl Workspace {
             .child(ui::label(colors, "↵ to save · esc to cancel").px_1().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)))
             .into_any_element()
     }
+
+    fn emoji_picker_view(&self, proj_idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let colors = crate::theme::palette(cx);
+        let current = self.projects.get(proj_idx).map(|p| p.emoji.as_str()).unwrap_or("");
+        let mut grid = ui::col().gap(px(4.));
+        let mut choices: Vec<&'static str> = vec!["💬"];
+        choices.extend_from_slice(crate::model::PROJECT_EMOJIS);
+        for (row_idx, chunk) in choices.chunks(6).enumerate() {
+            let mut r = ui::row().gap(px(4.));
+            for (col_idx, &emoji) in chunk.iter().enumerate() {
+                let selected = current == emoji;
+                let emoji_str = emoji.to_string();
+                r = r.child(
+                    div()
+                        .id(("emoji-choice", row_idx * 10 + col_idx))
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .text_size(px(16.))
+                        .when(selected, |s| {
+                            s.bg(rgb(colors.selected))
+                                .border_1()
+                                .border_color(rgb(colors.blue))
+                        })
+                        .when(!selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            s.set_project_emoji(proj_idx, emoji_str.clone(), window, cx);
+                        }))
+                        .child(emoji),
+                );
+            }
+            grid = grid.child(r);
+        }
+
+        ui::col()
+            .id("emoji-picker")
+            .occlude()
+            .w(px(236.))
+            .p_2()
+            .gap(px(6.))
+            .bg(rgb(colors.popover))
+            .border_1()
+            .border_color(rgb(colors.popover_border))
+            .rounded(px(10.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|s, _, window, cx| s.close_emoji_picker(window, cx)))
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    s.close_emoji_picker(window, cx);
+                }
+            }))
+            .child(
+                ui::label(colors, "Project emoji · shared by all threads")
+                    .px_1()
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .text_color(rgb(colors.quiet)),
+            )
+            .child(grid)
+            .child(gpui_component::Sizable::small(gpui_component::input::Input::new(&self.emoji_input)))
+            .child(
+                ui::label(colors, "Pick one or press ↵ · esc to close")
+                    .px_1()
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .text_color(rgb(colors.quiet)),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Workspace {
@@ -4578,9 +4978,10 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(|s, _: &OpenLauncher, w, cx| s.open_launcher(w, cx)))
+            .on_action(cx.listener(|s, _: &OpenThemePicker, w, cx| s.open_theme_picker(w, cx)))
             .on_action(cx.listener(|s, _: &CloseLauncher, w, cx| s.close_launcher(w, cx)))
-            .on_action(cx.listener(|s, _: &LauncherUp, _, cx| s.launcher_step(-1, cx)))
-            .on_action(cx.listener(|s, _: &LauncherDown, _, cx| s.launcher_step(1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherUp, w, cx| s.launcher_step(-1, w, cx)))
+            .on_action(cx.listener(|s, _: &LauncherDown, w, cx| s.launcher_step(1, w, cx)))
             .on_action(cx.listener(|s, _: &LauncherPick, w, cx| s.launcher_pick(None, w, cx)))
             .on_action(cx.listener(|s, _: &OpenPrototypes, w, cx| s.open_prototypes(w, cx)))
             .on_action(cx.listener(|s, _: &ToggleSnow, _, cx| s.toggle_snow(cx)))
@@ -4593,6 +4994,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|s, _: &NumberLines, window, cx| {
                 s.apply_composer_command(points::Command::NumberLines, window, cx)
+            }))
+            .on_action(cx.listener(|s, _: &OutdentList, window, cx| {
+                s.try_apply_composer_command(points::Command::Outdent, window, cx);
             }))
             .on_action(cx.listener(|s, _: &MovePointUp, window, cx| {
                 s.apply_composer_command(points::Command::MoveUp, window, cx)
@@ -4623,6 +5027,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ShowSkills, _, cx| s.show_side(Side::Skills, cx)))
             .on_action(
                 cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &ToggleTerminal, window, cx| s.toggle_terminal(window, cx)),
             )
             .on_action(cx.listener(|s, _: &ToggleSplitPane, _, cx| s.toggle_split_pane(cx)))
             .on_action(
@@ -4761,11 +5168,12 @@ impl Render for Workspace {
             .when_some(
                 self.effort_open.then(|| self.effort_view(cx)).flatten(),
                 |root, view| {
-                    let at = self
-                        .anchors
-                        .borrow()
-                        .get("effort")
-                        .map(|b| b.top_right() - point(px(0.), px(6.)));
+                    let at = self.effort_anchor.or_else(|| {
+                        self.anchors
+                            .borrow()
+                            .get("effort")
+                            .map(|b| b.top_right() - point(px(0.), px(6.)))
+                    });
                     let motion = self.effort_motion;
                     let surface =
                         if motion.is_some_and(MotionAction::active) && !crate::motion::reduced() {
@@ -4846,6 +5254,21 @@ impl Render for Workspace {
                             anchored()
                                 .anchor(Corner::TopLeft)
                                 .position(self.rename_position)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(view),
+                        )
+                        .with_priority(3),
+                    )
+                },
+            )
+            .when_some(
+                self.emoji_picker.map(|(proj_idx, pos)| (pos, self.emoji_picker_view(proj_idx, cx))),
+                |root, (pos, view)| {
+                    root.child(
+                        deferred(
+                            anchored()
+                                .anchor(Corner::TopLeft)
+                                .position(pos)
                                 .snap_to_window_with_margin(px(8.))
                                 .child(view),
                         )

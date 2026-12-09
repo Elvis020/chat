@@ -435,6 +435,8 @@ pub struct Thread {
     pub created_at: Option<i64>,
     /// When a message was last sent or a turn last ended. Saved, like `created_at`.
     pub active_at: Option<i64>,
+    /// When the thread was pinned to the sidebar's Pinned section, in ms since the epoch.
+    pub pinned_at: Option<i64>,
     /// Its row in the database, once saved.
     pub stored: Option<i64>,
     /// Saved, but its blocks not read back yet: they're read when it's opened.
@@ -565,6 +567,7 @@ impl Thread {
             turn_waited_ms: 0,
             created_at: None,
             active_at: None,
+            pinned_at: None,
             stored: None,
             unloaded: false,
             saved: Vec::new(),
@@ -583,6 +586,10 @@ impl Thread {
             transcript_revision: Cell::new(0),
         }
     }
+    pub fn is_pinned(&self) -> bool {
+        self.pinned_at.is_some()
+    }
+
     /// Drop the derived context audit after any transcript or usage mutation.
     /// Persistence deliberately does not call this: saving consumes the cache.
     pub fn invalidate_context_audit(&self) {
@@ -2979,23 +2986,54 @@ pub fn count(old: &str, new: &str) -> (usize, usize) {
     })
 }
 
+/// Curated emojis auto-assigned to projects (and shared by all threads in a project).
+pub const PROJECT_EMOJIS: &[&str] = &[
+    "🚀", "⚡", "🔥", "✨", "🛠️", "📦",
+    "🧩", "🌿", "🔮", "🎯", "🧠", "🎨",
+    "🌊", "🦊", "🦉", "🐝", "🪐", "💎",
+    "🧭", "📌", "🔬", "⚙️", "🌈", "🍀",
+];
+
+/// Deterministic default emoji for a project based on its path (`None` for Chats).
+pub fn default_project_emoji(path: Option<&Path>) -> String {
+    let Some(path) = path else {
+        return "💬".to_string();
+    };
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    PROJECT_EMOJIS[(hash as usize) % PROJECT_EMOJIS.len()].to_string()
+}
+
 pub struct Project {
     pub name: String,
     /// `None` for regular chats, which aren't tied to a folder.
     pub path: Option<PathBuf>,
     /// Further folders the project spans, beside its main one.
     pub folders: Vec<PathBuf>,
+    /// Emoji shown on every thread belonging to this project.
+    pub emoji: String,
     pub threads: Vec<Thread>,
 }
 impl Project {
     pub fn chats() -> Self {
-        Self { name: "Chats".into(), path: None, folders: Vec::new(), threads: Vec::new() }
+        Self {
+            name: "Chats".into(),
+            path: None,
+            folders: Vec::new(),
+            emoji: default_project_emoji(None),
+            threads: Vec::new(),
+        }
     }
     pub fn open(entry: crate::settings::ProjectEntry) -> Self {
+        let emoji = entry.emoji.unwrap_or_else(|| default_project_emoji(Some(&entry.path)));
         Self {
             name: entry.name.unwrap_or_else(|| folder_name(&entry.path)),
             path: Some(entry.path),
             folders: entry.folders,
+            emoji,
             threads: Vec::new(),
         }
     }
@@ -3003,7 +3041,8 @@ impl Project {
     pub fn entry(&self) -> Option<crate::settings::ProjectEntry> {
         let path = self.path.clone()?;
         let name = (self.name != folder_name(&path)).then(|| self.name.clone());
-        Some(crate::settings::ProjectEntry { path, name, folders: self.folders.clone() })
+        let emoji = (self.emoji != default_project_emoji(Some(&path))).then(|| self.emoji.clone());
+        Some(crate::settings::ProjectEntry { path, name, folders: self.folders.clone(), emoji })
     }
     /// Every folder the project spans, the main one first.
     pub fn roots(&self) -> Vec<PathBuf> {

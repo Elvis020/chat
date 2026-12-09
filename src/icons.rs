@@ -63,13 +63,15 @@ pub enum Glyph {
     Gemini,
     /// Remote devices, on the rail.
     Smartphone,
+    /// System appearance mode.
+    Monitor,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 50] = [
+    pub const ALL: [Glyph; 51] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -120,6 +122,7 @@ impl Glyph {
         Self::OpenAi,
         Self::Gemini,
         Self::Smartphone,
+        Self::Monitor,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -173,6 +176,7 @@ impl Glyph {
             Self::OpenAi => "openai.svg",
             Self::Gemini => "gemini.svg",
             Self::Smartphone => "smartphone.svg",
+            Self::Monitor => "monitor.svg",
         }
     }
 }
@@ -270,6 +274,9 @@ fn svg(file: &str) -> Option<&'static str> {
         "columns-2.svg" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#,
         "smartphone.svg" => {
             r#"<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>"#
+        }
+        "monitor.svg" => {
+            r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
         }
         "rows-2.svg" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/>"#,
         "zap.svg" => {
