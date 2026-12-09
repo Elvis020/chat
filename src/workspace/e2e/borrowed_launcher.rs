@@ -48,7 +48,7 @@ fn borrowed_launcher_preserves_chat_until_pick(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn theme_picker_chord_previews_and_applies_light_and_dark_themes(cx: &mut TestAppContext) {
-    use crate::settings::{AppearanceMode, LightThemePreset, ThemePreset};
+    use crate::settings::{LightThemePreset, ThemePreset};
 
     let _one = E2E.lock().unwrap_or_else(|error| error.into_inner());
     let (project, config) = fixture();
@@ -91,12 +91,36 @@ fn theme_picker_chord_previews_and_applies_light_and_dark_themes(cx: &mut TestAp
     driver.keys("cmd-k cmd-t");
     driver.act(|s, cx| {
         s.launcher.selected = light_count + 1;
+        s.launcher.scroll.scroll_to_item(light_count + 1);
         cx.notify();
     });
+    driver.settle();
+    assert!(
+        f32::from(driver.read(|s| s.launcher.scroll.offset().y)) < 0.,
+        "selecting a theme below the fold scrolls the launcher list"
+    );
     driver.keys("enter");
     assert!(!driver.read(|s| s.launcher.open));
     assert!(driver.cx.update(|_, cx| cx.global::<crate::theme::Palette>().dark));
     assert_eq!(driver.read(|s| s.settings.theme_preset), ThemePreset::ALL[1]);
+
+    // Theme filter segregates Light and Dark themes.
+    driver.keys("cmd-k cmd-t");
+    assert_eq!(
+        driver.read(|s| s.launcher.theme_filter),
+        super::super::launcher::ThemeFilter::All
+    );
+    driver.act(|s, cx| s.set_theme_filter(super::super::launcher::ThemeFilter::Light, cx));
+    assert_eq!(
+        driver.read(|s| s.launcher.theme_filter),
+        super::super::launcher::ThemeFilter::Light
+    );
+    driver.act(|s, cx| s.set_theme_filter(super::super::launcher::ThemeFilter::Dark, cx));
+    assert_eq!(
+        driver.read(|s| s.launcher.theme_filter),
+        super::super::launcher::ThemeFilter::Dark
+    );
+    driver.keys("escape");
 
     let _ = std::fs::remove_dir_all(project.parent().expect("fixture parent"));
 }

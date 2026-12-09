@@ -1342,42 +1342,66 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::UndoCommit, cx))),
                 )
         });
-        // The branch and what changed on it, pinned over the commit message.
-        let summary = row()
+        // The branch and action icons on top, with change count and diff stats below.
+        let summary = col()
             .flex_shrink_0()
-            .h(px(30.))
             .px_3()
-            .gap_2()
+            .py(px(5.))
+            .gap(px(4.))
             .border_t_1()
             .border_color(rgb(colors.row_border))
-            .child(self.branch_switcher(colors, snapshot, cx))
-            .child(div().flex_1())
-            .when(!visible.is_empty(), |s| {
-                s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })))
-                    .child(stat(colors, adds, dels))
-            })
             .child(
-                div()
-                    .debug_selector(|| "show-history-summary".into())
-                    .flex_shrink_0()
+                row()
+                    .h(px(24.))
+                    .gap_2()
+                    .items_center()
                     .child(
-                        Button::new("show-history-summary")
-                            .icon(icon(Glyph::Graph).text_color(rgb(colors.muted)))
-                            .ghost()
-                            .small()
-                            .tooltip("Commit graph")
-                            .on_click(cx.listener({
-                                let root = snapshot.root.clone();
-                                move |s, _, _, cx| s.open_history(root.clone(), cx)
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.branch_switcher(colors, snapshot, cx)),
+                    )
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .debug_selector(|| "show-history-summary".into())
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("show-history-summary")
+                                            .icon(icon(Glyph::Graph).text_color(rgb(colors.muted)))
+                                            .ghost()
+                                            .small()
+                                            .tooltip("Commit graph")
+                                            .on_click(cx.listener({
+                                                let root = snapshot.root.clone();
+                                                move |s, _, _, cx| s.open_history(root.clone(), cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "stash-summary".into())
+                                    .flex_shrink_0()
+                                    .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx)),
+                            ),
                     ),
             )
-            .child(
-                div()
-                    .debug_selector(|| "stash-summary".into())
-                    .flex_shrink_0()
-                    .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx)),
-            );
+            .when(!visible.is_empty(), |s| {
+                s.child(
+                    row()
+                        .h(px(20.))
+                        .gap_2()
+                        .items_center()
+                        .child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })))
+                        .child(div().flex_1())
+                        .child(stat(colors, adds, dels)),
+                )
+            });
         page.child(summary).child(commit_box).children(footer)
     }
 

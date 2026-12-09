@@ -535,7 +535,7 @@ impl Workspace {
             .h(px(54.))
             .rounded(px(6.))
             .overflow_hidden()
-            .bg(rgb(preview.background))
+            .bg(preview.surface_bg())
             .border_1()
             .border_color(rgb(preview.border))
             .child(
@@ -1368,6 +1368,25 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn set_project_mcp_enabled(
+        &mut self,
+        mcp_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.current_project().path.clone() else {
+            return;
+        };
+        let before = self.settings.project_disabled_mcps.clone();
+        self.settings.set_mcp_enabled_for(&project, mcp_id, enabled);
+        if self.settings.save().is_err() {
+            self.settings.project_disabled_mcps = before;
+            return;
+        }
+        self.reconnect_idle_sessions(cx);
+        cx.notify();
+    }
+
     pub(super) fn allow_git_push_pr_on(&self) -> bool {
         self.settings.allow_git_push_pr == Some(true)
     }
@@ -1764,6 +1783,109 @@ impl Workspace {
             )
     }
 
+    fn project_mcp_section(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let current = self.current_project();
+        let project_path = current.path.as_deref();
+        let has_project = project_path.is_some();
+        let project_name = current.name.clone();
+        let mcp_enabled = self
+            .settings
+            .is_mcp_enabled_for(project_path, crate::revisit::SERVER_NAME);
+        let global_enabled = self.settings.revisit_ui_enabled() && self.revisit_status.available();
+        let active = has_project && mcp_enabled && global_enabled;
+
+        let status_badge = if !has_project {
+            ("No project", colors.hover, colors.muted)
+        } else if !self.settings.revisit_ui_enabled() {
+            ("Global off", colors.hover, colors.muted)
+        } else if mcp_enabled {
+            ("Enabled", colors.green_tint, colors.green)
+        } else {
+            ("Disabled", colors.amber_tint, colors.amber)
+        };
+
+        let subtitle = if has_project {
+            format!("Gate heavy MCP schemas for {project_name} without changing global defaults.")
+        } else {
+            "Select a project folder to configure per-project MCP servers.".to_string()
+        };
+
+        col()
+            .w(px(PAGE))
+            .rounded(px(12.))
+            .bg(rgb(colors.panel))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .px_4()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(if active { colors.green_tint } else { colors.hover }))
+                            .child(
+                                icon(IconName::Palette)
+                                    .size(px(15.))
+                                    .text_color(rgb(if active { colors.green } else { colors.muted })),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(14.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child("Revisit UI (revisit-ui)"),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(19.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(status_badge.1))
+                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(status_badge.2))
+                                            .child(status_badge.0),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        Switch::new("pref-project-mcp-revisit-ui")
+                            .checked(mcp_enabled)
+                            .disabled(!has_project)
+                            .on_click(cx.listener(|s, checked: &bool, _, cx| {
+                                s.set_project_mcp_enabled(
+                                    crate::revisit::SERVER_NAME,
+                                    *checked,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+    }
+
     fn agents_page(&self, colors: Palette, cx: &mut Context<Self>) -> Div {
         let can_remove = self.settings.agents.len() > 1;
         let list = col()
@@ -1901,6 +2023,8 @@ impl Workspace {
             .child(self.ztk_section(colors, cx))
             .child(card_section_header(colors, "Design references (Revisit UI)"))
             .child(self.revisit_section(colors, cx))
+            .child(card_section_header(colors, "Project MCP servers"))
+            .child(self.project_mcp_section(colors, cx))
             .child(card_section_header(colors, "Codebase index"))
             .child(self.codebase_index_section(colors, cx))
     }
@@ -2053,26 +2177,32 @@ impl Workspace {
                 move |s, weak, _| {
                     let current = s.settings.sound_for(kind);
                     let default_sound = kind.default_sound();
-                    NotificationSound::ALL
-                        .iter()
-                        .map(|&choice| {
-                            let weak = weak.clone();
-                            let label = if choice == default_sound {
-                                format!("{} (Default)", choice.label())
-                            } else {
-                                choice.label().to_string()
-                            };
-                            MenuEntry::Item(
-                                Item::new(label)
-                                    .checked(current == choice)
-                                    .on_click(move |_, cx| {
-                                        let _ = weak.update(cx, |s, cx| {
-                                            s.set_notification_sound(kind, choice, cx)
-                                        });
-                                    }),
-                            )
-                        })
-                        .collect()
+                    let make_item = |choice: NotificationSound| {
+                        let weak = weak.clone();
+                        let label = if choice == default_sound {
+                            format!("{} (Default)", choice.label())
+                        } else {
+                            choice.label().to_string()
+                        };
+                        MenuEntry::Item(
+                            Item::new(label)
+                                .checked(current == choice)
+                                .on_click(move |_, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.set_notification_sound(kind, choice, cx)
+                                    });
+                                }),
+                        )
+                    };
+                    let mut entries = Vec::with_capacity(NotificationSound::ALL.len() + 4);
+                    entries.push(make_item(NotificationSound::None));
+                    entries.push(MenuEntry::Separator);
+                    entries.push(MenuEntry::Label("Studio".into()));
+                    entries.extend(NotificationSound::STUDIO.into_iter().map(&make_item));
+                    entries.push(MenuEntry::Separator);
+                    entries.push(MenuEntry::Label("macOS".into()));
+                    entries.extend(NotificationSound::SYSTEM.into_iter().map(&make_item));
+                    entries
                 },
                 cx,
             )
@@ -2168,6 +2298,38 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn shooting_stars_on(&self) -> bool {
+        self.settings.shooting_stars == Some(true)
+    }
+
+    pub(super) fn set_shooting_stars(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.shooting_stars = on.then_some(true);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    pub(super) fn auto_approve_read_only_on(&self) -> bool {
+        self.settings.auto_approve_read_only_enabled()
+    }
+
+    pub(super) fn set_auto_approve_read_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.auto_approve_read_only = (!on).then_some(false);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn auto_approve_read_only_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        row().child(
+            Switch::new("auto-approve-read-only")
+                .checked(self.auto_approve_read_only_on())
+                .on_click(move |on, _, cx| {
+                    let on = *on;
+                    let _ = this.update(cx, |s, cx| s.set_auto_approve_read_only(on, cx));
+                }),
+        )
+    }
+
     pub(super) fn auto_handoff_on(&self) -> bool {
         self.settings.auto_handoff_enabled()
     }
@@ -2242,6 +2404,22 @@ impl Workspace {
             let on = *on;
             let _ = this.update(cx, |s, cx| s.set_snow(on, cx));
         }))
+    }
+
+    pub(super) fn toggle_shooting_stars(&mut self, cx: &mut Context<Self>) {
+        self.set_shooting_stars(!self.shooting_stars_on(), cx);
+    }
+
+    fn shooting_stars_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.weak_entity();
+        row().child(
+            Switch::new("shooting-stars")
+                .checked(self.shooting_stars_on())
+                .on_click(move |on, _, cx| {
+                    let on = *on;
+                    let _ = this.update(cx, |s, cx| s.set_shooting_stars(on, cx));
+                }),
+        )
     }
 
     fn set_follow_up_mode(&mut self, mode: FollowUpMode, cx: &mut Context<Self>) {
@@ -2461,6 +2639,13 @@ impl Workspace {
             ),
             row(
                 Appearance,
+                "Theme",
+                "Shooting stars",
+                "Twinkling starfield and occasional shooting stars across the chat pane.",
+                self.shooting_stars_switch(cx).into_any_element(),
+            ),
+            row(
+                Appearance,
                 "Fonts",
                 "Interface font",
                 "Everything outside code: the transcript, menus, tabs and panels.",
@@ -2552,6 +2737,13 @@ impl Workspace {
                 "Play sounds on active thread",
                 "Still play the category sound when the thread is open in front of you, while suppressing duplicate banners and toasts.",
                 self.sound_when_focused_switch(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Permissions",
+                "Auto-approve read-only tools",
+                "Automatically allow non-mutating file reads and searches without prompting. Edits and shell commands still ask unless you enable Allow all for a thread.",
+                self.auto_approve_read_only_switch(cx).into_any_element(),
             ),
             row(
                 Chat,

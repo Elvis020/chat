@@ -39,9 +39,18 @@ pub fn default_fonts(cx: &App) -> (&'static str, &'static str) {
     pair
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BgGradient {
+    pub angle: f32,
+    pub from: u32,
+    pub to: u32,
+}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
+    /// Optional subtle background gradient for atmospheric themes.
+    pub gradient: Option<BgGradient>,
     /// Plain code, in One Dark's or One Light's foreground.
     pub code: u32,
     pub background: u32,
@@ -92,6 +101,7 @@ impl Palette {
         match preset {
             ThemePreset::DraculaSoft => Self {
                 dark: true,
+                gradient: None,
                 code: 0xf8f8f2,
                 background: 0x282a36,
                 chrome: 0x31333f,
@@ -127,6 +137,7 @@ impl Palette {
             },
             ThemePreset::Ink => Self {
                 dark: true,
+                gradient: None,
                 code: 0xe6e4dc,
                 background: 0x1b201e,
                 chrome: 0x212725,
@@ -162,6 +173,7 @@ impl Palette {
             },
             ThemePreset::CatppuccinMocha => Self {
                 dark: true,
+                gradient: None,
                 code: 0xcdd6f4,
                 background: 0x1e1e2e,
                 chrome: 0x181825,
@@ -197,6 +209,7 @@ impl Palette {
             },
             ThemePreset::TokyoNight => Self {
                 dark: true,
+                gradient: None,
                 code: 0xc0caf5,
                 background: 0x1a1b26,
                 chrome: 0x16161e,
@@ -232,6 +245,7 @@ impl Palette {
             },
             ThemePreset::GruvboxDark => Self {
                 dark: true,
+                gradient: None,
                 code: 0xebdbb2,
                 background: 0x282828,
                 chrome: 0x1d2021,
@@ -267,6 +281,7 @@ impl Palette {
             },
             ThemePreset::RosePine => Self {
                 dark: true,
+                gradient: None,
                 code: 0xe0def4,
                 background: 0x191724,
                 chrome: 0x1f1d2e,
@@ -302,6 +317,7 @@ impl Palette {
             },
             ThemePreset::FlexokiDark => Self {
                 dark: true,
+                gradient: None,
                 code: 0xcecdc3,
                 background: 0x100f0f,
                 chrome: 0x1c1b1a,
@@ -337,6 +353,7 @@ impl Palette {
             },
             ThemePreset::OneDark => Self {
                 dark: true,
+                gradient: None,
                 code: 0xabb2bf,
                 background: 0x24272d,
                 chrome: 0x2b2e35,
@@ -372,6 +389,7 @@ impl Palette {
             },
             ThemePreset::Midnight => Self {
                 dark: true,
+                gradient: None,
                 code: 0xd9e2f2,
                 background: 0x1c1c1c,
                 chrome: 0x151515,
@@ -405,6 +423,238 @@ impl Palette {
                     0xa5b4fc,
                 ],
             },
+            ThemePreset::Nord => Self {
+                dark: true,
+                gradient: None,
+                code: 0xd8dee9,
+                background: 0x2e3440,
+                chrome: 0x242933,
+                panel: 0x3b4252,
+                border: 0x4c566a,
+                row_border: 0x434c5e,
+                text: 0xeceff4,
+                muted: 0xa5b1c2,
+                quiet: 0x7b88a1,
+                blue: 0x88c0d0,
+                green: 0xa3be8c,
+                amber: 0xebcb8b,
+                orange: 0xd08770,
+                red: 0xbf616a,
+                selected: 0x434c5e,
+                hover: 0x373e4d,
+                primary_text: 0x2e3440,
+                blue_tint: 0x2c3c47,
+                green_tint: 0x2f3c33,
+                amber_tint: 0x423c2f,
+                red_tint: 0x432f34,
+                popover: 0x3b4252,
+                scrim: 0x00000066,
+                popover_hover: 0x434c5e,
+                popover_border: 0x4c566a,
+                fill_blue: 0x88c0d0,
+                fill_amber: 0xebcb8b,
+                fill_red: 0xbf616a,
+                lanes: [
+                    0x88c0d0, 0x81a1c1, 0xa3be8c, 0xebcb8b, 0xd08770, 0xb48ead, 0xbf616a,
+                    0x8fbcbb,
+                ],
+            },
+            ThemePreset::Kanagawa => Self {
+                dark: true,
+                gradient: None,
+                code: 0xdcd7ba,
+                background: 0x1f1f28,
+                chrome: 0x16161d,
+                panel: 0x2a2a37,
+                border: 0x3e3e52,
+                row_border: 0x2d2d3a,
+                text: 0xdcd7ba,
+                muted: 0x9e9b89,
+                quiet: 0x727169,
+                blue: 0x7e9cd8,
+                green: 0x98bb6c,
+                amber: 0xdca561,
+                orange: 0xffa066,
+                red: 0xe46876,
+                selected: 0x2d4f67,
+                hover: 0x2a2a37,
+                primary_text: 0x16161d,
+                blue_tint: 0x243045,
+                green_tint: 0x283628,
+                amber_tint: 0x3b3224,
+                red_tint: 0x3d242a,
+                popover: 0x2a2a37,
+                scrim: 0x00000073,
+                popover_hover: 0x363646,
+                popover_border: 0x46465c,
+                fill_blue: 0x7e9cd8,
+                fill_amber: 0xdca561,
+                fill_red: 0xe46876,
+                lanes: [
+                    0x7e9cd8, 0x957fb8, 0x98bb6c, 0xdca561, 0xffa066, 0x7aa89f, 0xe46876,
+                    0x7fb4ca,
+                ],
+            },
+            ThemePreset::Aurora => Self {
+                dark: true,
+                gradient: Some(BgGradient {
+                    angle: 145.,
+                    from: 0x0c1724,
+                    to: 0x142c2e,
+                }),
+                code: 0xd7efe9,
+                background: 0x102129,
+                chrome: 0x0a141c,
+                panel: 0x152a33,
+                border: 0x24424c,
+                row_border: 0x1c353e,
+                text: 0xe2f5f0,
+                muted: 0x8fb3ad,
+                quiet: 0x5c807b,
+                blue: 0x5eead4,
+                green: 0x6ee7b7,
+                amber: 0xfcd34d,
+                orange: 0xfdba74,
+                red: 0xfca5a5,
+                selected: 0x1b3c44,
+                hover: 0x173139,
+                primary_text: 0x0a141c,
+                blue_tint: 0x17363c,
+                green_tint: 0x183830,
+                amber_tint: 0x363320,
+                red_tint: 0x3a2429,
+                popover: 0x152a33,
+                scrim: 0x00000073,
+                popover_hover: 0x1e3944,
+                popover_border: 0x2b4e59,
+                fill_blue: 0x5eead4,
+                fill_amber: 0xfcd34d,
+                fill_red: 0xfca5a5,
+                lanes: [
+                    0x5eead4, 0x7dd3fc, 0x6ee7b7, 0xfcd34d, 0xa7f3d0, 0x38bdf8, 0xfca5a5,
+                    0x99f6e4,
+                ],
+            },
+            ThemePreset::Dusk => Self {
+                dark: true,
+                gradient: Some(BgGradient {
+                    angle: 155.,
+                    from: 0x16132b,
+                    to: 0x281833,
+                }),
+                code: 0xe9e4f5,
+                background: 0x1e152f,
+                chrome: 0x130f22,
+                panel: 0x261d3a,
+                border: 0x3d3057,
+                row_border: 0x2f2445,
+                text: 0xf0ebf8,
+                muted: 0xa698c2,
+                quiet: 0x746591,
+                blue: 0xc4b5fd,
+                green: 0x86efac,
+                amber: 0xfde047,
+                orange: 0xfdba74,
+                red: 0xf472b6,
+                selected: 0x34264f,
+                hover: 0x2c2044,
+                primary_text: 0x130f22,
+                blue_tint: 0x2d244a,
+                green_tint: 0x203532,
+                amber_tint: 0x3a3222,
+                red_tint: 0x3f2238,
+                popover: 0x271e3b,
+                scrim: 0x00000073,
+                popover_hover: 0x34284e,
+                popover_border: 0x473866,
+                fill_blue: 0xc4b5fd,
+                fill_amber: 0xfde047,
+                fill_red: 0xf472b6,
+                lanes: [
+                    0xc4b5fd, 0xf472b6, 0x93c5fd, 0xfdba74, 0x86efac, 0xe879f9, 0xfde047,
+                    0xa5b4fc,
+                ],
+            },
+            ThemePreset::Cosmos => Self {
+                dark: true,
+                gradient: Some(BgGradient {
+                    angle: 165.,
+                    from: 0x0a0d17,
+                    to: 0x161f38,
+                }),
+                code: 0xdce7f9,
+                background: 0x101627,
+                chrome: 0x090c14,
+                panel: 0x161e34,
+                border: 0x283556,
+                row_border: 0x1e2842,
+                text: 0xe6eefc,
+                muted: 0x90a3c7,
+                quiet: 0x5d7094,
+                blue: 0x93c5fd,
+                green: 0x6ee7b7,
+                amber: 0xfde68a,
+                orange: 0xfdba74,
+                red: 0xfca5a5,
+                selected: 0x222f4f,
+                hover: 0x1b2640,
+                primary_text: 0x090c14,
+                blue_tint: 0x1c2c4d,
+                green_tint: 0x183333,
+                amber_tint: 0x363222,
+                red_tint: 0x3a232b,
+                popover: 0x161e34,
+                scrim: 0x0000007a,
+                popover_hover: 0x202c4a,
+                popover_border: 0x304068,
+                fill_blue: 0x93c5fd,
+                fill_amber: 0xfde68a,
+                fill_red: 0xfca5a5,
+                lanes: [
+                    0x93c5fd, 0xfde68a, 0xc4b5fd, 0x6ee7b7, 0x7dd3fc, 0xf9a8d4, 0xfdba74,
+                    0xa5b4fc,
+                ],
+            },
+            ThemePreset::Ember => Self {
+                dark: true,
+                gradient: Some(BgGradient {
+                    angle: 150.,
+                    from: 0x191313,
+                    to: 0x291916,
+                }),
+                code: 0xf2e4dc,
+                background: 0x211614,
+                chrome: 0x140f0f,
+                panel: 0x2b1e1b,
+                border: 0x45312c,
+                row_border: 0x352521,
+                text: 0xf5eae4,
+                muted: 0xb59c94,
+                quiet: 0x826c65,
+                blue: 0xfb923c,
+                green: 0xa3e635,
+                amber: 0xfbbf24,
+                orange: 0xf97316,
+                red: 0xf87171,
+                selected: 0x3d2924,
+                hover: 0x33221e,
+                primary_text: 0x140f0f,
+                blue_tint: 0x3b271d,
+                green_tint: 0x2c341d,
+                amber_tint: 0x3d311c,
+                red_tint: 0x402222,
+                popover: 0x2b1e1b,
+                scrim: 0x00000073,
+                popover_hover: 0x392723,
+                popover_border: 0x523933,
+                fill_blue: 0xfb923c,
+                fill_amber: 0xfbbf24,
+                fill_red: 0xf87171,
+                lanes: [
+                    0xfb923c, 0xfbbf24, 0xf87171, 0xfdba74, 0xa3e635, 0xfca5a5, 0xe879f9,
+                    0xfde047,
+                ],
+            },
         }
     }
 
@@ -412,6 +662,7 @@ impl Palette {
         match preset {
             LightThemePreset::CrispLight => Self {
                 dark: false,
+                gradient: None,
                 code: 0x383a42,
                 background: 0xfcfcfc,
                 chrome: 0xf3f3f4,
@@ -447,6 +698,7 @@ impl Palette {
             },
             LightThemePreset::Paper => Self {
                 dark: false,
+                gradient: None,
                 code: 0x2b302d,
                 background: 0xf0eee8,
                 chrome: 0xe6e3dc,
@@ -482,6 +734,7 @@ impl Palette {
             },
             LightThemePreset::CatppuccinLatte => Self {
                 dark: false,
+                gradient: None,
                 code: 0x4c4f69,
                 background: 0xeff1f5,
                 chrome: 0xe6e9ef,
@@ -517,6 +770,7 @@ impl Palette {
             },
             LightThemePreset::GruvboxLight => Self {
                 dark: false,
+                gradient: None,
                 code: 0x3c3836,
                 background: 0xfbf1c7,
                 chrome: 0xf2e5bc,
@@ -552,6 +806,7 @@ impl Palette {
             },
             LightThemePreset::TokyoNightDay => Self {
                 dark: false,
+                gradient: None,
                 code: 0x3760bf,
                 background: 0xe6e7ed,
                 chrome: 0xd8d9e0,
@@ -587,6 +842,7 @@ impl Palette {
             },
             LightThemePreset::RosePineDawn => Self {
                 dark: false,
+                gradient: None,
                 code: 0x575279,
                 background: 0xfaf4ed,
                 chrome: 0xf2e9e1,
@@ -622,6 +878,7 @@ impl Palette {
             },
             LightThemePreset::FlexokiLight => Self {
                 dark: false,
+                gradient: None,
                 code: 0x100f0f,
                 background: 0xfffcf0,
                 chrome: 0xf2f0e5,
@@ -657,6 +914,7 @@ impl Palette {
             },
             LightThemePreset::OneLight => Self {
                 dark: false,
+                gradient: None,
                 code: 0x383a42,
                 background: 0xfafafa,
                 chrome: 0xeaeaeb,
@@ -690,6 +948,162 @@ impl Palette {
                     0x5c6bc0,
                 ],
             },
+            LightThemePreset::NordLight => Self {
+                dark: false,
+                gradient: None,
+                code: 0x2e3440,
+                background: 0xeceff4,
+                chrome: 0xe0e5ee,
+                panel: 0xe5e9f0,
+                border: 0xcbd2df,
+                row_border: 0xd8dee9,
+                text: 0x2e3440,
+                muted: 0x5c6678,
+                quiet: 0x8691a6,
+                blue: 0x5e81ac,
+                green: 0x4c7a56,
+                amber: 0xa67428,
+                orange: 0xb85d3b,
+                red: 0xbf616a,
+                selected: 0xd8e0ec,
+                hover: 0xe2e6ee,
+                primary_text: 0xffffff,
+                blue_tint: 0xdde6f2,
+                green_tint: 0xddeae0,
+                amber_tint: 0xf4ebd9,
+                red_tint: 0xf3dfe1,
+                popover: 0xe7ebf2,
+                scrim: 0x00000021,
+                popover_hover: 0xd8dee9,
+                popover_border: 0xc2cad8,
+                fill_blue: 0x81a1c1,
+                fill_amber: 0xd4a45a,
+                fill_red: 0xd07a82,
+                lanes: [
+                    0x5e81ac, 0x88a1c4, 0x4c7a56, 0xa67428, 0xb85d3b, 0x8f6b94, 0xbf616a,
+                    0x4f8a8b,
+                ],
+            },
+            LightThemePreset::MorningMist => Self {
+                dark: false,
+                gradient: Some(BgGradient {
+                    angle: 155.,
+                    from: 0xf5f9fe,
+                    to: 0xe5eef9,
+                }),
+                code: 0x1e293b,
+                background: 0xeef4fb,
+                chrome: 0xe2eaf5,
+                panel: 0xe8f0fa,
+                border: 0xc9d7ea,
+                row_border: 0xd8e3f2,
+                text: 0x1e293b,
+                muted: 0x586982,
+                quiet: 0x8496af,
+                blue: 0x2563eb,
+                green: 0x15803d,
+                amber: 0xb45309,
+                orange: 0xc2410c,
+                red: 0xdc2626,
+                selected: 0xd7e4f7,
+                hover: 0xe2ecf9,
+                primary_text: 0xffffff,
+                blue_tint: 0xdbeafe,
+                green_tint: 0xdcfce7,
+                amber_tint: 0xfef3c7,
+                red_tint: 0xfee2e2,
+                popover: 0xeff5fc,
+                scrim: 0x00000020,
+                popover_hover: 0xdce7f5,
+                popover_border: 0xc0d0e6,
+                fill_blue: 0x60a5fa,
+                fill_amber: 0xf59e0b,
+                fill_red: 0xf87171,
+                lanes: [
+                    0x2563eb, 0x7c3aed, 0x0d9488, 0xd97706, 0xe11d48, 0x0284c7, 0x4f46e5,
+                    0x15803d,
+                ],
+            },
+            LightThemePreset::Apricot => Self {
+                dark: false,
+                gradient: Some(BgGradient {
+                    angle: 145.,
+                    from: 0xfef9f4,
+                    to: 0xf8eae0,
+                }),
+                code: 0x3b2820,
+                background: 0xfbf2ea,
+                chrome: 0xf3e5da,
+                panel: 0xf7ece3,
+                border: 0xe2ccbc,
+                row_border: 0xecd9cb,
+                text: 0x36241c,
+                muted: 0x785c4f,
+                quiet: 0xa38577,
+                blue: 0xc2410c,
+                green: 0x3f7a43,
+                amber: 0xb45309,
+                orange: 0xea580c,
+                red: 0xbe123c,
+                selected: 0xefdcd0,
+                hover: 0xf5e5d9,
+                primary_text: 0xffffff,
+                blue_tint: 0xfde8dc,
+                green_tint: 0xe4efe2,
+                amber_tint: 0xfcefd4,
+                red_tint: 0xfbe2e7,
+                popover: 0xfaf0e8,
+                scrim: 0x00000020,
+                popover_hover: 0xefe0d4,
+                popover_border: 0xdac2b0,
+                fill_blue: 0xea7a47,
+                fill_amber: 0xe69c35,
+                fill_red: 0xe15c77,
+                lanes: [
+                    0xc2410c, 0xd97706, 0x3f7a43, 0xbe123c, 0x9333ea, 0x0f766e, 0xea580c,
+                    0x2563eb,
+                ],
+            },
+            LightThemePreset::Matcha => Self {
+                dark: false,
+                gradient: Some(BgGradient {
+                    angle: 150.,
+                    from: 0xf7faf5,
+                    to: 0xe6f2e4,
+                }),
+                code: 0x203024,
+                background: 0xeff6ec,
+                chrome: 0xe2ede0,
+                panel: 0xe8f2e5,
+                border: 0xc5dac2,
+                row_border: 0xd5e5d2,
+                text: 0x1e2e22,
+                muted: 0x556b59,
+                quiet: 0x829986,
+                blue: 0x2f7d4c,
+                green: 0x2f7d4c,
+                amber: 0xa16207,
+                orange: 0xc2410c,
+                red: 0xb91c1c,
+                selected: 0xd6e8d3,
+                hover: 0xe2efe0,
+                primary_text: 0xffffff,
+                blue_tint: 0xdaf0df,
+                green_tint: 0xdaf0df,
+                amber_tint: 0xf8efd4,
+                red_tint: 0xf9e2e2,
+                popover: 0xf1f7ef,
+                scrim: 0x00000020,
+                popover_hover: 0xdbe9d8,
+                popover_border: 0xbcd3b9,
+                fill_blue: 0x59a674,
+                fill_amber: 0xd99b26,
+                fill_red: 0xdf6464,
+                lanes: [
+                    0x2f7d4c, 0x0d9488, 0x65a30d, 0xa16207, 0x2563eb, 0xc2410c, 0x7c3aed,
+                    0x059669,
+                ],
+            },
         }
     }
 
@@ -702,6 +1116,19 @@ impl Palette {
     }
     pub fn lane(&self, i: usize) -> u32 {
         self.lanes[i % self.lanes.len()]
+    }
+
+    /// Background brush for main surfaces: a linear gradient when the theme
+    /// defines one, otherwise the solid `background` color.
+    pub fn surface_bg(&self) -> Background {
+        match self.gradient {
+            Some(g) => linear_gradient(
+                g.angle,
+                linear_color_stop(rgb(g.from), 0.),
+                linear_color_stop(rgb(g.to), 1.),
+            ),
+            None => rgb(self.background).into(),
+        }
     }
 }
 
@@ -864,6 +1291,19 @@ mod tests {
         assert_eq!(one_dark.background, 0x24272d);
         assert_eq!(midnight.background, 0x1c1c1c);
         assert_ne!(dracula.blue, one_dark.blue);
+
+        assert!(Palette::dark(ThemePreset::Nord).gradient.is_none());
+        assert!(Palette::dark(ThemePreset::Kanagawa).gradient.is_none());
+        for preset in [
+            ThemePreset::Aurora,
+            ThemePreset::Dusk,
+            ThemePreset::Cosmos,
+            ThemePreset::Ember,
+        ] {
+            let p = Palette::dark(preset);
+            assert!(p.dark);
+            assert!(p.gradient.is_some());
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -887,6 +1327,17 @@ mod tests {
         assert_eq!(flexoki.background, 0xfffcf0);
         assert_eq!(one.background, 0xfafafa);
         assert_ne!(crisp.background, paper.background);
+
+        assert!(Palette::light(LightThemePreset::NordLight).gradient.is_none());
+        for preset in [
+            LightThemePreset::MorningMist,
+            LightThemePreset::Apricot,
+            LightThemePreset::Matcha,
+        ] {
+            let p = Palette::light(preset);
+            assert!(!p.dark);
+            assert!(p.gradient.is_some());
+        }
     }
 
     #[::core::prelude::v1::test]

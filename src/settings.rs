@@ -80,12 +80,18 @@ pub enum ThemePreset {
     FlexokiDark,
     OneDark,
     Midnight,
+    Nord,
+    Kanagawa,
+    Aurora,
+    Dusk,
+    Cosmos,
+    Ember,
 }
 
 impl gpui::Global for ThemePreset {}
 
 impl ThemePreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 15] = [
         Self::DraculaSoft,
         Self::Ink,
         Self::CatppuccinMocha,
@@ -95,6 +101,12 @@ impl ThemePreset {
         Self::FlexokiDark,
         Self::OneDark,
         Self::Midnight,
+        Self::Nord,
+        Self::Kanagawa,
+        Self::Aurora,
+        Self::Dusk,
+        Self::Cosmos,
+        Self::Ember,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -108,6 +120,12 @@ impl ThemePreset {
             Self::FlexokiDark => "Flexoki Dark",
             Self::OneDark => "One Dark",
             Self::Midnight => "Midnight",
+            Self::Nord => "Nord",
+            Self::Kanagawa => "Kanagawa",
+            Self::Aurora => "Aurora",
+            Self::Dusk => "Dusk",
+            Self::Cosmos => "Cosmos",
+            Self::Ember => "Ember",
         }
     }
 
@@ -122,6 +140,12 @@ impl ThemePreset {
             Self::FlexokiDark => "Deep ink",
             Self::OneDark => "Classic slate",
             Self::Midnight => "Pure neutral",
+            Self::Nord => "Arctic frost",
+            Self::Kanagawa => "Sumi ink",
+            Self::Aurora => "Emerald gradient",
+            Self::Dusk => "Violet gradient",
+            Self::Cosmos => "Starlight gradient",
+            Self::Ember => "Warm gradient",
         }
     }
 }
@@ -140,10 +164,14 @@ pub enum LightThemePreset {
     RosePineDawn,
     FlexokiLight,
     OneLight,
+    NordLight,
+    MorningMist,
+    Apricot,
+    Matcha,
 }
 
 impl LightThemePreset {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::CrispLight,
         Self::Paper,
         Self::CatppuccinLatte,
@@ -152,6 +180,10 @@ impl LightThemePreset {
         Self::RosePineDawn,
         Self::FlexokiLight,
         Self::OneLight,
+        Self::NordLight,
+        Self::MorningMist,
+        Self::Apricot,
+        Self::Matcha,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -164,6 +196,10 @@ impl LightThemePreset {
             Self::RosePineDawn => "Rosé Pine Dawn",
             Self::FlexokiLight => "Flexoki Light",
             Self::OneLight => "One Light",
+            Self::NordLight => "Nord Light",
+            Self::MorningMist => "Morning Mist",
+            Self::Apricot => "Apricot",
+            Self::Matcha => "Matcha",
         }
     }
 
@@ -177,6 +213,10 @@ impl LightThemePreset {
             Self::RosePineDawn => "Rosy ivory",
             Self::FlexokiLight => "Book paper",
             Self::OneLight => "Classic light",
+            Self::NordLight => "Snowy slate",
+            Self::MorningMist => "Sky gradient",
+            Self::Apricot => "Warm gradient",
+            Self::Matcha => "Sage gradient",
         }
     }
 }
@@ -207,19 +247,28 @@ impl NotificationKind {
 
     pub const fn default_sound(self) -> NotificationSound {
         match self {
-            Self::Done => NotificationSound::Glass,
-            Self::Attention => NotificationSound::Ping,
-            Self::Error => NotificationSound::Basso,
+            Self::Done => NotificationSound::Bloom,
+            Self::Attention => NotificationSound::Pulse,
+            Self::Error => NotificationSound::Ember,
         }
     }
 }
 
-/// System audio cue played for a notification category (`None` mutes that category's audio).
+/// Audio cue played for a notification category (`None` mutes that category's audio).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationSound {
     None,
     #[default]
+    Bloom,
+    Chime,
+    Marimba,
+    Drop,
+    Chord,
+    Pulse,
+    Tap,
+    Ember,
+    Sonar,
     Glass,
     Ping,
     Basso,
@@ -235,8 +284,44 @@ pub enum NotificationSound {
 }
 
 impl NotificationSound {
-    pub const ALL: [Self; 13] = [
+    pub const STUDIO: [Self; 9] = [
+        Self::Bloom,
+        Self::Chime,
+        Self::Marimba,
+        Self::Drop,
+        Self::Chord,
+        Self::Pulse,
+        Self::Tap,
+        Self::Ember,
+        Self::Sonar,
+    ];
+
+    pub const SYSTEM: [Self; 12] = [
+        Self::Glass,
+        Self::Ping,
+        Self::Basso,
+        Self::Hero,
+        Self::Pop,
+        Self::Tink,
+        Self::Purr,
+        Self::Sosumi,
+        Self::Submarine,
+        Self::Bottle,
+        Self::Funk,
+        Self::Morse,
+    ];
+
+    pub const ALL: [Self; 22] = [
         Self::None,
+        Self::Bloom,
+        Self::Chime,
+        Self::Marimba,
+        Self::Drop,
+        Self::Chord,
+        Self::Pulse,
+        Self::Tap,
+        Self::Ember,
+        Self::Sonar,
         Self::Glass,
         Self::Ping,
         Self::Basso,
@@ -254,6 +339,15 @@ impl NotificationSound {
     pub const fn label(self) -> &'static str {
         match self {
             Self::None => "Muted",
+            Self::Bloom => "Bloom",
+            Self::Chime => "Chime",
+            Self::Marimba => "Marimba",
+            Self::Drop => "Drop",
+            Self::Chord => "Chord",
+            Self::Pulse => "Pulse",
+            Self::Tap => "Tap",
+            Self::Ember => "Ember",
+            Self::Sonar => "Sonar",
             Self::Glass => "Glass",
             Self::Ping => "Ping",
             Self::Basso => "Basso",
@@ -269,10 +363,25 @@ impl NotificationSound {
         }
     }
 
+    /// Embedded 48kHz stereo WAV audio for built-in studio chimes.
+    pub const fn embedded_wav(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Bloom => Some(include_bytes!("../assets/sounds/bloom.wav")),
+            Self::Chime => Some(include_bytes!("../assets/sounds/chime.wav")),
+            Self::Marimba => Some(include_bytes!("../assets/sounds/marimba.wav")),
+            Self::Drop => Some(include_bytes!("../assets/sounds/drop.wav")),
+            Self::Chord => Some(include_bytes!("../assets/sounds/chord.wav")),
+            Self::Pulse => Some(include_bytes!("../assets/sounds/pulse.wav")),
+            Self::Tap => Some(include_bytes!("../assets/sounds/tap.wav")),
+            Self::Ember => Some(include_bytes!("../assets/sounds/ember.wav")),
+            Self::Sonar => Some(include_bytes!("../assets/sounds/sonar.wav")),
+            _ => None,
+        }
+    }
+
     /// Name recognized by macOS `+[NSSound soundNamed:]` under `/System/Library/Sounds`.
     pub const fn system_name(self) -> Option<&'static str> {
         match self {
-            Self::None => None,
             Self::Glass => Some("Glass"),
             Self::Ping => Some("Ping"),
             Self::Basso => Some("Basso"),
@@ -285,6 +394,7 @@ impl NotificationSound {
             Self::Bottle => Some("Bottle"),
             Self::Funk => Some("Funk"),
             Self::Morse => Some("Morse"),
+            _ => None,
         }
     }
 }
@@ -504,6 +614,8 @@ pub struct Settings {
     pub missions: Option<bool>,
     /// Whether ambient snowfall is shown in the chat pane; unset means disabled.
     pub snow: Option<bool>,
+    /// Whether ambient shooting stars are shown in the chat pane; unset means disabled.
+    pub shooting_stars: Option<bool>,
     /// Whether an image's change shows before above after rather than beside it.
     pub image_diff_stacked: bool,
     /// Language servers beside or instead of the defaults, matched by name.
@@ -524,10 +636,14 @@ pub struct Settings {
     /// Evaluate projects locally with the native Rust codebase indexer and inject
     /// compact session guidance when `.codebase-indexer/docs/` exists; unset means enabled.
     pub codebase_indexer: Option<bool>,
+    /// Automatically approve non-mutating read-only tool requests (Read, Search, Think);
+    /// unset means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve_read_only: Option<bool>,
     /// Automatically hand off to a fresh thread with a compact digest when
     /// context usage reaches `auto_handoff_tokens` or 75% of the window; unset means enabled.
     pub auto_handoff: Option<bool>,
-    /// Token cap for the context kill switch / auto-handoff; unset means 250,000.
+    /// Token cap for the context kill switch / auto-handoff; unset means 200,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_handoff_tokens: Option<u64>,
     /// Optional override path to Revisit's `ui_mcp.py` script.
@@ -539,6 +655,11 @@ pub struct Settings {
     /// project and adding it again does not forget its choices.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_disabled_skills: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// MCP server IDs disabled for threads created in each project.
+    /// Keeping this map separate from `projects` means removing a project and
+    /// adding it again does not forget its choices.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_disabled_mcps: BTreeMap<PathBuf, Vec<String>>,
     /// The setting choices (id, value) last made for each agent, by agent
     /// name, so a thread handed to an agent opens on the model, effort, and
     /// mode the user last picked for it.
@@ -581,16 +702,19 @@ impl Default for Settings {
             commit_box_height: None,
             missions: None,
             snow: None,
+            shooting_stars: None,
             image_diff_stacked: false,
             language_servers: Vec::new(),
             ztk_compression: true,
             revisit_ui: false,
             allow_git_push_pr: None,
             codebase_indexer: None,
+            auto_approve_read_only: None,
             auto_handoff: None,
             auto_handoff_tokens: None,
             revisit_ui_script: None,
             project_disabled_skills: BTreeMap::new(),
+            project_disabled_mcps: BTreeMap::new(),
             agent_picks: BTreeMap::new(),
         }
     }
@@ -601,7 +725,7 @@ pub const COMMIT_BOX_MIN: f32 = 96.;
 /// Default token cap for the context kill switch and auto-handoff. Smaller
 /// windows still hand off at 75% of `window_size`, while 1.0M-window models
 /// use up to 750K tokens before compacting into a fresh thread.
-pub const DEFAULT_AUTO_HANDOFF_TOKENS: u64 = 750_000;
+pub const DEFAULT_AUTO_HANDOFF_TOKENS: u64 = 200_000;
 
 /// Where settings live; `CHAT_CONFIG_DIR` overrides it, for trying things out.
 pub fn dir() -> Option<PathBuf> {
@@ -687,6 +811,10 @@ impl Settings {
             .clamp(50_000, 1_000_000)
     }
 
+    pub fn auto_approve_read_only_enabled(&self) -> bool {
+        self.auto_approve_read_only.unwrap_or(true)
+    }
+
     /// Effective token threshold for `window_size`: the lesser of `token_cap`
     /// and 75% of `window_size` (or `token_cap` when `window_size == 0`).
     pub fn context_handoff_limit(token_cap: u64, window_size: u64) -> u64 {
@@ -694,6 +822,41 @@ impl Settings {
             token_cap.min((window_size.saturating_mul(3)) / 4).max(1)
         } else {
             token_cap.max(1)
+        }
+    }
+
+    /// Whether the Revisit UI MCP integration is enabled globally.
+    pub fn revisit_ui_enabled(&self) -> bool {
+        self.revisit_ui
+    }
+
+    /// Whether `mcp_id` is enabled for `project` (defaults to `true` when unset or no project).
+    pub fn is_mcp_enabled_for(&self, project: Option<&Path>, mcp_id: &str) -> bool {
+        let Some(project) = project else {
+            return true;
+        };
+        let key = canonical_path(project);
+        self.project_disabled_mcps
+            .get(&key)
+            .map_or(true, |mcps| !mcps.iter().any(|id| id == mcp_id))
+    }
+
+    /// Enable or disable an MCP server ID for threads in `project`.
+    pub fn set_mcp_enabled_for(&mut self, project: &Path, mcp_id: &str, enabled: bool) {
+        let project = canonical_path(project);
+        if enabled {
+            if let Some(mcps) = self.project_disabled_mcps.get_mut(&project) {
+                mcps.retain(|id| id != mcp_id);
+                if mcps.is_empty() {
+                    self.project_disabled_mcps.remove(&project);
+                }
+            }
+        } else {
+            let mcps = self.project_disabled_mcps.entry(project).or_default();
+            if !mcps.iter().any(|id| id == mcp_id) {
+                mcps.push(mcp_id.to_string());
+                mcps.sort();
+            }
         }
     }
 
@@ -1070,9 +1233,10 @@ mod tests {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.auto_handoff_enabled());
         assert_eq!(old.effective_auto_handoff_tokens(), DEFAULT_AUTO_HANDOFF_TOKENS);
-        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 1_048_576), 750_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 1_048_576), 200_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 258_000), 193_500);
         assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 200_000), 150_000);
-        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 0), 750_000);
+        assert_eq!(Settings::context_handoff_limit(DEFAULT_AUTO_HANDOFF_TOKENS, 0), 200_000);
         assert_eq!(Settings::context_handoff_limit(250_000, 1_000_000), 250_000);
 
         let disabled = Settings {
@@ -1123,7 +1287,7 @@ mod tests {
         assert!(!restored.notification_category_enabled(NotificationKind::Done));
         assert!(restored.notification_category_enabled(NotificationKind::Attention));
         assert!(restored.notification_category_enabled(NotificationKind::Error));
-        assert_eq!(restored.sound_for(NotificationKind::Done), NotificationSound::Glass);
+        assert_eq!(restored.sound_for(NotificationKind::Done), NotificationSound::Bloom);
         assert_eq!(restored.sound_for(NotificationKind::Attention), NotificationSound::Sosumi);
         assert_eq!(restored.sound_for(NotificationKind::Error), NotificationSound::None);
         assert!(!restored.sound_when_focused_enabled());
@@ -1134,5 +1298,40 @@ mod tests {
             assert!(!muted_master.notification_category_enabled(kind));
         }
         assert!(muted_master.category_flag(NotificationKind::Attention));
+    }
+
+    #[test]
+    fn project_mcp_gating_defaults_round_trips_and_skips_empty_serialization() {
+        let project_a = PathBuf::from("/project-a");
+        let project_b = PathBuf::from("/project-b");
+        let mut settings = Settings::default();
+
+        assert!(settings.is_mcp_enabled_for(None, "revisit-ui"));
+        assert!(settings.is_mcp_enabled_for(Some(&project_a), "revisit-ui"));
+
+        let empty_json = serde_json::to_string(&settings).unwrap();
+        assert!(!empty_json.contains("project_disabled_mcps"));
+
+        settings.set_mcp_enabled_for(&project_a, "revisit-ui", false);
+        settings.set_mcp_enabled_for(&project_a, "revisit-ui", false);
+        assert!(!settings.is_mcp_enabled_for(Some(&project_a), "revisit-ui"));
+        assert!(settings.is_mcp_enabled_for(Some(&project_b), "revisit-ui"));
+        assert!(settings.is_mcp_enabled_for(None, "revisit-ui"));
+        assert_eq!(
+            settings.project_disabled_mcps.get(&project_a),
+            Some(&vec!["revisit-ui".to_string()])
+        );
+
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!restored.is_mcp_enabled_for(Some(&project_a), "revisit-ui"));
+        assert!(restored.is_mcp_enabled_for(Some(&project_b), "revisit-ui"));
+
+        settings.set_mcp_enabled_for(&project_a, "revisit-ui", true);
+        assert!(settings.is_mcp_enabled_for(Some(&project_a), "revisit-ui"));
+        assert!(settings.project_disabled_mcps.is_empty());
+
+        let cleared_json = serde_json::to_string(&settings).unwrap();
+        assert!(!cleared_json.contains("project_disabled_mcps"));
     }
 }

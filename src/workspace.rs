@@ -28,6 +28,7 @@ mod self_update;
 mod side;
 mod skill_usage;
 mod snow;
+mod stars;
 mod symbols;
 mod lsp;
 mod servers;
@@ -120,6 +121,7 @@ actions!(
         LauncherPick,
         OpenPrototypes,
         ToggleSnow,
+        ToggleShootingStars,
         ToggleSplitPane,
         NewTerminalSession,
         NewWorktreeThread,
@@ -347,6 +349,8 @@ pub struct Workspace {
     expanded_projects: HashSet<usize>,
     /// Whether the sidebar's Pinned threads section is expanded.
     pinned_open: bool,
+    /// Active thread hygiene filter in the unified sidebar.
+    sidebar_filter: chrome::SidebarThreadFilter,
     /// Whether the sidebar's Projects section is expanded.
     projects_open: bool,
     /// Active open animation for the Projects section.
@@ -848,6 +852,7 @@ impl Workspace {
             side_width: px(300.),
             expanded_projects: HashSet::from([initial_project]),
             pinned_open: false,
+            sidebar_filter: chrome::SidebarThreadFilter::All,
             projects_open: true,
             projects_motion: None,
             projects_closing: None,
@@ -2485,6 +2490,11 @@ impl Workspace {
         let cwd = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
         let extra = self.projects[project].folders.clone();
         let roots = self.projects[project].roots();
+        let project_path = self.projects[project].path.as_deref();
+        let revisit_ui = self.settings.revisit_ui_enabled()
+            && self
+                .settings
+                .is_mcp_enabled_for(project_path, crate::revisit::SERVER_NAME);
         let t = &mut self.projects[project].threads[thread];
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
@@ -2504,7 +2514,7 @@ impl Workspace {
             tool,
             agent::LaunchOptions {
                 ztk_compression: self.settings.ztk_compression,
-                revisit_ui: self.settings.revisit_ui,
+                revisit_ui,
                 revisit_ui_script: self.settings.revisit_ui_script.clone(),
                 allow_git_push_pr: self.settings.allow_git_push_pr == Some(true),
                 codebase_indexer: self.settings.codebase_indexer_enabled(),
@@ -2886,29 +2896,60 @@ impl Workspace {
             })
             .detach();
         }
+        let auto_approve_read_only = self.settings.auto_approve_read_only_enabled();
         let was_busy = thread.state.busy();
+        let auto_answered = if let Event::Permission { id, tool, title, kind, answers } = &event {
+            let tool_kind = (*kind).or_else(|| thread.tool_kind(tool));
+            let should_auto = thread.allow_all_permissions
+                || (auto_approve_read_only
+                    && tool_kind.is_some_and(crate::agent::Kind::is_read_only));
+            if should_auto
+                && let Some(allow) = answers.iter().find(|a| a.allow)
+            {
+                let (perm_id, allow_id, allow_name) = (*id, allow.id.clone(), allow.name.clone());
+                thread.blocks.push(Block::Permission(crate::model::Permission {
+                    id: perm_id,
+                    title: title.clone(),
+                    answers: answers.clone(),
+                    chosen: Some(allow_name),
+                    tool: tool.clone(),
+                }));
+                thread.send(Command::Answer { id: perm_id, answer: Some(allow_id) });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if current && matches!(event, Event::Ask { .. }) {
             self.focus_ask = true;
         }
-        let asking = match &event {
-            Event::Permission { title, .. } => Some((
-                crate::settings::NotificationKind::Attention,
-                format!("Needs permission: {title}"),
-            )),
-            Event::Ask { message, questions, .. } => Some((
-                crate::settings::NotificationKind::Attention,
-                Some(message.as_str())
-                    .filter(|m| !m.trim().is_empty())
-                    .or_else(|| {
-                        questions
-                            .first()
-                            .and_then(|q| q.prompt.as_deref().or(q.title.as_deref()))
-                    })
-                    .map_or("Has a question for you".into(), |m| format!("Asks: {m}")),
-            )),
-            _ => None,
+        let asking = if auto_answered {
+            None
+        } else {
+            match &event {
+                Event::Permission { title, .. } => Some((
+                    crate::settings::NotificationKind::Attention,
+                    format!("Needs permission: {title}"),
+                )),
+                Event::Ask { message, questions, .. } => Some((
+                    crate::settings::NotificationKind::Attention,
+                    Some(message.as_str())
+                        .filter(|m| !m.trim().is_empty())
+                        .or_else(|| {
+                            questions
+                                .first()
+                                .and_then(|q| q.prompt.as_deref().or(q.title.as_deref()))
+                        })
+                        .map_or("Has a question for you".into(), |m| format!("Asks: {m}")),
+                )),
+                _ => None,
+            }
         };
-        thread.apply(event);
+        if !auto_answered {
+            thread.apply(event);
+        }
         // A turn that finishes out of sight waits to be read.
         let ended = was_busy && matches!(thread.state, ThreadState::Done | ThreadState::Failed);
         if ended && !seen {
@@ -3321,6 +3362,69 @@ impl Workspace {
         }
         cx.notify();
     }
+
+    /// Enable Allow all for the active thread and approve every pending permission card.
+    pub(super) fn allow_all_for_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread_mut() else {
+            return;
+        };
+        thread.allow_all_permissions = true;
+        let mut to_send = Vec::new();
+        for block in &mut thread.blocks {
+            if let Block::Permission(p) = block
+                && p.chosen.is_none()
+                && let Some(allow) = p.answers.iter().find(|a| a.allow)
+            {
+                p.chosen = Some(allow.name.clone());
+                to_send.push((p.id, allow.id.clone()));
+            }
+        }
+        for (id, answer_id) in to_send {
+            thread.send(Command::Answer { id, answer: Some(answer_id) });
+        }
+        thread.resume_from_wait();
+        let cleared = (!thread.awaiting_user()).then_some(thread.id);
+        if let Some(tid) = cleared {
+            self.clear_thread_attention(tid);
+        }
+        cx.notify();
+    }
+
+    /// Turn off Allow all for the active thread so future prompts ask again.
+    pub(super) fn disable_allow_all_for_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.current_thread_mut() {
+            thread.allow_all_permissions = false;
+            cx.notify();
+        }
+    }
+
+    /// Answer the earliest pending permission card via keyboard shortcut (`Enter`/`Y` or `N`/`Esc`).
+    fn answer_first_permission(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self
+            .current_thread()
+            .and_then(Thread::first_pending_permission)
+        else {
+            return;
+        };
+        let id = pending.id;
+        let choice = if allow {
+            pending
+                .answers
+                .iter()
+                .find(|a| a.allow)
+                .map(|a| (a.id.clone(), a.name.clone()))
+        } else {
+            pending
+                .answers
+                .iter()
+                .find(|a| !a.allow)
+                .map(|a| (a.id.clone(), a.name.clone()))
+        };
+        if allow && choice.is_none() {
+            return;
+        }
+        self.answer(id, choice, cx);
+    }
     /// Pick or unpick one choice of a question the agent asked.
     fn pick(&mut self, ask: u64, field: String, value: String, cx: &mut Context<Self>) {
         let Some(thread) = self.current_thread_mut() else { return };
@@ -3558,6 +3662,15 @@ impl Workspace {
         };
         // Command-Enter sends normally when no turn is running.
         let steer_now = steer_now && thread.state.busy();
+        // Pressing Enter on an empty composer while a permission card waits approves it.
+        if !steer_now
+            && text.is_empty()
+            && images.is_empty()
+            && thread.first_pending_permission().is_some()
+        {
+            self.answer_first_permission(true, cx);
+            return;
+        }
         // Nothing typed on a cut-off thread: pick it back up.
         let (title, shown, text) = if !steer_now && text.is_empty() && images.is_empty() && thread.interrupted() {
             (title, "Continue".to_string(), "Continue where you left off.".to_string())
@@ -4867,7 +4980,7 @@ impl Render for Workspace {
                 ui::col()
                     .size_full()
                     .min_w_0()
-                    .bg(rgb(colors.background))
+                    .bg(colors.surface_bg())
                     .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(colors.border))
@@ -4985,6 +5098,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &LauncherPick, w, cx| s.launcher_pick(None, w, cx)))
             .on_action(cx.listener(|s, _: &OpenPrototypes, w, cx| s.open_prototypes(w, cx)))
             .on_action(cx.listener(|s, _: &ToggleSnow, _, cx| s.toggle_snow(cx)))
+            .on_action(cx.listener(|s, _: &ToggleShootingStars, _, cx| s.toggle_shooting_stars(cx)))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::steer_now))
             .on_action(cx.listener(|s, _: &SaveQueuedEdit, window, cx| s.finish_queued_edit(true, window, cx)))
@@ -5081,6 +5195,34 @@ impl Render for Workspace {
                     window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
                     return;
                 }
+                // Quick keyboard approval while a permission card is waiting on the active thread.
+                if typing_here
+                    && s.popup.is_none()
+                    && !s.launcher.open
+                    && !s.prefs_open
+                    && !(m.platform || m.control || m.alt || m.function)
+                    && s.current_thread()
+                        .is_some_and(|t| t.first_pending_permission().is_some())
+                {
+                    match key {
+                        "enter" | "y" => {
+                            cx.stop_propagation();
+                            s.answer_first_permission(true, cx);
+                            return;
+                        }
+                        "n" => {
+                            cx.stop_propagation();
+                            s.answer_first_permission(false, cx);
+                            return;
+                        }
+                        "a" => {
+                            cx.stop_propagation();
+                            s.allow_all_for_thread(cx);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if typing_here
                     && !(m.platform || m.control || m.function)
                     && let Some(text) = e.keystroke.key_char.as_ref().filter(|t| !t.chars().any(char::is_control))
@@ -5125,6 +5267,11 @@ impl Render for Workspace {
                 } else if !s.selection.borrow().is_empty() {
                     s.selection.borrow_mut().clear();
                     cx.notify();
+                } else if s.popup.is_none()
+                    && s.current_thread()
+                        .is_some_and(|t| t.first_pending_permission().is_some())
+                {
+                    s.answer_first_permission(false, cx);
                 } else if s.popup.is_none() && s.current_thread().is_some_and(|t| t.state.busy()) {
                     s.stop(cx);
                 }

@@ -34,6 +34,70 @@ fn format_elapsed(ms: i64) -> String {
 /// Threads with nothing new for this long fade back in the list: three days.
 const STALE_THREAD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
+/// Token threshold at or above which a thread is considered heavy and gets a badge.
+const HEAVY_THREAD_TOKENS: u64 = 150_000;
+/// Context-window usage percentage at or above which a thread is considered heavy.
+const HEAVY_THREAD_PERCENT: u64 = 65;
+
+/// Unified sidebar thread hygiene filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SidebarThreadFilter {
+    #[default]
+    All,
+    Pinned,
+    Heavy,
+}
+
+impl SidebarThreadFilter {
+    const ALL: [Self; 3] = [Self::All, Self::Pinned, Self::Heavy];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pinned => "Pinned",
+            Self::Heavy => "Heavy",
+        }
+    }
+
+    fn glyph(self) -> Glyph {
+        match self {
+            Self::All => Glyph::Rows,
+            Self::Pinned => Glyph::Pin,
+            Self::Heavy => Glyph::Gauge,
+        }
+    }
+
+    pub(super) fn matches(self, t: &Thread) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pinned => t.pinned_at.is_some(),
+            Self::Heavy => is_heavy_thread(t),
+        }
+    }
+}
+
+/// Returns true when a thread's latest audit meets the heavy-context threshold.
+pub(super) fn is_heavy_thread(t: &Thread) -> bool {
+    t.latest_audit.as_ref().is_some_and(|audit| {
+        audit.used_tokens >= HEAVY_THREAD_TOKENS
+            || (audit.window_size > 0
+                && audit.used_tokens.saturating_mul(100)
+                    >= audit.window_size.saturating_mul(HEAVY_THREAD_PERCENT))
+    })
+}
+
+/// Formats a compact token badge (e.g. `240k`) when `used_tokens >= 150_000`.
+pub(super) fn format_token_badge(used_tokens: u64) -> Option<String> {
+    if used_tokens < HEAVY_THREAD_TOKENS {
+        return None;
+    }
+    if used_tokens >= 1_000_000 {
+        Some(format!("{:.1}M", used_tokens as f64 / 1_000_000.0))
+    } else {
+        Some(format!("{}k", (used_tokens + 500) / 1_000))
+    }
+}
+
 /// A compact relative age for the thread list, with stable boundaries so rows
 /// don't shift between wordy date formats as they age.
 pub(super) fn short_age(at_ms: i64, now_ms: i64) -> String {
@@ -1609,6 +1673,10 @@ impl Workspace {
             (proj_idx * 100_000) + ti + if in_pinned_section { 50_000_000 } else { 0 },
         )
             .into();
+        let token_badge = t
+            .latest_audit
+            .as_ref()
+            .and_then(|audit| format_token_badge(audit.used_tokens));
         let thread_row = row()
             .id(row_id)
             .group("thread-row")
@@ -1650,6 +1718,20 @@ impl Workspace {
                     .min_w_0()
                     .text_size(px(crate::theme::scaled_ui(13.))),
             )
+            .when_some(token_badge, |s, badge| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(Hsla::from(rgb(colors.border)).opacity(0.45))
+                        .text_size(px(crate::theme::scaled_ui(10.)))
+                        .line_height(px(13.))
+                        .text_color(rgb(colors.quiet))
+                        .child(badge),
+                )
+            })
             .child(
                 compact_icon_button(
                     colors,
@@ -1918,6 +2000,119 @@ impl Workspace {
             .child(footer)
     }
 
+    fn set_sidebar_filter(&mut self, filter: SidebarThreadFilter, cx: &mut Context<Self>) {
+        if self.sidebar_filter != filter {
+            self.sidebar_filter = filter;
+            cx.notify();
+        }
+    }
+
+    fn sidebar_filter_counts(&self) -> [usize; 3] {
+        let mut counts = [0usize; 3];
+        for proj_idx in self.visible_project_indices() {
+            for t in &self.projects[proj_idx].threads {
+                counts[0] += 1;
+                if t.pinned_at.is_some() {
+                    counts[1] += 1;
+                }
+                if is_heavy_thread(t) {
+                    counts[2] += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn render_sidebar_filter_pills(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = self.sidebar_filter_counts();
+        let track_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.35 } else { 0.45 });
+        let active_bg = if colors.dark { colors.selected } else { colors.panel };
+        let count_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.65 } else { 0.55 });
+
+        row()
+            .id("sidebar-thread-filters")
+            .debug_selector(|| "sidebar-thread-filters".into())
+            .flex_shrink_0()
+            .px(px(12.))
+            .pt(px(8.))
+            .pb(px(4.))
+            .items_center()
+            .child(
+                row()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded_full()
+                    .bg(track_bg)
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .items_center()
+                    .children(SidebarThreadFilter::ALL.iter().enumerate().map(|(i, &filter)| {
+                        let active = self.sidebar_filter == filter;
+                        let count = counts[i];
+                        let accent = match filter {
+                            SidebarThreadFilter::All => colors.blue,
+                            SidebarThreadFilter::Pinned => colors.amber,
+                            SidebarThreadFilter::Heavy => colors.amber,
+                        };
+                        let label = filter.label();
+                        let pill = row()
+                            .id(("sidebar-filter-pill", i))
+                            .debug_selector(move || format!("sidebar-filter-{}", label.to_lowercase()))
+                            .h(px(24.))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .when(active, |s| {
+                                s.px(px(8.))
+                                    .gap(px(5.))
+                                    .bg(rgb(active_bg))
+                                    .border_1()
+                                    .border_color(rgb(colors.row_border))
+                                    .child(
+                                        icon(filter.glyph())
+                                            .size(px(12.))
+                                            .text_color(rgb(accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        row()
+                                            .h(px(16.))
+                                            .min_w(px(16.))
+                                            .px(px(5.))
+                                            .rounded_full()
+                                            .bg(count_bg)
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(crate::theme::scaled_ui(10.)))
+                                            .line_height(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.muted))
+                                            .child(count.to_string()),
+                                    )
+                            })
+                            .when(!active, |s| {
+                                s.w(px(24.))
+                                    .cursor_pointer()
+                                    .text_color(rgb(colors.quiet))
+                                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(format!("{label} ({count})")).build(w, cx)
+                                    })
+                                    .child(icon(filter.glyph()).size(px(12.)))
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| s.set_sidebar_filter(filter, cx)));
+                        pill
+                    })),
+            )
+    }
+
     /// Expanded single-column sidebar inspired by Kubilay Sapayer's Project Panel UI:
     /// collapsible colored project folders with nested indented threads, plus a cross-project
     /// Recent section below and a unified Settings footer.
@@ -1943,6 +2138,9 @@ impl Workspace {
             let active_project = self.project == proj_idx;
             for (ti, t) in p.threads.iter().enumerate() {
                 let Some(pinned_at) = t.pinned_at else { continue };
+                if !self.sidebar_filter.matches(t) {
+                    continue;
+                }
                 if !q.is_empty() {
                     let content_hit = active_project && hits.and_then(|h| h.get(t.id)).is_some();
                     if !content_hit
@@ -1957,15 +2155,18 @@ impl Workspace {
         }
         pinned_threads.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let pinned_expanded = if !q.is_empty() {
+        let filter_active = self.sidebar_filter != SidebarThreadFilter::All;
+        let pinned_expanded = if !q.is_empty() || self.sidebar_filter == SidebarThreadFilter::Heavy {
             !pinned_threads.is_empty()
+        } else if self.sidebar_filter == SidebarThreadFilter::Pinned {
+            true
         } else {
             self.pinned_open
         };
 
-        let mut any_search_match = !q.is_empty() && !pinned_threads.is_empty();
+        let mut any_search_match = (!q.is_empty() || filter_active) && !pinned_threads.is_empty();
 
-        if q.is_empty() || !pinned_threads.is_empty() {
+        if (q.is_empty() && self.sidebar_filter != SidebarThreadFilter::Heavy) || !pinned_threads.is_empty() {
             pinned_section = pinned_section.child(
                 row()
                     .id("sidebar-pinned-header")
@@ -2026,12 +2227,12 @@ impl Workspace {
             }
         }
 
-        let projects_open = if !q.is_empty() {
+        let projects_open = if !q.is_empty() || filter_active {
             true
         } else {
             self.projects_open
         };
-        let projects_closing = q.is_empty() && !projects_open && self.projects_closing.is_some();
+        let projects_closing = q.is_empty() && !filter_active && !projects_open && self.projects_closing.is_some();
 
         let any_project_expanded = visible_projects
             .iter()
@@ -2144,7 +2345,7 @@ impl Workspace {
                 .filter(|&ti| {
                     let t = &p.threads[ti];
                     // Pinned threads appear exclusively in the Pinned section above.
-                    if t.is_pinned() {
+                    if t.is_pinned() || !self.sidebar_filter.matches(t) {
                         return false;
                     }
                     if q.is_empty() {
@@ -2156,17 +2357,19 @@ impl Workspace {
                 .collect();
 
             let project_name_matches = !q.is_empty() && !search::find(&p.name, &q).is_empty();
-            if !q.is_empty() && matching_threads.is_empty() && !project_name_matches {
+            if (filter_active && matching_threads.is_empty())
+                || (!q.is_empty() && matching_threads.is_empty() && !project_name_matches)
+            {
                 continue;
             }
             any_search_match = true;
 
-            let folder_open = if !q.is_empty() {
+            let folder_open = if !q.is_empty() || filter_active {
                 !matching_threads.is_empty()
             } else {
                 self.expanded_projects.contains(&proj_idx)
             };
-            let folder_closing = q.is_empty() && !folder_open && self.closing_projects.contains_key(&proj_idx);
+            let folder_closing = q.is_empty() && !filter_active && !folder_open && self.closing_projects.contains_key(&proj_idx);
             let render_nested = folder_open || folder_closing;
 
             let dash = self.drop_slot.filter(|_| cx.has_active_drag()).and_then(|(from, slot)| {
@@ -2179,9 +2382,6 @@ impl Workspace {
                 }
             });
 
-            let running = p.threads.iter().any(|t| t.state == ThreadState::Running);
-            let review = p.threads.iter().any(|t| t.state == ThreadState::Waiting);
-            let unread = p.threads.iter().filter(|t| t.unread).count();
             let title_label = if path_project { p.name.clone() } else { "Chats".to_string() };
             let tip = match &p.path {
                 Some(path) if p.folders.is_empty() => format!("{} · {}", p.name, tilde(path)),
@@ -2233,17 +2433,6 @@ impl Workspace {
                         .font_weight(if active_project { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                         .text_color(rgb(if active_project || folder_open { colors.text } else { colors.muted })),
                 )
-                .map(|s| {
-                    if running {
-                        s.child(working_dots(("project-live-dot", proj_idx), colors.blue))
-                    } else if review {
-                        s.child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(rgb(colors.blue)))
-                    } else if unread > 0 {
-                        s.child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(rgb(colors.green)))
-                    } else {
-                        s
-                    }
-                })
                 .child(
                     div()
                         .id(("project-new-thread", proj_idx))
@@ -2342,7 +2531,7 @@ impl Workspace {
                             .child("No threads yet"),
                     );
                 } else {
-                    let has_overflow = q.is_empty() && matching_threads.len() > INITIAL_PROJECT_THREADS;
+                    let has_overflow = q.is_empty() && !filter_active && matching_threads.len() > INITIAL_PROJECT_THREADS;
                     let show_all = !has_overflow || self.expanded_project_threads.contains(&proj_idx);
                     let more_closing = has_overflow
                         && !show_all
@@ -2577,6 +2766,15 @@ impl Workspace {
             );
         } else if !q.is_empty() && !any_search_match {
             projects_tree = projects_tree.child(div().px(px(14.)).py_2().text_color(rgb(colors.muted)).child("No matches"));
+        } else if self.sidebar_filter == SidebarThreadFilter::Heavy && !any_search_match {
+            projects_tree = projects_tree.child(
+                div()
+                    .px(px(14.))
+                    .py_2()
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.quiet))
+                    .child("No heavy threads"),
+            );
         }
 
         let projects_scroll_body = div()
@@ -2607,6 +2805,7 @@ impl Workspace {
 
         let sidebar_body = col()
             .size_full()
+            .child(self.render_sidebar_filter_pills(colors, cx))
             .child(pinned_section)
             .child(projects_header)
             .child(projects_scroll_body);
@@ -2622,7 +2821,7 @@ impl Workspace {
                     .size_full()
                     .id("unified-sidebar")
                     .debug_selector(|| "unified-sidebar".into())
-                    .bg(rgb(colors.background))
+                    .bg(colors.surface_bg())
                     .rounded(px(12.))
                     .border_1()
                     .border_color(Hsla::from(rgb(colors.border)).opacity(0.65))
@@ -2854,7 +3053,7 @@ impl Workspace {
             .debug_selector(move || format!("tabs-strip-{tab_count}"))
             .px_2()
             .gap_1()
-            .bg(rgb(colors.background))
+            .when(colors.gradient.is_none(), |s| s.bg(rgb(colors.background)))
             .border_b_1()
             .border_color(rgb(colors.row_border))
             .children(fixed_tabs)
@@ -3370,5 +3569,70 @@ mod thread_order_tests {
             partition_project_threads(&[0, 1, 2, 3, 4, 5, 6], Some(6), true),
             (vec![0, 1, 2, 3, 4, 5, 6], vec![])
         );
+    }
+
+    #[test]
+    fn sidebar_thread_filter_matches_all_pinned_and_heavy() {
+        use super::SidebarThreadFilter;
+        use crate::model::ContextAuditSnapshot;
+
+        let mut normal = Thread::new(1, 0);
+        normal.latest_audit = Some(ContextAuditSnapshot {
+            used_tokens: 40_000,
+            window_size: 200_000,
+            ..Default::default()
+        });
+
+        let mut pinned = Thread::new(2, 0);
+        pinned.pinned_at = Some(1_000);
+
+        let mut heavy_by_tokens = Thread::new(3, 0);
+        heavy_by_tokens.latest_audit = Some(ContextAuditSnapshot {
+            used_tokens: 150_000,
+            window_size: 0,
+            ..Default::default()
+        });
+
+        let mut heavy_by_ratio = Thread::new(4, 0);
+        heavy_by_ratio.latest_audit = Some(ContextAuditSnapshot {
+            used_tokens: 65_000,
+            window_size: 100_000,
+            ..Default::default()
+        });
+
+        let mut just_under_ratio = Thread::new(5, 0);
+        just_under_ratio.latest_audit = Some(ContextAuditSnapshot {
+            used_tokens: 64_999,
+            window_size: 100_000,
+            ..Default::default()
+        });
+
+        let no_audit = Thread::new(6, 0);
+
+        for t in [&normal, &pinned, &heavy_by_tokens, &heavy_by_ratio, &just_under_ratio, &no_audit] {
+            assert!(SidebarThreadFilter::All.matches(t));
+        }
+
+        assert!(!SidebarThreadFilter::Pinned.matches(&normal));
+        assert!(SidebarThreadFilter::Pinned.matches(&pinned));
+
+        assert!(!SidebarThreadFilter::Heavy.matches(&normal));
+        assert!(!SidebarThreadFilter::Heavy.matches(&pinned));
+        assert!(SidebarThreadFilter::Heavy.matches(&heavy_by_tokens));
+        assert!(SidebarThreadFilter::Heavy.matches(&heavy_by_ratio));
+        assert!(!SidebarThreadFilter::Heavy.matches(&just_under_ratio));
+        assert!(!SidebarThreadFilter::Heavy.matches(&no_audit));
+    }
+
+    #[test]
+    fn token_badge_formats_heavy_counts_only() {
+        use super::format_token_badge;
+
+        assert_eq!(format_token_badge(0), None);
+        assert_eq!(format_token_badge(149_999), None);
+        assert_eq!(format_token_badge(150_000), Some("150k".into()));
+        assert_eq!(format_token_badge(240_000), Some("240k".into()));
+        assert_eq!(format_token_badge(240_500), Some("241k".into()));
+        assert_eq!(format_token_badge(1_250_000), Some("1.2M".into()));
     }
 }

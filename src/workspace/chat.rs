@@ -792,10 +792,52 @@ pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: 
 /// Maximum width or height (in pixels) for stored chat image attachments.
 const MAX_ATTACHMENT_IMAGE_DIM: u32 = 1280;
 
+/// Minimum encoded byte size before non-JPEG images within dimension bounds are
+/// checked for lossless/JPEG size optimization.
+const OPTIMIZE_LARGE_IMAGE_BYTES: usize = 256 * 1024;
+
+/// JPEG quality used when re-encoding opaque image attachments.
+const ATTACHMENT_JPEG_QUALITY: u8 = 85;
+
+/// Returns `true` when `img` has an alpha channel with any non-opaque pixel.
+fn has_transparency(img: &image::DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    if let Some(rgba) = img.as_rgba8() {
+        return rgba.pixels().any(|p| p.0[3] < 255);
+    }
+    img.to_rgba8().pixels().any(|p| p.0[3] < 255)
+}
+
+/// Encode `img` as PNG, or as quality-85 JPEG when opaque and smaller than PNG.
+fn encode_optimal_image(img: &image::DynamicImage) -> Option<(Vec<u8>, &'static str)> {
+    let mut png_out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png_out, image::ImageFormat::Png).ok()?;
+    let png_bytes = png_out.into_inner();
+    if has_transparency(img) {
+        return Some((png_bytes, "png"));
+    }
+    let owned_rgb;
+    let rgb = match img.as_rgb8() {
+        Some(rgb) => rgb,
+        None => {
+            owned_rgb = img.to_rgb8();
+            &owned_rgb
+        }
+    };
+    let mut jpg_out = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_out, ATTACHMENT_JPEG_QUALITY);
+    if rgb.write_with_encoder(encoder).is_ok() && jpg_out.len() < png_bytes.len() {
+        return Some((jpg_out, "jpg"));
+    }
+    Some((png_bytes, "png"))
+}
+
 /// Downscale an encoded image to fit within `max_dim`×`max_dim` (preserving aspect
-/// ratio) and re-encode as PNG. Returns `None` if decoding/encoding fails or the
-/// image is already within bounds.
-fn downscale_image_bytes(bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+/// ratio) and re-encode as JPEG (if opaque and smaller) or PNG. Returns `None` if
+/// decoding/encoding fails or the image is already within bounds.
+fn downscale_image_bytes(bytes: &[u8], max_dim: u32) -> Option<(Vec<u8>, &'static str)> {
     if max_dim == 0 {
         return None;
     }
@@ -804,16 +846,22 @@ fn downscale_image_bytes(bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
         return None;
     }
     let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
-    let mut out = std::io::Cursor::new(Vec::new());
-    resized.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    encode_optimal_image(&resized)
 }
 
 fn store_attachment_image(bytes: &[u8], ext: &str) -> Option<PathBuf> {
-    match downscale_image_bytes(bytes, MAX_ATTACHMENT_IMAGE_DIM) {
-        Some(resized) => crate::agent::store_image(&resized, "png"),
-        None => crate::agent::store_image(bytes, ext),
+    if let Some((resized, out_ext)) = downscale_image_bytes(bytes, MAX_ATTACHMENT_IMAGE_DIM) {
+        return crate::agent::store_image(&resized, out_ext);
     }
+    if bytes.len() > OPTIMIZE_LARGE_IMAGE_BYTES
+        && !matches!(ext, "jpg" | "jpeg" | "gif" | "webp")
+        && let Ok(img) = image::load_from_memory(bytes)
+        && let Some((optimized, out_ext)) = encode_optimal_image(&img)
+        && optimized.len() < bytes.len()
+    {
+        return crate::agent::store_image(&optimized, out_ext);
+    }
+    crate::agent::store_image(bytes, ext)
 }
 
 /// Semantic icon for each tool kind in the action timeline card.
@@ -1704,16 +1752,112 @@ impl Workspace {
             .iter()
             .any(|b| matches!(b, Block::Tool(t) if t.status == Status::Failed));
         let summary = action_card_summary(slice, live, elapsed_ms);
+        let (done_steps, total_steps) = {
+            let mut tools_total = 0usize;
+            let mut tools_done = 0usize;
+            let mut thoughts_total = 0usize;
+            for block in slice {
+                match block {
+                    Block::Tool(tool) => {
+                        tools_total += 1;
+                        if tool.status != Status::Failed && tool.status != Status::Running {
+                            tools_done += 1;
+                        }
+                    }
+                    Block::Thought(_) => thoughts_total += 1,
+                    _ => {}
+                }
+            }
+            if tools_total > 0 {
+                (tools_done, tools_total)
+            } else {
+                (thoughts_total, thoughts_total)
+            }
+        };
+        let worked_label = match elapsed_ms {
+            Some(ms) if ms >= 1000 => format!("Worked for {}", duration(ms)),
+            _ => "Worked".to_string(),
+        };
+        let steps_label = if total_steps == 1 {
+            format!("{done_steps}/1 step")
+        } else {
+            format!("{done_steps}/{total_steps} steps")
+        };
+
+        if !live && !expanded {
+            let ring_color = if any_failed { colors.red } else { colors.muted };
+            return div().my(px(2.)).child(
+                row()
+                    .id(SharedString::from(format!("summary-{thread_id}-{start}")))
+                    .h(px(26.))
+                    .gap(px(6.))
+                    .items_center()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .text_color(rgb(colors.muted))
+                    .when(collapsible, |s| {
+                        s.cursor_pointer()
+                            .hover(|s| s.text_color(rgb(colors.text)))
+                            .active(|s| s.opacity(0.8))
+                            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                                let key = (thread_id, start);
+                                if !s.open_summaries.remove(&key) {
+                                    s.open_summaries.insert(key);
+                                    if !e.is_keyboard() {
+                                        let motion_id = s.next_motion_action();
+                                        s.summary_detail_motion.insert(key, motion_id);
+                                    }
+                                } else {
+                                    s.summary_detail_motion.remove(&key);
+                                }
+                                s.transcript_summary_revision
+                                    .set(s.transcript_summary_revision.get().wrapping_add(1));
+                                cx.notify();
+                            }))
+                    })
+                    .child(worked_label)
+                    .when(collapsible, |s| {
+                        s.child(
+                            icon(IconName::ChevronRight)
+                                .size(px(11.))
+                                .text_color(rgb(colors.quiet))
+                                .flex_shrink_0(),
+                        )
+                    })
+                    .when(total_steps > 0, |s| {
+                        s.child(
+                            row()
+                                .gap(px(5.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(10.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .border(px(1.5))
+                                        .border_color(rgb(ring_color)),
+                                )
+                                .child(steps_label),
+                        )
+                    }),
+            );
+        }
 
         let status_indicator = if any_running {
             spinner(colors).into_any_element()
         } else {
             div()
-                .size(px(7.))
+                .size(px(10.))
                 .flex_shrink_0()
                 .rounded_full()
-                .bg(rgb(if any_failed { colors.red } else { colors.green }))
+                .border(px(1.5))
+                .border_color(rgb(if any_failed { colors.red } else { colors.muted }))
                 .into_any_element()
+        };
+
+        let header_label = if !live && total_steps > 0 {
+            format!("{worked_label} · {steps_label}")
+        } else {
+            summary
         };
 
         let header = row()
@@ -1751,7 +1895,7 @@ impl Workspace {
                     .text_size(px(crate::theme::scaled_ui(12.)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(if expanded { colors.text } else { colors.muted }))
-                    .child(summary),
+                    .child(header_label),
             )
             .when(live, |s| {
                 s.child(
@@ -2258,8 +2402,20 @@ impl Workspace {
             return div().child(settled);
         }
         let mut actions = row().flex_shrink_0().gap_2();
+        let has_allow = permission.answers.iter().any(|a| a.allow);
+        let mut shown_allow_tip = false;
+        let mut shown_deny_tip = false;
         for (i, Answer { id: answer, name, allow }) in permission.answers.iter().enumerate() {
             let (answer, name, allow) = (answer.clone(), name.clone(), *allow);
+            let tip = if allow && !shown_allow_tip {
+                shown_allow_tip = true;
+                Some("Allow · ↵ or Y")
+            } else if !allow && !shown_deny_tip {
+                shown_deny_tip = true;
+                Some("Deny · N or Esc")
+            } else {
+                None
+            };
             actions = actions.child(
                 row()
                     .id(SharedString::from(format!("answer-{id}-{i}")))
@@ -2279,8 +2435,30 @@ impl Workspace {
                             s.border_1().border_color(rgb(colors.border)).hover(|s| s.bg(rgb(colors.hover)))
                         }
                     })
+                    .when_some(tip, |s, tip| {
+                        s.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                    })
                     .child(name.clone())
                     .on_click(cx.listener(move |s, _, _, cx| s.answer(id, Some((answer.clone(), name.clone())), cx))),
+            );
+        }
+        if has_allow {
+            actions = actions.child(
+                row()
+                    .id(SharedString::from(format!("allow-all-{id}")))
+                    .debug_selector(move || format!("allow-all-{id}"))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.muted))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .tooltip(|w, cx| Tooltip::new("Auto-approve all permissions in this thread · A").build(w, cx))
+                    .child("Allow all")
+                    .on_click(cx.listener(|s, _, _, cx| s.allow_all_for_thread(cx))),
             );
         }
         card(colors)
@@ -3769,6 +3947,35 @@ impl Workspace {
                             .items_center()
                             .child(attach)
                             .children(mode)
+                            .when(thread.allow_all_permissions, |s| {
+                                s.child(
+                                    row()
+                                        .id("composer-allow-all")
+                                        .debug_selector(|| "composer-allow-all".into())
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .gap(px(4.))
+                                        .rounded_full()
+                                        .bg(rgb(colors.green_tint))
+                                        .border_1()
+                                        .border_color(Hsla::from(rgb(colors.green)).opacity(0.45))
+                                        .text_size(px(crate::theme::scaled_ui(11.)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.green))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.85))
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Auto-approving all permissions in this thread · Click to turn off")
+                                                .build(w, cx)
+                                        })
+                                        .child(icon(Glyph::ShieldCheck).size(px(11.)))
+                                        .child("Allow all")
+                                        .child(icon(IconName::Close).size(px(10.)))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.disable_allow_all_for_thread(cx);
+                                        })),
+                                )
+                            })
                             .when(thread.session.is_some() && !thread.ready, |s| {
                                 s.child(
                                     row()
@@ -4823,6 +5030,9 @@ impl Workspace {
             }))
             .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
+            .when(self.shooting_stars_on(), |c| {
+                c.child(super::stars::ShootingStarsField::new(colors))
+            })
             .when(self.snow_on(), |c| {
                 c.child(super::snow::SnowField::new(
                     colors,
@@ -5164,12 +5374,15 @@ mod tests {
         };
 
         let large = encode_png(2560, 1440);
-        let resized = super::downscale_image_bytes(&large, 1280).expect("2560x1440 should downscale");
+        let (resized, ext) = super::downscale_image_bytes(&large, 1280).expect("2560x1440 should downscale");
+        assert_eq!(ext, "png");
         let decoded = image::load_from_memory(&resized).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (1280, 720));
 
         let portrait = encode_png(1440, 2560);
-        let resized_portrait = super::downscale_image_bytes(&portrait, 1280).expect("1440x2560 should downscale");
+        let (resized_portrait, ext_portrait) =
+            super::downscale_image_bytes(&portrait, 1280).expect("1440x2560 should downscale");
+        assert_eq!(ext_portrait, "png");
         let decoded_portrait = image::load_from_memory(&resized_portrait).unwrap();
         assert_eq!((decoded_portrait.width(), decoded_portrait.height()), (720, 1280));
 
@@ -5177,6 +5390,40 @@ mod tests {
         assert_eq!(super::downscale_image_bytes(&small, 1280), None);
         assert_eq!(super::downscale_image_bytes(&encode_png(1280, 1280), 1280), None);
         assert_eq!(super::downscale_image_bytes(b"not an image", 1280), None);
+    }
+
+    #[test]
+    fn downscales_opaque_image_to_smaller_jpeg_and_preserves_transparent_png() {
+        let noisy_rgba = |w: u32, h: u32, alpha: u8| -> Vec<u8> {
+            let mut img = image::RgbaImage::new(w, h);
+            for (x, y, pixel) in img.enumerate_pixels_mut() {
+                let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8;
+                let g = ((x.wrapping_mul(53).wrapping_add(y.wrapping_mul(29))) & 0xff) as u8;
+                let b = ((x ^ y).wrapping_mul(97) & 0xff) as u8;
+                *pixel = image::Rgba([r, g, b, alpha]);
+            }
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+
+        // Opaque RGBA image (all alpha == 255) should encode as a smaller JPEG.
+        let opaque_png = noisy_rgba(1600, 1200, 255);
+        let (optimized, ext) = super::downscale_image_bytes(&opaque_png, 1280).expect("opaque image should downscale");
+        assert_eq!(ext, "jpg");
+        assert!(optimized.len() < opaque_png.len());
+        let decoded = image::load_from_memory(&optimized).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1280, 960));
+
+        // Semi-transparent RGBA image must preserve PNG.
+        let transparent_png = noisy_rgba(1600, 1200, 128);
+        let (kept_png, ext) =
+            super::downscale_image_bytes(&transparent_png, 1280).expect("transparent image should downscale");
+        assert_eq!(ext, "png");
+        let decoded = image::load_from_memory(&kept_png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1280, 960));
     }
 
     #[test]

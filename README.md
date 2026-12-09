@@ -1,27 +1,104 @@
 <p align="center">
-  <img src="assets/icon/AppIcon-painting.png" width="128" alt="Chat icon">
+  <img src="assets/icon/AppIcon-painting.png" width="120" alt="Chat icon">
 </p>
 
-# Chat
+<h1 align="center">Chat</h1>
 
-A better vibecoding IDE.
+<p align="center">
+  A native macOS workspace for building with coding agents.
+</p>
 
-Run `cargo run` for a dev build. To install on your Mac, `./scripts/install-app.sh`.
+<p align="center">
+  <a href="#workspace--multi-agent-chat">Product Tour</a> ·
+  <a href="https://github.com/Elvis020/chat/releases">Releases</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="docs/architecture.md">Technical Architecture</a> ·
+  <a href="docs/development.md">Development &amp; Build</a> ·
+  <a href="mobile/README.md">iPhone Companion</a>
+</p>
 
-> The app is signed with a code-signing certificate from your keychain so macOS keeps its permission grants across updates. If you have more than one, run `./scripts/install-app.sh --choose-identity` once to pick which to use; the choice is saved to `.signing-identity` (gitignored). `CHAT_SIGN_IDENTITY` overrides it for a single build.
+<p align="center">
+  <img src="assets/screenshots/workspace-context.jpg" alt="Chat workspace with active thread, sidebar activity heatmap, and Context panel">
+</p>
 
-Use the iPhone companion to read chats and reply while Chat is open on your Mac. [iPhone companion setup and pairing](mobile/README.md)
+---
 
-Press **⌘K** to find a tab, recent chat, project, or command. Drop files anywhere in the chat column to attach them to the active draft.
+## Why Chat
 
-In **Changes**, click the branch name to switch branches or the commit-graph icon to browse history; the Push bar shows the current push phase.
+Chat brings your projects, coding agents, diffs, terminal, and context budget into one fast native window so you can steer complex engineering work without tab sprawl.
 
-Messages you send while the agent works wait in a tray on top of the composer. Click one to edit it in place (Enter saves, Escape cancels), drag it to reorder, use Steer to send it into the running turn, or use its ⋯ menu to move or delete it.
+## Workspace & Multi-Agent Chat
 
-Use the agent picker to hand off an existing chat. The switch happens at once, and the divider it leaves offers Undo until you send your next message. Pick an agent during a turn and the switch waits for the turn to end; messages you queue meanwhile go to the new agent. Your next message carries a brief of the chat to the new agent, which opens on the model, effort, and mode you last picked for it. Choose **Hand off with a note** to have the current agent write that brief itself. Click the divider to see what was sent. Hand a chat back to an agent that had it before, and that agent resumes its own session and only hears what happened since it left.
+- **Project & Thread Sidebar**: Keep repositories organized with pinned threads, an activity heatmap, and quick filtering across All, Pinned, and Heavy sessions.
+- **Seamless Agent Handoff**: Switch agents mid-project using the agent picker. Chat leaves an undoable divider, carries over a compact brief (or lets the current agent write one via **Hand off with a note**), and resumes prior sessions with only the new delta when you switch back.
+- **Message Queue Tray**: Send follow-ups while an agent is still working. Edit queued messages in place, drag to reorder, or use **Steer** to inject them into the running turn.
+- **Drag-and-Drop Attachments**: Drop files anywhere in the chat column to attach them directly to your draft.
 
-Use the down arrow at the bottom right to rebuild, install, and restart Chat from its trusted local checkout. It also falls back to a visible Chat checkout added as a project. Chat waits for active chats and drafts to clear before restarting.
+## Context & Token Intelligence
 
-Open **Prototypes** from the launcher. Use `/prototype` to ask an agent to design a new flow or inspect an existing app's screens and routes and map a flow from what it finds. Prototype files live under `.chat/canvases/` and can be versioned with the project. For sign-in flows, use sample accounts and roles in the prototype and open the development app in your browser to test real sign-in. [Canvas format and workflow](src/canvas/prototype.md)
+Inspect exactly what your agent sees in the right-hand **Context** panel:
 
-![Chat screenshot](assets/screenshot.png)
+- Live token budget breakdown across instructions, skills, tools, and chat history
+- Cache hit rate, output volume, turn timeline chart, and top context spikes
+- Local codebase index status and loaded instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)
+
+## Code, Diffs & Git Workflow
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="Chat transcript, file tabs, and inline tool outputs">
+</p>
+
+- **Changes Panel**: Review staged, unstaged, and conflicted files with line stats, switch branches from the two-row summary bar, stash changes, or open the **Commit Graph** to browse history.
+- **Inline Diffs & LSP Navigation**: Open file and Git diffs in tabs with side-by-side or stacked image diff views and symbol navigation.
+- **Embedded Terminal & Prototypes**: Run commands in the integrated terminal or open **Prototypes** from the launcher (`/prototype`) to design and preview multi-screen HTML flows inside the app. See the [Prototype Canvas Guide](src/canvas/prototype.md).
+
+## Themes & Ambient Effects
+
+Press **⌘K** to jump to any tab, thread, file, or command, or **⌘K ⌘T** to open the **Color Theme** picker with live hover and keyboard preview across segregated Light and Dark themes.
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="assets/screenshots/workspace.png" alt="Cosmos dark gradient theme with shooting stars">
+      <br>
+      <sub><b>Cosmos</b> dark gradient with Shooting Stars</sub>
+    </td>
+    <td align="center">
+      <img src="assets/screenshots/light-workspace.png" alt="Morning Mist light gradient theme">
+      <br>
+      <sub><b>Morning Mist</b> light gradient</sub>
+    </td>
+  </tr>
+</table>
+
+- **27 Built-In Themes**: 12 light themes and 15 dark themes, including subtle linear gradient themes (`Cosmos`, `Aurora`, `Dusk`, `Ember`, `Morning Mist`, `Apricot`, `Matcha`).
+- **Ambient Overlays**: Toggle **Snow** (with composer rim drift and typing bounce) or **Shooting Stars** from **Settings → Appearance** or the **⌘K** launcher.
+
+## iPhone Companion
+
+Read threads, inspect context, and reply from your phone while Chat is open on your Mac. See [iPhone Companion Setup & Pairing](mobile/README.md).
+
+## Quick Start
+
+Download the latest macOS `.dmg` or `.zip` package from [GitHub Releases](https://github.com/Elvis020/chat/releases), or build from source:
+
+```sh
+cargo run
+```
+
+Or build, code-sign, and install `Chat.app` into `/Applications`:
+
+```sh
+./scripts/install-app.sh
+```
+
+Use the self-update arrow in the bottom-right status bar to rebuild, install, and restart Chat cleanly once active turns finish.
+
+## Technical Documentation
+
+All engineering internals, build options, and protocol details live in dedicated guides:
+
+- [Technical Architecture](docs/architecture.md) — GPUI workspace, ACP agent bridge, SQLite/FTS5 store, Gitflow graph, read-only LSP, and `iroh` P2P transport
+- [Development & Build Guide](docs/development.md) — code signing, `local` build profile, test suites, migrations, and environment variables
+- [iPhone Companion](mobile/README.md) — iOS SwiftUI app and Rust C-ABI bridge (`chat-bridge`)
+- [Prototype Canvas Spec](src/canvas/prototype.md) — `.chat/canvases/` layout, tokens, and screen authoring

@@ -56,6 +56,33 @@ impl LauncherCategory {
     }
 }
 
+/// Filter pills for the Color Theme picker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum ThemeFilter {
+    #[default]
+    All,
+    Light,
+    Dark,
+}
+
+impl ThemeFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn cycle(self, step: isize) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0) as isize;
+        let next = (idx + step).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+}
+
 /// What the ⌘K panel is currently showing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum LauncherMode {
@@ -70,6 +97,7 @@ pub(super) struct Launcher {
     pub open: bool,
     pub mode: LauncherMode,
     pub category: LauncherCategory,
+    pub theme_filter: ThemeFilter,
     pub selected: usize,
     pub scroll: ScrollHandle,
     theme_restore: Option<(AppearanceMode, ThemePreset, LightThemePreset, bool)>,
@@ -94,6 +122,7 @@ impl Launcher {
             open: false,
             mode: LauncherMode::Normal,
             category: LauncherCategory::All,
+            theme_filter: ThemeFilter::All,
             selected: 0,
             scroll: ScrollHandle::new(),
             theme_restore: None,
@@ -223,6 +252,11 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             "Toggle Snow",
             Glyph::Sparkle.into(),
             Box::new(ToggleSnow),
+        ),
+        (
+            "Toggle Shooting Stars",
+            Glyph::Sparkle.into(),
+            Box::new(ToggleShootingStars),
         ),
     ]
 }
@@ -379,6 +413,7 @@ impl Workspace {
         }
         self.launcher.open = true;
         self.launcher.mode = LauncherMode::Themes;
+        self.launcher.theme_filter = ThemeFilter::All;
         self.launcher.input.update(cx, |s, cx| {
             s.set_placeholder("Select Color Theme", window, cx);
             s.set_value("", window, cx);
@@ -433,6 +468,16 @@ impl Workspace {
         if category == LauncherCategory::Files {
             self.ensure_mention_index(cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn set_theme_filter(&mut self, filter: ThemeFilter, cx: &mut Context<Self>) {
+        if self.launcher.theme_filter == filter {
+            return;
+        }
+        self.launcher.theme_filter = filter;
+        self.launcher.selected = 0;
+        self.launcher.scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -594,33 +639,37 @@ impl Workspace {
             ),
         };
         let mut items = Vec::with_capacity(LightThemePreset::ALL.len() + ThemePreset::ALL.len());
-        for preset in LightThemePreset::ALL {
-            let active = saved_light == preset && !saved_is_dark;
-            items.push(Item {
-                icon: IconName::Sun.into(),
-                name: preset.label().to_string(),
-                detail: if active {
-                    format!("{} · Current", preset.subtitle())
-                } else {
-                    preset.subtitle().to_string()
-                },
-                target: Target::SetLightTheme(preset),
-                section: "light themes",
-            });
+        if matches!(self.launcher.theme_filter, ThemeFilter::All | ThemeFilter::Light) {
+            for preset in LightThemePreset::ALL {
+                let active = saved_light == preset && !saved_is_dark;
+                items.push(Item {
+                    icon: IconName::Sun.into(),
+                    name: preset.label().to_string(),
+                    detail: if active {
+                        format!("{} · Current", preset.subtitle())
+                    } else {
+                        preset.subtitle().to_string()
+                    },
+                    target: Target::SetLightTheme(preset),
+                    section: "Light Themes",
+                });
+            }
         }
-        for preset in ThemePreset::ALL {
-            let active = saved_dark == preset && saved_is_dark;
-            items.push(Item {
-                icon: IconName::Moon.into(),
-                name: preset.label().to_string(),
-                detail: if active {
-                    format!("{} · Current", preset.subtitle())
-                } else {
-                    preset.subtitle().to_string()
-                },
-                target: Target::SetDarkTheme(preset),
-                section: "dark themes",
-            });
+        if matches!(self.launcher.theme_filter, ThemeFilter::All | ThemeFilter::Dark) {
+            for preset in ThemePreset::ALL {
+                let active = saved_dark == preset && saved_is_dark;
+                items.push(Item {
+                    icon: IconName::Moon.into(),
+                    name: preset.label().to_string(),
+                    detail: if active {
+                        format!("{} · Current", preset.subtitle())
+                    } else {
+                        preset.subtitle().to_string()
+                    },
+                    target: Target::SetDarkTheme(preset),
+                    section: "Dark Themes",
+                });
+            }
         }
         items
     }
@@ -870,23 +919,58 @@ impl Workspace {
         } else {
             colors.background
         };
-        let mut list = col().py_1();
+        let mut list = col()
+            .id("launcher-items")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.launcher.scroll)
+            .py_1();
         let mut section = "";
         for (i, item) in items.iter().enumerate() {
             let heading = if theme_mode && item.section != section {
                 section = item.section;
+                let (sec_icon, sec_count) = if item.section == "Light Themes" {
+                    (IconName::Sun, items.iter().filter(|it| it.section == "Light Themes").count())
+                } else {
+                    (IconName::Moon, items.iter().filter(|it| it.section == "Dark Themes").count())
+                };
                 Some(
                     row()
-                        .px_3()
-                        .pt(px(if i == 0 { 4. } else { 8. }))
-                        .pb_1()
-                        .when(i > 0, |s| s.mt_1().border_t_1().border_color(rgb(colors.row_border)))
-                        .justify_end()
+                        .mx_2()
+                        .px_2()
+                        .pt(px(if i == 0 { 4. } else { 10. }))
+                        .pb(px(4.))
+                        .gap(px(6.))
+                        .items_center()
+                        .when(i > 0, |s| {
+                            s.mt(px(6.))
+                                .border_t_1()
+                                .border_color(rgb(colors.border))
+                        })
+                        .child(
+                            icon(sec_icon)
+                                .size(px(12.))
+                                .text_color(rgb(colors.muted)),
+                        )
                         .child(
                             div()
                                 .text_size(small)
-                                .text_color(rgb(colors.quiet))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.muted))
                                 .child(item.section),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(1.))
+                                .bg(rgb(colors.row_border)),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(colors.quiet))
+                                .child(sec_count.to_string()),
                         ),
                 )
             } else if !theme_mode && !typed && item.section != section {
@@ -995,7 +1079,7 @@ impl Workspace {
                     .text_color(rgb(colors.muted)),
             );
         }
-        let mut category_bar = row()
+        let mut filter_bar = row()
             .flex_shrink_0()
             .px_3()
             .py(px(6.))
@@ -1003,32 +1087,73 @@ impl Workspace {
             .items_center()
             .border_b_1()
             .border_color(rgb(colors.row_border));
-        for (i, cat) in LauncherCategory::ALL.into_iter().enumerate() {
-            let active = self.launcher.category == cat;
-            let pill = row()
-                .id(("launcher-cat", i))
-                .debug_selector(move || format!("launcher-cat-{}", cat.label().to_lowercase()))
-                .h(px(22.))
-                .px(px(8.))
-                .items_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(crate::theme::scaled_ui(11.5)))
-                .when(active, |s| {
-                    s.bg(rgb(active_pill_bg))
-                        .border_1()
-                        .border_color(rgb(colors.border))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text))
-                        .shadow_xs()
-                })
-                .when(!active, |s| {
-                    s.text_color(rgb(colors.muted))
-                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                })
-                .child(cat.label())
-                .on_click(cx.listener(move |s, _, _, cx| s.set_launcher_category(cat, cx)));
-            category_bar = category_bar.child(pill);
+        if theme_mode {
+            for (i, filter) in ThemeFilter::ALL.into_iter().enumerate() {
+                let active = self.launcher.theme_filter == filter;
+                let pill_icon = match filter {
+                    ThemeFilter::All => None,
+                    ThemeFilter::Light => Some(IconName::Sun),
+                    ThemeFilter::Dark => Some(IconName::Moon),
+                };
+                let pill = row()
+                    .id(("launcher-theme-filter", i))
+                    .debug_selector(move || {
+                        format!("launcher-theme-filter-{}", filter.label().to_lowercase())
+                    })
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .when(active, |s| {
+                        s.bg(rgb(active_pill_bg))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .shadow_xs()
+                    })
+                    .when(!active, |s| {
+                        s.text_color(rgb(colors.muted))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    })
+                    .when_some(pill_icon, |s, ic| {
+                        s.child(icon(ic).size(px(11.5)))
+                    })
+                    .child(filter.label())
+                    .on_click(cx.listener(move |s, _, _, cx| s.set_theme_filter(filter, cx)));
+                filter_bar = filter_bar.child(pill);
+            }
+        } else {
+            for (i, cat) in LauncherCategory::ALL.into_iter().enumerate() {
+                let active = self.launcher.category == cat;
+                let pill = row()
+                    .id(("launcher-cat", i))
+                    .debug_selector(move || format!("launcher-cat-{}", cat.label().to_lowercase()))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .when(active, |s| {
+                        s.bg(rgb(active_pill_bg))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .shadow_xs()
+                    })
+                    .when(!active, |s| {
+                        s.text_color(rgb(colors.muted))
+                            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    })
+                    .child(cat.label())
+                    .on_click(cx.listener(move |s, _, _, cx| s.set_launcher_category(cat, cx)));
+                filter_bar = filter_bar.child(pill);
+            }
         }
         let footer = if theme_mode {
             row()
@@ -1041,6 +1166,7 @@ impl Workspace {
                 .border_color(rgb(colors.row_border))
                 .bg(rgb(colors.panel))
                 .child(legend_chip(colors, "↑↓", "Preview"))
+                .child(legend_chip(colors, "Tab", "Filter"))
                 .child(legend_chip(colors, "↵", "Apply"))
                 .child(legend_chip(colors, "Esc", "Cancel"))
         } else {
@@ -1087,7 +1213,11 @@ impl Workspace {
                         let key = e.keystroke.key.as_str();
                         if key == "tab" {
                             let step = if e.keystroke.modifiers.shift { -1 } else { 1 };
-                            s.set_launcher_category(s.launcher.category.cycle(step), cx);
+                            if s.launcher.mode == LauncherMode::Themes {
+                                s.set_theme_filter(s.launcher.theme_filter.cycle(step), cx);
+                            } else {
+                                s.set_launcher_category(s.launcher.category.cycle(step), cx);
+                            }
                             cx.stop_propagation();
                         } else if (key == "left" || key == "right")
                             && s.launcher.input.read(cx).value().is_empty()
@@ -1096,7 +1226,11 @@ impl Workspace {
                             && !e.keystroke.modifiers.alt
                         {
                             let step = if key == "left" { -1 } else { 1 };
-                            s.set_launcher_category(s.launcher.category.cycle(step), cx);
+                            if s.launcher.mode == LauncherMode::Themes {
+                                s.set_theme_filter(s.launcher.theme_filter.cycle(step), cx);
+                            } else {
+                                s.set_launcher_category(s.launcher.category.cycle(step), cx);
+                            }
                             cx.stop_propagation();
                         }
                     }))
@@ -1121,20 +1255,13 @@ impl Workspace {
                                     .text_color(rgb(colors.muted))),
                             ),
                     )
-                    .when(!theme_mode, |s| s.child(category_bar))
+                    .child(filter_bar)
                     .child(
                         div()
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .child(
-                                div()
-                                    .id("launcher-items")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.launcher.scroll)
-                                    .child(list),
-                            )
+                            .child(list)
                             .vertical_scrollbar(&self.launcher.scroll),
                     )
                     .child(footer),
