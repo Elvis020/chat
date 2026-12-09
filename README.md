@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon/AppIcon-painting.png" width="120" alt="Chat icon">
+  <img src="assets/icon/AppIcon.png" width="120" alt="Chat icon">
 </p>
 
 <h1 align="center">Chat</h1>
@@ -17,10 +17,6 @@
   <a href="mobile/README.md">iPhone Companion</a>
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/workspace-context.jpg" alt="Chat workspace with active thread, sidebar activity heatmap, and Context panel">
-</p>
-
 ---
 
 ## Why Chat
@@ -29,23 +25,49 @@ Chat brings your projects, coding agents, diffs, terminal, and context budget in
 
 ## Workspace & Multi-Agent Chat
 
-- **Project & Thread Sidebar**: Keep repositories organized with pinned threads, an activity heatmap, and quick filtering across All, Pinned, and Heavy sessions.
-- **Seamless Agent Handoff**: Switch agents mid-project using the agent picker. Chat leaves an undoable divider, carries over a compact brief (or lets the current agent write one via **Hand off with a note**), and resumes prior sessions with only the new delta when you switch back.
-- **Message Queue Tray**: Send follow-ups while an agent is still working. Edit queued messages in place, drag to reorder, or use **Steer** to inject them into the running turn.
-- **Drag-and-Drop Attachments**: Drop files anywhere in the chat column to attach them directly to your draft.
+<table>
+  <tr>
+    <td width="240" valign="top">
+      <img src="assets/screenshots/workspace-sidebar.png" alt="Project and thread sidebar with activity heatmap">
+    </td>
+    <td valign="top">
+      <ul>
+        <li><strong>Project &amp; Thread Sidebar</strong>: Keep repositories organized with pinned threads, an activity heatmap, and quick filtering across All, Pinned, and Heavy sessions.</li>
+        <li><strong>Seamless Agent Handoff</strong>: Switch agents mid-project using the agent picker. Chat leaves an undoable divider, carries over a compact brief (or lets the current agent write one via <strong>Hand off with a note</strong>), and resumes prior sessions with only the new delta when you switch back.</li>
+        <li><strong>Message Queue Tray</strong>: Send follow-ups while an agent is still working. Edit queued messages in place, drag to reorder, or use <strong>Steer</strong> to inject them into the running turn.</li>
+        <li><strong>Drag-and-Drop Attachments</strong>: Drop files anywhere in the chat column to attach them directly to your draft.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
 ## Context & Token Intelligence
 
 Inspect exactly what your agent sees in the right-hand **Context** panel:
 
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="assets/screenshots/context-intelligence.png" alt="Context panel with token budget, cache hit, timeline, and top spikes">
+      <br>
+      <sub>Live token budget, cache hit rate, turn timeline, and top spikes</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="assets/screenshots/context-depletion.jpg" alt="Token depletion breakdown, biggest drains, and workflow signals">
+      <br>
+      <sub>Token depletion breakdown, biggest drains, and workflow signals</sub>
+    </td>
+  </tr>
+</table>
+
 - Live token budget breakdown across instructions, skills, tools, and chat history
 - Cache hit rate, output volume, turn timeline chart, and top context spikes
-- Local codebase index status and loaded instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)
+- Local codebase index status, workflow signals, and loaded instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`)
 
 ## Code, Diffs & Git Workflow
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Chat transcript, file tabs, and inline tool outputs">
+  <img src="assets/screenshots/git-workflow.jpg" alt="Commit graph and Changes panel with double-row summary bar">
 </p>
 
 - **Changes Panel**: Review staged, unstaged, and conflicted files with line stats, switch branches from the two-row summary bar, stash changes, or open the **Commit Graph** to browse history.
@@ -59,14 +81,14 @@ Press **⌘K** to jump to any tab, thread, file, or command, or **⌘K ⌘T** to
 <table>
   <tr>
     <td align="center">
-      <img src="assets/screenshots/workspace.png" alt="Cosmos dark gradient theme with shooting stars">
+      <img src="assets/screenshots/theme-dark.png" alt="Dark theme workspace">
       <br>
-      <sub><b>Cosmos</b> dark gradient with Shooting Stars</sub>
+      <sub>Dark theme workspace</sub>
     </td>
     <td align="center">
-      <img src="assets/screenshots/light-workspace.png" alt="Morning Mist light gradient theme">
+      <img src="assets/screenshots/theme-light.png" alt="Light theme workspace with segregated Color Theme picker">
       <br>
-      <sub><b>Morning Mist</b> light gradient</sub>
+      <sub>Light theme workspace with segregated Color Theme picker</sub>
     </td>
   </tr>
 </table>
