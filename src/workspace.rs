@@ -53,6 +53,8 @@ mod syntax;
 mod terminal;
 mod transcript;
 mod usage;
+mod voice;
+mod voice_view;
 pub use terminal::init_terminal_keys;
 mod ui;
 #[cfg(test)]
@@ -159,6 +161,8 @@ actions!(
         RunShadowVerifier,
         RunScoutToSurgeon,
         StartWorktreeRace,
+        ToggleVoice,
+        CancelVoice,
     ]
 );
 
@@ -798,6 +802,16 @@ pub struct Workspace {
     mission_ui: missions::MissionUi,
     /// Phones paired to reach this Mac, and the ones connected.
     remote: remote::RemoteState,
+    /// Dictation: the helper (`None` when it isn't installed), the probe's
+    /// answer for it, the recording, its notice and its safety cap.
+    pub(crate) voice_helper: Option<PathBuf>,
+    voice_probe: Option<(Option<PathBuf>, Option<bool>)>,
+    pub(crate) voice: Option<voice::VoiceState>,
+    /// The notice, the thread it shows on, and when it went up.
+    pub(crate) voice_notice: Option<(voice::VoiceNotice, usize, Instant)>,
+    pub(crate) voice_cap: Duration,
+    /// Recordings started; also tells one session's events from a later one's.
+    voice_sessions: u64,
     _quit: Option<Subscription>,
 }
 
@@ -1205,6 +1219,12 @@ impl Workspace {
             toasts: Vec::new(),
             next_toast_seq: 0,
             remote: remote::RemoteState::new(),
+            voice_helper: crate::voice::helper_path(),
+            voice_probe: None,
+            voice: None,
+            voice_notice: None,
+            voice_cap: voice::VOICE_CAP,
+            voice_sessions: 0,
             store,
             _quit: None,
         };
@@ -1234,7 +1254,8 @@ impl Workspace {
         .detach();
         workspace.refresh_sidebar_stats(cx);
         // Whatever hasn't been written yet is written on the way out.
-        workspace._quit = Some(cx.on_app_quit(|s, _| {
+        workspace._quit = Some(cx.on_app_quit(|s, cx| {
+            s.finish_voice(cx);
             s.kill_all_running_shells();
             s.dev_servers.stop_all();
             s.save_now();
@@ -1291,6 +1312,12 @@ impl Workspace {
         .detach();
         workspace.observe_composer(cx);
         workspace.composer.update(cx, |s, cx| s.focus(window, cx));
+        // Closing the window keeps the words and stops the microphone.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = this.update(cx, |s, cx| s.finish_voice(cx));
+            true
+        });
         workspace
     }
 
@@ -1475,6 +1502,9 @@ impl Workspace {
         self.composer_subscriptions.push(cx.subscribe(
             &composer,
             |s, input, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    s.voice_edited(cx);
+                }
                 if matches!(event, gpui_component::input::InputEvent::Change) && s.snow_on() {
                     s.snow_typing_pulse = s.snow_typing_pulse.wrapping_add(1);
                     let col = input.read(cx).cursor_position().character as f32;
@@ -1770,6 +1800,7 @@ impl Workspace {
             self.reset_skill_measurement();
         }
         let id = self.current_project().threads.get(index).map(|t| t.id);
+        self.voice_leaves_thread(id, cx);
         if id != self.pending_draft_owner.or(self.draft_owner) {
             if self.draft_owner.is_none() {
                 if self.replace_deleted_draft {
@@ -2285,6 +2316,10 @@ impl Workspace {
             return;
         }
         let Some(index) = self.current_project().threads.iter().position(|thread| thread.id == id) else { return };
+        // A recording losing its thread is a tick: the microphone stops.
+        if self.voice.as_ref().is_some_and(|v| v.thread == id) {
+            self.finish_voice(cx);
+        }
         let selected = self.current_thread().map(|thread| thread.id);
         self.projects[self.project].threads.remove(index);
         self.drafts.remove(&id);
@@ -4967,6 +5002,10 @@ impl Workspace {
     }
 
     fn submit_composer(&mut self, steer_now: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // While dictating here, Enter is the tick: it finishes and sends nothing.
+        if self.voice_shown() {
+            return self.toggle_voice(&ToggleVoice, window, cx);
+        }
         self.close_queued_edit(false, false, window, cx);
         self.activate_pending_draft(window, cx);
         let draft = self.composer.read(cx).value();
@@ -6956,6 +6995,8 @@ impl Render for Workspace {
         if window.focused(cx).is_none() {
             self.focus.focus(window);
         }
+        // Starts the probe the composer's mic waits on; cached after the first answer.
+        self.voice_available(cx);
         // An edit left behind on another thread would hold its queue forever.
         if let Some((thread, id, _)) = &self.queue_edit
             && self.current_thread().is_none_or(|t| t.id != *thread)
@@ -7168,6 +7209,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ToggleShootingStars, _, cx| s.toggle_shooting_stars(cx)))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::steer_now))
+            .on_action(cx.listener(Self::toggle_voice))
+            .on_action(cx.listener(Self::cancel_voice_action))
             .on_action(cx.listener(|s, _: &SaveQueuedEdit, window, cx| s.finish_queued_edit(true, window, cx)))
             .on_action(cx.listener(|s, _: &CancelQueuedEdit, window, cx| s.finish_queued_edit(false, window, cx)))
             .on_action(cx.listener(|s, _: &SmartNewline, window, cx| {
@@ -7293,9 +7336,11 @@ impl Render for Workspace {
                     }
                     return;
                 }
-                // Typing or pasting with nothing else taking keys starts the message in the composer.
+                // Typing or pasting with nothing else taking keys starts the message in the composer,
+                // unless it is being dictated into.
                 let m = e.keystroke.modifiers;
-                let typing_here = s.focus.is_focused(window) && matches!(s.tabs[s.active].kind, TabKind::Chat);
+                let typing_here =
+                    s.focus.is_focused(window) && matches!(s.tabs[s.active].kind, TabKind::Chat) && !s.voice_shown();
                 if typing_here && key == "v" && m.platform && !(m.control || m.alt || m.function || m.shift) {
                     cx.stop_propagation();
                     s.composer.update(cx, |c, cx| c.focus(window, cx));

@@ -65,13 +65,15 @@ pub enum Glyph {
     Smartphone,
     /// System appearance mode.
     Monitor,
+    /// Dictation, in the composer.
+    Mic,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 51] = [
+    pub const ALL: [Glyph; 52] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -123,6 +125,7 @@ impl Glyph {
         Self::Gemini,
         Self::Smartphone,
         Self::Monitor,
+        Self::Mic,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -177,6 +180,7 @@ impl Glyph {
             Self::Gemini => "gemini.svg",
             Self::Smartphone => "smartphone.svg",
             Self::Monitor => "monitor.svg",
+            Self::Mic => "mic.svg",
         }
     }
 }
@@ -278,6 +282,7 @@ fn svg(file: &str) -> Option<&'static str> {
         "monitor.svg" => {
             r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
         }
+        "mic.svg" => r#"<path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/>"#,
         "rows-2.svg" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/>"#,
         "zap.svg" => {
             r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>"#
