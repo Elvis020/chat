@@ -3,9 +3,11 @@
 //! external port detection via `lsof`.
 use super::ui::*;
 use super::*;
-use crate::dev_server::{DevServerEvent, ProjectRole, ProjectRunConfig, RootRuntimeStatus};
+use crate::dev_server::{
+    DevServerEvent, DevServerId, ProjectRole, ProjectRunConfig, RootRuntimeStatus,
+};
 use crate::icons::Glyph;
-use gpui_component::{Sizable, input::Input, tooltip::Tooltip};
+use gpui_component::{IconName, Sizable, input::Input, tooltip::Tooltip};
 use std::collections::{HashSet, VecDeque};
 
 /// The anchor the dev servers popover opens at.
@@ -151,28 +153,129 @@ impl Workspace {
     }
 
     /// Remove any user override for `root` and re-run auto-detection.
-    pub(super) fn reset_run_config(&mut self, root: &Path, cx: &mut Context<Self>) {
-        self.settings.run_configs.remove(root);
-        let _ = self.settings.save();
-        self.dev_detect_cache.borrow_mut().remove(root);
-        let _ = self.effective_run_config(root);
-        self.dev_servers.last_error.remove(root);
+    pub(super) fn reset_run_config(&mut self, id: &DevServerId, cx: &mut Context<Self>) {
+        if let Some(name) = &id.name {
+            if let Some(list) = self.settings.custom_run_configs.get_mut(&id.root) {
+                list.retain(|c| c.name.as_deref() != Some(name.as_str()));
+                if list.is_empty() {
+                    self.settings.custom_run_configs.remove(&id.root);
+                }
+            }
+            let _ = self.settings.save();
+            self.dev_extra_cache.borrow_mut().remove(&id.root);
+        } else {
+            self.settings.run_configs.remove(&id.root);
+            let _ = self.settings.save();
+            self.dev_detect_cache.borrow_mut().remove(&id.root);
+            self.dev_extra_cache.borrow_mut().remove(&id.root);
+            let _ = self.effective_run_config(&id.root);
+        }
+        self.dev_servers.last_error.remove(id);
         self.refresh_dev_ports(cx);
         cx.notify();
     }
 
-    /// Cycle a root's role (`Frontend` -> `Backend` -> `Custom`) and persist it.
-    pub(super) fn cycle_dev_role(&mut self, root: &Path, cx: &mut Context<Self>) {
-        let Some(mut cfg) = self.effective_run_config(root) else {
+    /// Auto-detected extra scripts merged with user-saved custom scripts for `root`.
+    /// Returns `(config, is_user_override_or_custom)`.
+    pub(super) fn extra_run_configs(&self, root: &Path) -> Vec<(ProjectRunConfig, bool)> {
+        let primary = self.effective_run_config(root);
+        let auto = if let Some(cached) = self.dev_extra_cache.borrow().get(root).cloned() {
+            cached
+        } else {
+            let detected = crate::dev_server::detect_extra_scripts(root, primary.as_ref());
+            self.dev_extra_cache
+                .borrow_mut()
+                .insert(root.to_path_buf(), detected.clone());
+            detected
+        };
+        let mut out: Vec<(ProjectRunConfig, bool)> = auto.into_iter().map(|c| (c, false)).collect();
+        if let Some(user_list) = self.settings.custom_run_configs.get(root) {
+            for custom in user_list {
+                let Some(name) = custom.name.as_deref() else {
+                    continue;
+                };
+                if let Some(existing) = out
+                    .iter_mut()
+                    .find(|(c, _)| c.name.as_deref() == Some(name))
+                {
+                    *existing = (custom.clone(), true);
+                } else {
+                    out.push((custom.clone(), true));
+                }
+            }
+        }
+        out
+    }
+
+    /// Lookup the effective run config for a specific `DevServerId`.
+    pub(super) fn effective_config_for(&self, id: &DevServerId) -> Option<ProjectRunConfig> {
+        match &id.name {
+            None => self.effective_run_config(&id.root),
+            Some(name) => self
+                .extra_run_configs(&id.root)
+                .into_iter()
+                .find(|(c, _)| c.name.as_deref() == Some(name.as_str()))
+                .map(|(c, _)| c),
+        }
+    }
+
+    fn save_config_for(&mut self, id: &DevServerId, config: ProjectRunConfig, cx: &mut Context<Self>) {
+        if let Some(name) = &id.name {
+            let mut cfg = config;
+            cfg.name = Some(name.clone());
+            let list = self
+                .settings
+                .custom_run_configs
+                .entry(id.root.clone())
+                .or_default();
+            if let Some(existing) = list.iter_mut().find(|c| c.name.as_deref() == Some(name.as_str()))
+            {
+                *existing = cfg;
+            } else {
+                list.push(cfg);
+            }
+            let _ = self.settings.save();
+            self.refresh_dev_ports(cx);
+            cx.notify();
+        } else {
+            self.save_run_config(id.root.clone(), config, cx);
+        }
+    }
+
+    fn delete_custom_script(&mut self, id: &DevServerId, cx: &mut Context<Self>) {
+        let Some(name) = &id.name else {
+            return;
+        };
+        self.clear_external_port_for_id(id);
+        self.dev_servers.stop(id);
+        self.dev_servers.last_error.remove(id);
+        if let Some(list) = self.settings.custom_run_configs.get_mut(&id.root) {
+            list.retain(|c| c.name.as_deref() != Some(name.as_str()));
+            if list.is_empty() {
+                self.settings.custom_run_configs.remove(&id.root);
+            }
+        }
+        let _ = self.settings.save();
+        self.dev_extra_cache.borrow_mut().remove(&id.root);
+        if self.dev_config_editing.as_ref() == Some(id) {
+            self.dev_config_editing = None;
+        }
+        self.refresh_dev_ports(cx);
+        cx.notify();
+    }
+
+    /// Cycle an entry's role (`Frontend` -> `Backend` -> `Custom`) and persist it.
+    pub(super) fn cycle_dev_role(&mut self, id: &DevServerId, cx: &mut Context<Self>) {
+        let Some(mut cfg) = self.effective_config_for(id) else {
             return;
         };
         cfg.role = cfg.role.next();
         cfg.auto_detected = false;
-        self.save_run_config(root.to_path_buf(), cfg, cx);
+        self.save_config_for(id, cfg, cx);
     }
 
-    /// Probe listening TCP ports in the background for all active roots and managed processes.
-    pub(super) fn refresh_dev_ports(&self, cx: &mut Context<Self>) {
+    /// Collect all listening ports across primary and extra/custom dev server entries.
+    fn collect_dev_ports(&self) -> Vec<u16> {
         let mut ports = HashSet::new();
         for root in self.active_roots() {
             if let Some(port) = self
@@ -181,13 +284,23 @@ impl Workspace {
             {
                 ports.insert(port);
             }
+            for (cfg, _) in self.extra_run_configs(&root) {
+                if let Some(port) = cfg.effective_port() {
+                    ports.insert(port);
+                }
+            }
         }
         for proc in self.dev_servers.managed.values() {
             if let Some(port) = proc.port {
                 ports.insert(port);
             }
         }
-        let port_list: Vec<u16> = ports.into_iter().collect();
+        ports.into_iter().collect()
+    }
+
+    /// Probe listening TCP ports in the background for all active roots and managed processes.
+    pub(super) fn refresh_dev_ports(&self, cx: &mut Context<Self>) {
+        let port_list = self.collect_dev_ports();
         if port_list.is_empty() {
             return;
         }
@@ -229,34 +342,34 @@ impl Workspace {
                             drained.push(ev);
                         }
                     }
-                    let mut updated_roots = HashSet::new();
+                    let mut updated_ids = HashSet::new();
                     for ev in drained {
                         changed = true;
                         match ev {
-                            DevServerEvent::Output { root, line } => {
-                                s.dev_servers.push_log(&root, &line);
-                                updated_roots.insert(root);
+                            DevServerEvent::Output { id, line } => {
+                                s.dev_servers.push_log(&id, &line);
+                                updated_ids.insert(id);
                             }
-                            DevServerEvent::Exited { root, pid, code } => {
+                            DevServerEvent::Exited { id, pid, code } => {
                                 let msg = match code {
                                     Some(c) => format!("Process (pid {pid}) exited with code {c}"),
                                     None => format!("Process (pid {pid}) exited"),
                                 };
-                                s.dev_servers.push_log(&root, &msg);
-                                updated_roots.insert(root);
+                                s.dev_servers.push_log(&id, &msg);
+                                updated_ids.insert(id);
                             }
                         }
                     }
 
                     // Follow active log tab if scrolled to bottom.
-                    for root in updated_roots {
+                    for id in updated_ids {
                         let showing = matches!(
                             &s.tabs[s.active].kind,
-                            TabKind::DevServerLog(r) if r == &root
+                            TabKind::DevServerLog(r) if r == &id
                         );
                         if showing
-                            && let Some(scroll) = s.dev_log_scroll.get(&root)
-                            && let Some(lines) = s.dev_servers.logs.get(&root)
+                            && let Some(scroll) = s.dev_log_scroll.get(&id)
+                            && let Some(lines) = s.dev_servers.logs.get(&id)
                         {
                             let len = lines.len();
                             let at_bottom = {
@@ -275,19 +388,19 @@ impl Workspace {
 
                     // 2. Reap exited managed processes.
                     let mut exited = Vec::new();
-                    for (root, proc) in &mut s.dev_servers.managed {
+                    for (id, proc) in &mut s.dev_servers.managed {
                         if let Some(code) = proc.try_wait() {
-                            exited.push((root.clone(), proc.pid, code));
+                            exited.push((id.clone(), proc.pid, code));
                         }
                     }
-                    for (root, pid, code) in exited {
+                    for (id, pid, code) in exited {
                         changed = true;
-                        s.dev_servers.managed.remove(&root);
+                        s.dev_servers.managed.remove(&id);
                         let msg = match code {
                             Some(c) => format!("Process (pid {pid}) exited with code {c}"),
                             None => format!("Process (pid {pid}) exited"),
                         };
-                        s.dev_servers.push_log(&root, &msg);
+                        s.dev_servers.push_log(&id, &msg);
                     }
 
                     // 3. Stop polling when nothing is managed and the popover is closed.
@@ -306,21 +419,7 @@ impl Workspace {
 
                     // 4. Refresh external ports every 3 seconds.
                     if tick % 3 == 0 {
-                        let mut ports = HashSet::new();
-                        for root in s.active_roots() {
-                            if let Some(port) = s
-                                .effective_run_config(&root)
-                                .and_then(|c| c.effective_port())
-                            {
-                                ports.insert(port);
-                            }
-                        }
-                        for proc in s.dev_servers.managed.values() {
-                            if let Some(port) = proc.port {
-                                ports.insert(port);
-                            }
-                        }
-                        Some(ports.into_iter().collect::<Vec<u16>>())
+                        Some(s.collect_dev_ports())
                     } else {
                         Some(Vec::new())
                     }
@@ -349,15 +448,15 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn start_dev_root(&mut self, root: &Path, cx: &mut Context<Self>) {
-        let Some(cfg) = self.effective_run_config(root) else {
+    pub(super) fn start_dev_entry(&mut self, id: &DevServerId, cx: &mut Context<Self>) {
+        let Some(cfg) = self.effective_config_for(id) else {
             self.dev_servers
                 .last_error
-                .insert(root.to_path_buf(), "No run command configured".to_string());
+                .insert(id.clone(), "No run command configured".to_string());
             cx.notify();
             return;
         };
-        match self.dev_servers.status_for(root, Some(&cfg)) {
+        match self.dev_servers.status_for(id, Some(&cfg)) {
             RootRuntimeStatus::RunningManaged { .. } => return,
             RootRuntimeStatus::RunningExternal {
                 pid,
@@ -365,7 +464,7 @@ impl Workspace {
                 port,
             } => {
                 self.dev_servers.last_error.insert(
-                    root.to_path_buf(),
+                    id.clone(),
                     format!("Port {port} is already in use by {process_name} (PID {pid})"),
                 );
                 cx.notify();
@@ -373,8 +472,8 @@ impl Workspace {
             }
             RootRuntimeStatus::Stopped => {}
         }
-        if let Err(err) = self.dev_servers.start(root, &cfg) {
-            self.dev_servers.last_error.insert(root.to_path_buf(), err);
+        if let Err(err) = self.dev_servers.start(id, &cfg) {
+            self.dev_servers.last_error.insert(id.clone(), err);
         } else {
             self.ensure_dev_poll_loop(cx);
             self.refresh_dev_ports(cx);
@@ -382,41 +481,41 @@ impl Workspace {
         cx.notify();
     }
 
-    fn clear_external_port_for_root(&mut self, root: &Path) {
-        if let Some(port) = self.dev_servers.managed.get(root).and_then(|p| p.port) {
+    fn clear_external_port_for_id(&mut self, id: &DevServerId) {
+        if let Some(port) = self.dev_servers.managed.get(id).and_then(|p| p.port) {
             self.dev_servers.external_ports.remove(&port);
         }
         if let Some(port) = self
-            .effective_run_config(root)
+            .effective_config_for(id)
             .and_then(|c| c.effective_port())
         {
             self.dev_servers.external_ports.remove(&port);
         }
     }
 
-    pub(super) fn stop_dev_root(&mut self, root: &Path, cx: &mut Context<Self>) {
-        self.clear_external_port_for_root(root);
-        self.dev_servers.stop(root);
-        self.dev_servers.last_error.remove(root);
+    pub(super) fn stop_dev_entry(&mut self, id: &DevServerId, cx: &mut Context<Self>) {
+        self.clear_external_port_for_id(id);
+        self.dev_servers.stop(id);
+        self.dev_servers.last_error.remove(id);
         self.refresh_dev_ports(cx);
         cx.notify();
     }
 
-    pub(super) fn restart_dev_root(&mut self, root: &Path, cx: &mut Context<Self>) {
-        self.clear_external_port_for_root(root);
-        self.dev_servers.stop(root);
-        self.start_dev_root(root, cx);
+    pub(super) fn restart_dev_entry(&mut self, id: &DevServerId, cx: &mut Context<Self>) {
+        self.clear_external_port_for_id(id);
+        self.dev_servers.stop(id);
+        self.start_dev_entry(id, cx);
     }
 
-    pub(super) fn stop_external_dev_root(
+    pub(super) fn stop_external_dev_entry(
         &mut self,
-        root: &Path,
+        id: &DevServerId,
         pid: u32,
         cx: &mut Context<Self>,
     ) {
-        self.clear_external_port_for_root(root);
-        self.dev_servers.last_error.remove(root);
-        let root_buf = root.to_path_buf();
+        self.clear_external_port_for_id(id);
+        self.dev_servers.last_error.remove(id);
+        let id_buf = id.clone();
         cx.spawn(async move |this, cx| {
             let ok = cx
                 .background_executor()
@@ -425,12 +524,12 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 if ok {
                     s.dev_servers.push_log(
-                        &root_buf,
+                        &id_buf,
                         &format!("Sent SIGTERM to external process (pid {pid})"),
                     );
                 } else {
                     s.dev_servers.last_error.insert(
-                        root_buf.clone(),
+                        id_buf.clone(),
                         format!("Could not stop external process (PID {pid})"),
                     );
                 }
@@ -451,60 +550,62 @@ impl Workspace {
 
     pub(super) fn start_all_dev_roots(&mut self, cx: &mut Context<Self>) {
         for root in self.active_roots() {
-            if let Some(cfg) = self.effective_run_config(&root)
+            let id = DevServerId::primary(root);
+            if let Some(cfg) = self.effective_config_for(&id)
                 && matches!(
-                    self.dev_servers.status_for(&root, Some(&cfg)),
+                    self.dev_servers.status_for(&id, Some(&cfg)),
                     RootRuntimeStatus::Stopped
                 )
             {
-                self.start_dev_root(&root, cx);
+                self.start_dev_entry(&id, cx);
             }
         }
     }
 
     pub(super) fn stop_all_dev_roots(&mut self, cx: &mut Context<Self>) {
-        for root in self.active_roots() {
-            self.clear_external_port_for_root(&root);
-            self.dev_servers.stop(&root);
-            self.dev_servers.last_error.remove(&root);
+        let managed_ids: Vec<DevServerId> = self.dev_servers.managed.keys().cloned().collect();
+        for id in managed_ids {
+            self.clear_external_port_for_id(&id);
+            self.dev_servers.stop(&id);
+            self.dev_servers.last_error.remove(&id);
         }
         self.refresh_dev_ports(cx);
         cx.notify();
     }
 
-    pub(super) fn open_dev_server_log(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let scroll = self.dev_log_scroll.entry(root.clone()).or_default().clone();
-        let len = self.dev_servers.logs.get(&root).map_or(0, VecDeque::len);
-        self.open(TabKind::DevServerLog(root), cx);
+    pub(super) fn open_dev_server_log(&mut self, id: DevServerId, cx: &mut Context<Self>) {
+        let scroll = self.dev_log_scroll.entry(id.clone()).or_default().clone();
+        let len = self.dev_servers.logs.get(&id).map_or(0, VecDeque::len);
+        self.open(TabKind::DevServerLog(id), cx);
         scroll.scroll_to_item(len.saturating_sub(1), ScrollStrategy::Bottom);
     }
 
     pub(super) fn dev_server_log_view(
         &self,
-        root: &Path,
+        id: &DevServerId,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
-        let cfg = self.effective_run_config(root);
-        let status = self.dev_servers.status_for(root, cfg.as_ref());
+        let cfg = self.effective_config_for(id);
+        let status = self.dev_servers.status_for(id, cfg.as_ref());
         let (dot_color, status_text) = status_summary(&status, cfg.as_ref(), colors);
         let lines: Rc<Vec<SharedString>> = Rc::new(
             self.dev_servers
                 .logs
-                .get(root)
+                .get(id)
                 .map(|l| l.iter().cloned().map(SharedString::from).collect())
                 .unwrap_or_default(),
         );
         let scroll = self
             .dev_log_scroll
-            .get(root)
+            .get(id)
             .cloned()
             .unwrap_or_default();
 
         let is_managed = matches!(status, RootRuntimeStatus::RunningManaged { .. });
-        let root_start = root.to_path_buf();
-        let root_stop = root.to_path_buf();
-        let root_restart = root.to_path_buf();
+        let id_start = id.clone();
+        let id_stop = id.clone();
+        let id_restart = id.clone();
 
         let controls = row()
             .gap(px(4.))
@@ -518,7 +619,7 @@ impl Workspace {
                         colors.green_tint,
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.start_dev_root(&root_start, cx);
+                        s.start_dev_entry(&id_start, cx);
                     })),
                 )
             })
@@ -532,7 +633,7 @@ impl Workspace {
                         colors.blue_tint,
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.restart_dev_root(&root_restart, cx);
+                        s.restart_dev_entry(&id_restart, cx);
                     })),
                 )
                 .child(
@@ -544,7 +645,7 @@ impl Workspace {
                         colors.red_tint,
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.stop_dev_root(&root_stop, cx);
+                        s.stop_dev_entry(&id_stop, cx);
                     })),
                 )
             });
@@ -552,7 +653,7 @@ impl Workspace {
         let header = super::panes::pane_header(
             colors,
             Glyph::Terminal,
-            &format!("{} — dev server", folder(root)),
+            &format!("{} — dev server", id.display_name()),
             row()
                 .gap_3()
                 .font_family(crate::theme::ui_font())
@@ -625,6 +726,7 @@ impl Workspace {
         if self.dev_servers_open {
             self.dev_servers_open = false;
             self.dev_config_editing = None;
+            self.dev_adding_script = false;
             cx.notify();
         }
     }
@@ -644,18 +746,102 @@ impl Workspace {
         }
     }
 
+    fn begin_add_custom_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dev_adding_script {
+            self.dev_adding_script = false;
+            cx.notify();
+            return;
+        }
+        self.dev_config_editing = None;
+        self.dev_add_root = self.active_roots().into_iter().next();
+        self.dev_name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dev_cmd_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dev_port_input.update(cx, |input, cx| {
+            *input = InputState::new(window, cx)
+                .placeholder("optional")
+                .validate(|v, _| v.chars().all(|c| c.is_ascii_digit()));
+        });
+        self.dev_adding_script = true;
+        cx.notify();
+    }
+
+    fn cycle_add_script_root(&mut self, cx: &mut Context<Self>) {
+        let roots = self.active_roots();
+        if roots.is_empty() {
+            return;
+        }
+        let next = match self
+            .dev_add_root
+            .as_ref()
+            .and_then(|cur| roots.iter().position(|r| r == cur))
+        {
+            Some(idx) => roots[(idx + 1) % roots.len()].clone(),
+            None => roots[0].clone(),
+        };
+        self.dev_add_root = Some(next);
+        cx.notify();
+    }
+
+    fn save_new_custom_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.active_roots();
+        let Some(root) = self
+            .dev_add_root
+            .clone()
+            .filter(|r| roots.contains(r))
+            .or_else(|| roots.into_iter().next())
+        else {
+            return;
+        };
+        let name = self.dev_name_input.read(cx).value().trim().to_string();
+        let cmd = self.dev_cmd_input.read(cx).value().trim().to_string();
+        let port_str = self.dev_port_input.read(cx).value().trim().to_string();
+        if name.is_empty() || cmd.is_empty() {
+            return;
+        }
+        let port = if port_str.is_empty() {
+            None
+        } else {
+            match port_str.parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => return,
+            }
+        };
+        let id = DevServerId::named(root, name.clone());
+        let cfg = ProjectRunConfig {
+            name: Some(name),
+            role: ProjectRole::Custom,
+            command: cmd,
+            port,
+            default_port: port,
+            env: std::collections::BTreeMap::new(),
+            auto_detected: false,
+            from_repo_config: false,
+        };
+        self.dev_adding_script = false;
+        self.dev_name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dev_cmd_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dev_port_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.save_config_for(&id, cfg, cx);
+    }
+
     fn begin_edit_dev_config(
         &mut self,
-        root: PathBuf,
+        id: DevServerId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dev_config_editing.as_ref() == Some(&root) {
+        if self.dev_config_editing.as_ref() == Some(&id) {
             self.dev_config_editing = None;
             cx.notify();
             return;
         }
-        let cfg = self.effective_run_config(&root);
+        self.dev_adding_script = false;
+        let cfg = self.effective_config_for(&id);
         let cmd_val = cfg
             .as_ref()
             .map(|c| c.command.clone())
@@ -680,13 +866,13 @@ impl Workspace {
                 .validate(|v, _| v.chars().all(|c| c.is_ascii_digit()));
             input.set_value(port_val, window, cx);
         });
-        self.dev_config_editing = Some(root);
+        self.dev_config_editing = Some(id);
         cx.notify();
     }
 
     fn save_edited_dev_config(
         &mut self,
-        root: &Path,
+        id: &DevServerId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -699,7 +885,7 @@ impl Workspace {
                 Ok(p) if p > 0 => Some(p),
                 _ => {
                     self.dev_servers.last_error.insert(
-                        root.to_path_buf(),
+                        id.clone(),
                         "Port must be between 1 and 65535".to_string(),
                     );
                     cx.notify();
@@ -708,8 +894,9 @@ impl Workspace {
             }
         };
 
-        let existing = self.effective_run_config(root);
+        let existing = self.effective_config_for(id);
         let cfg = ProjectRunConfig {
+            name: id.name.clone(),
             role: existing.as_ref().map_or(ProjectRole::Custom, |c| c.role),
             command: cmd,
             port,
@@ -718,20 +905,23 @@ impl Workspace {
             auto_detected: false,
             from_repo_config: false,
         };
-        self.dev_servers.last_error.remove(root);
+        self.dev_servers.last_error.remove(id);
         self.dev_config_editing = None;
         self.dev_cmd_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.dev_port_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.save_run_config(root.to_path_buf(), cfg, cx);
+        self.save_config_for(id, cfg, cx);
     }
 
     /// Most recent live dev-server crash across the current project's active roots.
     pub(super) fn active_live_crash(&self) -> Option<crate::dev_server::LiveCrash> {
-        self.active_roots()
-            .into_iter()
-            .filter_map(|root| self.dev_servers.live_crashes.get(&root))
+        let roots = self.active_roots();
+        self.dev_servers
+            .live_crashes
+            .iter()
+            .filter(|(id, _)| roots.contains(&id.root))
+            .map(|(_, crash)| crash)
             .max_by_key(|crash| crash.at_unix_ms)
             .cloned()
     }
@@ -832,11 +1022,22 @@ impl Workspace {
         let mut managed_count = 0usize;
         let mut external_count = 0usize;
         for root in &roots {
+            let primary_id = DevServerId::primary(root.clone());
             let cfg = self.effective_run_config(root);
-            match self.dev_servers.status_for(root, cfg.as_ref()) {
+            match self.dev_servers.status_for(&primary_id, cfg.as_ref()) {
                 RootRuntimeStatus::RunningManaged { .. } => managed_count += 1,
                 RootRuntimeStatus::RunningExternal { .. } => external_count += 1,
                 RootRuntimeStatus::Stopped => {}
+            }
+            for (extra_cfg, _) in self.extra_run_configs(root) {
+                if let Some(name) = extra_cfg.name.as_deref() {
+                    let extra_id = DevServerId::named(root.clone(), name);
+                    match self.dev_servers.status_for(&extra_id, Some(&extra_cfg)) {
+                        RootRuntimeStatus::RunningManaged { .. } => managed_count += 1,
+                        RootRuntimeStatus::RunningExternal { .. } => external_count += 1,
+                        RootRuntimeStatus::Stopped => {}
+                    }
+                }
             }
         }
         let active_count = managed_count + external_count;
@@ -895,17 +1096,137 @@ impl Workspace {
         let small = px(crate::theme::scaled_ui(11.));
 
         let mut any_stopped_with_cfg = false;
-        let mut any_managed = false;
-        for root in &roots {
+        let mut any_managed = !self.dev_servers.managed.is_empty();
+        let mut entries: Vec<(DevServerId, Option<ProjectRunConfig>, bool, bool)> = Vec::new();
+        for (i, root) in roots.iter().enumerate() {
+            let primary_id = DevServerId::primary(root.clone());
             let cfg = self.effective_run_config(root);
-            match self.dev_servers.status_for(root, cfg.as_ref()) {
+            match self.dev_servers.status_for(&primary_id, cfg.as_ref()) {
                 RootRuntimeStatus::RunningManaged { .. } => any_managed = true,
                 RootRuntimeStatus::Stopped if cfg.is_some() => any_stopped_with_cfg = true,
                 _ => {}
             }
+            entries.push((primary_id, cfg, i == 0, false));
+            for (extra_cfg, is_user_custom) in self.extra_run_configs(root) {
+                if let Some(name) = extra_cfg.name.as_deref() {
+                    let extra_id = DevServerId::named(root.clone(), name);
+                    if matches!(
+                        self.dev_servers.status_for(&extra_id, Some(&extra_cfg)),
+                        RootRuntimeStatus::RunningManaged { .. }
+                    ) {
+                        any_managed = true;
+                    }
+                    entries.push((extra_id, Some(extra_cfg), false, is_user_custom));
+                }
+            }
         }
 
         let mut list = col().gap(px(6.));
+        if self.dev_adding_script {
+            let selected_root = self
+                .dev_add_root
+                .as_ref()
+                .filter(|r| roots.contains(*r))
+                .or_else(|| roots.first())
+                .cloned();
+            let repo_label = selected_root
+                .as_ref()
+                .map(|r| folder(r))
+                .unwrap_or_else(|| "Repo".to_string());
+            let multi_repo = roots.len() > 1;
+            list = list.child(
+                col()
+                    .p(px(8.))
+                    .gap(px(6.))
+                    .rounded(px(colors.corner(8.)))
+                    .bg(rgb(super::side::blend(colors.background, colors.panel, 0.55)))
+                    .border_1()
+                    .border_color(rgb(colors.blue))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(12.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Add custom script"),
+                            )
+                            .when(multi_repo, |s| {
+                                s.child(
+                                    small_pill_button(
+                                        colors,
+                                        "dev-add-repo",
+                                        repo_label,
+                                        colors.muted,
+                                        colors.hover,
+                                    )
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Click to switch repository").build(w, cx)
+                                    })
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.cycle_add_script_root(cx);
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .child(label(colors, "Name").text_size(small))
+                                    .child(Input::new(&self.dev_name_input).small()),
+                            )
+                            .child(
+                                col()
+                                    .w(px(86.))
+                                    .gap(px(3.))
+                                    .child(label(colors, "Port").text_size(small))
+                                    .child(Input::new(&self.dev_port_input).small()),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .gap(px(3.))
+                            .child(label(colors, "Command").text_size(small))
+                            .child(Input::new(&self.dev_cmd_input).small()),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                small_pill_button(
+                                    colors,
+                                    "dev-add-cancel",
+                                    "Cancel",
+                                    colors.muted,
+                                    colors.hover,
+                                )
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.dev_adding_script = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                small_pill_button(
+                                    colors,
+                                    "dev-add-save",
+                                    "Add",
+                                    colors.blue,
+                                    colors.blue_tint,
+                                )
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.save_new_custom_script(window, cx);
+                                })),
+                            ),
+                    ),
+            );
+        }
+
         if roots.is_empty() {
             list = list.child(
                 div()
@@ -916,25 +1237,34 @@ impl Workspace {
                     .child("Open a project folder to run dev servers."),
             );
         } else {
-            for (i, root) in roots.iter().enumerate() {
-                let cfg = self.effective_run_config(root);
-                let status = self.dev_servers.status_for(root, cfg.as_ref());
+            for (i, (id, cfg, is_primary, is_user_custom)) in entries.into_iter().enumerate() {
+                let status = self.dev_servers.status_for(&id, cfg.as_ref());
                 let (dot_color, status_text) = status_summary(&status, cfg.as_ref(), colors);
-                let is_editing = self.dev_config_editing.as_ref() == Some(root);
-                let err = self.dev_servers.last_error.get(root).cloned();
-                let is_primary = i == 0;
+                let is_editing = self.dev_config_editing.as_ref() == Some(&id);
+                let err = self.dev_servers.last_error.get(&id).cloned();
+                let is_named = id.name.is_some();
 
-                let root_role = root.clone();
-                let root_start = root.clone();
-                let root_stop = root.clone();
-                let root_restart = root.clone();
-                let root_logs = root.clone();
-                let root_edit = root.clone();
-                let root_save = root.clone();
-                let root_reset = root.clone();
-                let root_ext = root.clone();
+                let id_role = id.clone();
+                let id_start = id.clone();
+                let id_stop = id.clone();
+                let id_restart = id.clone();
+                let id_logs = id.clone();
+                let id_edit = id.clone();
+                let id_save = id.clone();
+                let id_reset = id.clone();
+                let id_delete = id.clone();
+                let id_ext = id.clone();
+
+                let title_text = if let Some(script_name) = &id.name {
+                    script_name.clone()
+                } else if is_primary {
+                    format!("{} (Primary)", folder(&id.root))
+                } else {
+                    folder(&id.root)
+                };
 
                 let mut card = col()
+                    .when(is_named, |s| s.ml(px(14.)))
                     .p(px(8.))
                     .gap(px(6.))
                     .rounded(px(colors.corner(8.)))
@@ -957,11 +1287,7 @@ impl Workspace {
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .child(if is_primary {
-                                                format!("{} (Primary)", folder(root))
-                                            } else {
-                                                folder(root)
-                                            }),
+                                            .child(title_text),
                                     )
                                     .when_some(cfg.as_ref(), |s, c| {
                                         let (fg, bg) = role_colors(c.role, colors);
@@ -977,7 +1303,7 @@ impl Workspace {
                                                 Tooltip::new("Click to cycle role").build(w, cx)
                                             })
                                             .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.cycle_dev_role(&root_role, cx);
+                                                s.cycle_dev_role(&id_role, cx);
                                             })),
                                         )
                                     })
@@ -1015,7 +1341,7 @@ impl Workspace {
                                                     "Start dev server",
                                                 )
                                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                                    s.start_dev_root(&root_start, cx);
+                                                    s.start_dev_entry(&id_start, cx);
                                                 })),
                                             )
                                         },
@@ -1031,7 +1357,7 @@ impl Workspace {
                                                     "Restart dev server",
                                                 )
                                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                                    s.restart_dev_root(&root_restart, cx);
+                                                    s.restart_dev_entry(&id_restart, cx);
                                                 })),
                                             )
                                             .child(
@@ -1042,7 +1368,7 @@ impl Workspace {
                                                     "Stop dev server",
                                                 )
                                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                                    s.stop_dev_root(&root_stop, cx);
+                                                    s.stop_dev_entry(&id_stop, cx);
                                                 })),
                                             )
                                         },
@@ -1064,7 +1390,7 @@ impl Workspace {
                                                     colors.red_tint,
                                                 )
                                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                                    s.stop_external_dev_root(&root_ext, pid, cx);
+                                                    s.stop_external_dev_entry(&id_ext, pid, cx);
                                                 })),
                                             )
                                         },
@@ -1077,7 +1403,7 @@ impl Workspace {
                                             "View dev server logs",
                                         )
                                         .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.open_dev_server_log(root_logs.clone(), cx);
+                                            s.open_dev_server_log(id_logs.clone(), cx);
                                         })),
                                     )
                                     .child(
@@ -1092,9 +1418,22 @@ impl Workspace {
                                             },
                                         )
                                         .on_click(cx.listener(move |s, _, window, cx| {
-                                            s.begin_edit_dev_config(root_edit.clone(), window, cx);
+                                            s.begin_edit_dev_config(id_edit.clone(), window, cx);
                                         })),
-                                    ),
+                                    )
+                                    .when(is_named && is_user_custom, |s| {
+                                        s.child(
+                                            compact_icon_button(
+                                                colors,
+                                                ("dev-delete", i),
+                                                IconName::Delete,
+                                                "Remove custom script",
+                                            )
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.delete_custom_script(&id_delete, cx);
+                                            })),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -1150,7 +1489,14 @@ impl Workspace {
                 }
 
                 if is_editing {
-                    let has_override = self.settings.run_configs.contains_key(root);
+                    let has_override = if let Some(name) = &id.name {
+                        self.settings
+                            .custom_run_configs
+                            .get(&id.root)
+                            .is_some_and(|list| list.iter().any(|c| c.name.as_deref() == Some(name.as_str())))
+                    } else {
+                        self.settings.run_configs.contains_key(&id.root)
+                    };
                     card = card.child(
                         col()
                             .pt(px(6.))
@@ -1191,7 +1537,7 @@ impl Workspace {
                                                 colors.hover,
                                             )
                                             .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.reset_run_config(&root_reset, cx);
+                                                s.reset_run_config(&id_reset, cx);
                                             })),
                                         )
                                     })
@@ -1204,7 +1550,7 @@ impl Workspace {
                                             colors.blue_tint,
                                         )
                                         .on_click(cx.listener(move |s, _, window, cx| {
-                                            s.save_edited_dev_config(&root_save, window, cx);
+                                            s.save_edited_dev_config(&id_save, window, cx);
                                         })),
                                     ),
                             ),
@@ -1248,6 +1594,23 @@ impl Workspace {
                     .child(
                         row()
                             .gap(px(6.))
+                            .when(!roots.is_empty(), |s| {
+                                s.child(
+                                    small_pill_button(
+                                        colors,
+                                        "dev-add-script",
+                                        "+ Script",
+                                        colors.blue,
+                                        colors.blue_tint,
+                                    )
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Add a custom script").build(w, cx)
+                                    })
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.begin_add_custom_script(window, cx);
+                                    })),
+                                )
+                            })
                             .when(any_stopped_with_cfg, |s| {
                                 s.child(
                                     small_pill_button(
@@ -1296,24 +1659,47 @@ impl Workspace {
         let small = px(crate::theme::scaled_ui(11.));
 
         let mut any_stopped_with_cfg = false;
-        let mut any_managed = false;
-        let mut rows = col().gap(px(4.));
-
-        for (i, root) in roots.iter().enumerate() {
+        let mut any_managed = !self.dev_servers.managed.is_empty();
+        let mut entries: Vec<(DevServerId, Option<ProjectRunConfig>)> = Vec::new();
+        for root in &roots {
+            let primary_id = DevServerId::primary(root.clone());
             let cfg = self.effective_run_config(root);
-            let status = self.dev_servers.status_for(root, cfg.as_ref());
-            match status {
+            match self.dev_servers.status_for(&primary_id, cfg.as_ref()) {
                 RootRuntimeStatus::RunningManaged { .. } => any_managed = true,
                 RootRuntimeStatus::Stopped if cfg.is_some() => any_stopped_with_cfg = true,
                 _ => {}
             }
+            entries.push((primary_id, cfg));
+            for (extra_cfg, _) in self.extra_run_configs(root) {
+                if let Some(name) = extra_cfg.name.as_deref() {
+                    let extra_id = DevServerId::named(root.clone(), name);
+                    if matches!(
+                        self.dev_servers.status_for(&extra_id, Some(&extra_cfg)),
+                        RootRuntimeStatus::RunningManaged { .. }
+                    ) {
+                        any_managed = true;
+                    }
+                    entries.push((extra_id, Some(extra_cfg)));
+                }
+            }
+        }
+        let mut rows = col().gap(px(4.));
+
+        for (i, (id, cfg)) in entries.into_iter().enumerate() {
+            let status = self.dev_servers.status_for(&id, cfg.as_ref());
             let (dot_color, status_text) = status_summary(&status, cfg.as_ref(), colors);
-            let root_start = root.clone();
-            let root_stop = root.clone();
-            let root_logs = root.clone();
+            let is_named = id.name.is_some();
+            let display_label = id
+                .name
+                .clone()
+                .unwrap_or_else(|| folder(&id.root));
+            let id_start = id.clone();
+            let id_stop = id.clone();
+            let id_logs = id.clone();
 
             rows = rows.child(
                 row()
+                    .when(is_named, |s| s.pl(px(12.)))
                     .h(px(26.))
                     .px(px(6.))
                     .gap(px(6.))
@@ -1325,10 +1711,11 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(crate::theme::scaled_ui(12.)))
+                            .when(is_named, |s| s.text_color(rgb(colors.muted)))
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(folder(root)),
+                            .child(display_label),
                     )
                     .child(
                         div()
@@ -1347,7 +1734,7 @@ impl Workspace {
                                     "Start dev server",
                                 )
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.start_dev_root(&root_start, cx);
+                                    s.start_dev_entry(&id_start, cx);
                                 })),
                             )
                         },
@@ -1363,7 +1750,7 @@ impl Workspace {
                                     "Stop dev server",
                                 )
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.stop_dev_root(&root_stop, cx);
+                                    s.stop_dev_entry(&id_stop, cx);
                                 })),
                             )
                         },
@@ -1376,7 +1763,7 @@ impl Workspace {
                             "View logs",
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.open_dev_server_log(root_logs.clone(), cx);
+                            s.open_dev_server_log(id_logs.clone(), cx);
                         })),
                     ),
             );

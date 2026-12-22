@@ -222,9 +222,10 @@ impl Workspace {
                     .unwrap_or_default();
                 (format!("{name} logs"), folder)
             }
-            TabKind::DevServerLog(root) => {
-                (format!("{} dev", crate::model::folder_name(root)), "Dev server".to_string())
-            }
+            TabKind::DevServerLog(id) => (
+                format!("{} dev", id.display_name()),
+                "Dev server".to_string(),
+            ),
             TabKind::LoginTerminal { label, .. } => (format!("Sign in · {label}"), String::new()),
         }
     }
@@ -270,7 +271,9 @@ impl Workspace {
                     TabKind::Terminal(cwd) => format!("Terminal · {}", full(cwd)),
                     TabKind::TerminalSession { id, cwd } => format!("Terminal {id} · {}", full(cwd)),
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
-                    TabKind::DevServerLog(root) => format!("Dev server logs · {}", full(root)),
+                    TabKind::DevServerLog(id) => {
+                        format!("Dev server logs · {}", id.display_name())
+                    }
                     TabKind::LoginTerminal { cwd, label, .. } => {
                         format!("Sign in · {label}\n{}", full(cwd))
                     }
@@ -510,7 +513,7 @@ impl Workspace {
             TabKind::Terminal(cwd) => return self.terminal_view(cwd, cx),
             TabKind::TerminalSession { id, cwd } => return self.terminal_session_view(*id, cwd, cx),
             TabKind::ServerLog(name, root) => return self.server_log_view(name, root, cx),
-            TabKind::DevServerLog(root) => return self.dev_server_log_view(root, cx),
+            TabKind::DevServerLog(id) => return self.dev_server_log_view(id, cx),
             TabKind::LoginTerminal { id, .. } => return self.login_terminal_view(*id, cx),
             TabKind::Prototype(dir) => {
                 return self.prototype_view(tab_id, dir, window, cx);
@@ -838,7 +841,6 @@ impl Workspace {
             (tint, text, tip, limit.status != LimitStatus::Allowed)
         };
         let tip: SharedString = tip.into();
-        let open = self.usage_open();
         Some(
             self.anchor(
                 "usage",
@@ -849,10 +851,7 @@ impl Workspace {
                     .px(px(6.))
                     .mx(px(-6.))
                     .rounded(px(colors.corner(5.)))
-                    .cursor_pointer()
                     .text_color(rgb(tint))
-                    .hover(|s| s.bg(rgb(colors.hover)))
-                    .when(open, |s| s.bg(rgb(colors.hover)))
                     .when(warning, |s| {
                         s.child(
                             icon(IconName::TriangleAlert)
@@ -861,14 +860,7 @@ impl Workspace {
                         )
                     })
                     .child(text)
-                    .when(!open, |s| {
-                        s.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    })
-                    .on_click(
-                        cx.listener(|s, e: &ClickEvent, _, cx| {
-                            s.toggle_usage(!e.is_keyboard(), cx)
-                        }),
-                    ),
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
             )
             .into_any_element(),
         )

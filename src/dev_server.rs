@@ -41,8 +41,44 @@ impl ProjectRole {
     }
 }
 
+/// Unique identifier for a dev server entry (either a repo's primary server
+/// with `name: None`, or an extra/custom named script with `name: Some(...)`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DevServerId {
+    pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl DevServerId {
+    pub fn primary(root: PathBuf) -> Self {
+        Self { root, name: None }
+    }
+
+    pub fn named(root: PathBuf, name: impl Into<String>) -> Self {
+        Self {
+            root,
+            name: Some(name.into()),
+        }
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.name.is_none()
+    }
+
+    pub fn display_name(&self) -> String {
+        let folder = crate::model::folder_name(&self.root);
+        match &self.name {
+            Some(name) => format!("{folder} · {name}"),
+            None => folder,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRunConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub role: ProjectRole,
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,12 +127,12 @@ pub enum RootRuntimeStatus {
 }
 
 pub enum DevServerEvent {
-    Output { root: PathBuf, line: String },
-    Exited { root: PathBuf, pid: u32, code: Option<i32> },
+    Output { id: DevServerId, line: String },
+    Exited { id: DevServerId, pid: u32, code: Option<i32> },
 }
 
 pub struct ManagedDevProcess {
-    pub root: PathBuf,
+    pub id: DevServerId,
     pub pid: u32,
     pub port: Option<u16>,
     pub command: String,
@@ -153,11 +189,11 @@ pub struct LiveCrash {
 
 #[derive(Default)]
 pub struct DevServerManager {
-    pub managed: HashMap<PathBuf, ManagedDevProcess>,
+    pub managed: HashMap<DevServerId, ManagedDevProcess>,
     pub external_ports: HashMap<u16, ExternalListener>,
-    pub logs: HashMap<PathBuf, VecDeque<String>>,
-    pub last_error: HashMap<PathBuf, String>,
-    pub live_crashes: HashMap<PathBuf, LiveCrash>,
+    pub logs: HashMap<DevServerId, VecDeque<String>>,
+    pub last_error: HashMap<DevServerId, String>,
+    pub live_crashes: HashMap<DevServerId, LiveCrash>,
     pub rx: Option<mpsc::Receiver<DevServerEvent>>,
     tx: Option<mpsc::Sender<DevServerEvent>>,
 }
@@ -173,13 +209,13 @@ impl DevServerManager {
         tx
     }
 
-    pub fn push_log(&mut self, root: &Path, line: &str) {
+    pub fn push_log(&mut self, id: &DevServerId, line: &str) {
         let stamp = chrono::Local::now().format("%H:%M:%S%.3f");
-        let lines = self.logs.entry(root.to_path_buf()).or_default();
+        let lines = self.logs.entry(id.clone()).or_default();
         let mut detected: Option<(String, Option<PathBuf>, Option<usize>)> = None;
         for part in line.lines() {
             lines.push_back(format!("{stamp}  {part}"));
-            if let Some(hit) = detect_crash_in_line(root, part) {
+            if let Some(hit) = detect_crash_in_line(&id.root, part) {
                 detected = Some(hit);
             }
         }
@@ -190,9 +226,9 @@ impl DevServerManager {
             let skip = lines.len().saturating_sub(15);
             let trace_excerpt = lines.iter().skip(skip).cloned().collect::<Vec<_>>().join("\n");
             self.live_crashes.insert(
-                root.to_path_buf(),
+                id.clone(),
                 LiveCrash {
-                    root: root.to_path_buf(),
+                    root: id.root.clone(),
                     summary,
                     trace_excerpt,
                     file_hint,
@@ -204,11 +240,23 @@ impl DevServerManager {
     }
 
     pub fn dismiss_crash(&mut self, root: &Path) {
-        self.live_crashes.remove(root);
+        self.live_crashes.retain(|id, _| id.root != root);
     }
 
-    pub fn status_for(&self, root: &Path, config: Option<&ProjectRunConfig>) -> RootRuntimeStatus {
-        if let Some(proc) = self.managed.get(root) {
+    pub fn latest_crash_for_root(&self, root: &Path) -> Option<&LiveCrash> {
+        self.live_crashes
+            .iter()
+            .filter(|(id, _)| id.root == root)
+            .map(|(_, crash)| crash)
+            .max_by_key(|crash| crash.at_unix_ms)
+    }
+
+    pub fn status_for(
+        &self,
+        id: &DevServerId,
+        config: Option<&ProjectRunConfig>,
+    ) -> RootRuntimeStatus {
+        if let Some(proc) = self.managed.get(id) {
             return RootRuntimeStatus::RunningManaged {
                 pid: proc.pid,
                 port: proc.port,
@@ -227,8 +275,18 @@ impl DevServerManager {
         RootRuntimeStatus::Stopped
     }
 
-    pub fn start(&mut self, root: &Path, config: &ProjectRunConfig) -> Result<u32, String> {
-        if self.managed.contains_key(root) {
+    pub fn running_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self.managed.values().map(|p| p.pid).collect();
+        for ext in self.external_ports.values() {
+            if !pids.contains(&ext.pid) {
+                pids.push(ext.pid);
+            }
+        }
+        pids
+    }
+
+    pub fn start(&mut self, id: &DevServerId, config: &ProjectRunConfig) -> Result<u32, String> {
+        if self.managed.contains_key(id) {
             return Err("Already running".to_string());
         }
         let cmd_text = config.command.trim();
@@ -239,7 +297,7 @@ impl DevServerManager {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-lc")
             .arg(&shell_cmd)
-            .current_dir(root)
+            .current_dir(&id.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -255,22 +313,21 @@ impl DevServerManager {
         let mut child = cmd.spawn().map_err(|e| format!("Failed to start: {e}"))?;
         let pid = child.id();
         let tx = self.sender();
-        let root_buf = root.to_path_buf();
 
         if let Some(stdout) = child.stdout.take() {
-            spawn_pipe_reader(stdout, root_buf.clone(), tx.clone());
+            spawn_pipe_reader(stdout, id.clone(), tx.clone());
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_pipe_reader(stderr, root_buf.clone(), tx);
+            spawn_pipe_reader(stderr, id.clone(), tx);
         }
 
-        self.last_error.remove(root);
-        self.live_crashes.remove(root);
-        self.push_log(root, &format!("$ {shell_cmd} (pid {pid})"));
+        self.last_error.remove(id);
+        self.live_crashes.remove(id);
+        self.push_log(id, &format!("$ {shell_cmd} (pid {pid})"));
         self.managed.insert(
-            root_buf,
+            id.clone(),
             ManagedDevProcess {
-                root: root.to_path_buf(),
+                id: id.clone(),
                 pid,
                 port: config.effective_port(),
                 command: shell_cmd,
@@ -282,27 +339,27 @@ impl DevServerManager {
         Ok(pid)
     }
 
-    pub fn stop(&mut self, root: &Path) -> bool {
-        let Some(mut proc) = self.managed.remove(root) else {
+    pub fn stop(&mut self, id: &DevServerId) -> bool {
+        let Some(mut proc) = self.managed.remove(id) else {
             return false;
         };
         let pid = proc.pid;
         proc.terminate();
-        self.push_log(root, &format!("Stopped process (pid {pid})"));
+        self.push_log(id, &format!("Stopped process (pid {pid})"));
         true
     }
 
     pub fn stop_all(&mut self) {
-        let roots: Vec<PathBuf> = self.managed.keys().cloned().collect();
-        for root in roots {
-            self.stop(&root);
+        let ids: Vec<DevServerId> = self.managed.keys().cloned().collect();
+        for id in ids {
+            self.stop(&id);
         }
     }
 }
 
 fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     reader: R,
-    root: PathBuf,
+    id: DevServerId,
     tx: mpsc::Sender<DevServerEvent>,
 ) {
     std::thread::spawn(move || {
@@ -311,7 +368,7 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
         for line in buf.lines().map_while(Result::ok) {
             if tx
                 .send(DevServerEvent::Output {
-                    root: root.clone(),
+                    id: id.clone(),
                     line,
                 })
                 .is_err()
@@ -411,6 +468,18 @@ pub fn parse_lsof_listeners(stdout: &str) -> HashMap<u16, ExternalListener> {
 }
 
 #[derive(Deserialize)]
+struct RepoScriptEntry {
+    name: String,
+    #[serde(default)]
+    role: Option<ProjectRole>,
+    command: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
 struct RepoRunFile {
     #[serde(default)]
     role: Option<ProjectRole>,
@@ -420,6 +489,41 @@ struct RepoRunFile {
     port: Option<u16>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    scripts: Vec<RepoScriptEntry>,
+}
+
+fn detect_package_manager(root: &Path) -> &'static str {
+    if root.join("bun.lockb").exists() || root.join("bun.lock").exists() {
+        "bun"
+    } else if root.join("pnpm-lock.yaml").exists() {
+        "pnpm"
+    } else if root.join("yarn.lock").exists() {
+        "yarn"
+    } else {
+        "npm"
+    }
+}
+
+fn infer_script_role(name: &str) -> ProjectRole {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("both") || lower.contains("all") || lower.contains("full") {
+        ProjectRole::Custom
+    } else if lower.contains("back") || lower.contains("api") || lower.contains("server") {
+        ProjectRole::Backend
+    } else if lower.contains("front") || lower.contains("web") || lower.contains("client") {
+        ProjectRole::Frontend
+    } else {
+        ProjectRole::Custom
+    }
+}
+
+fn format_pm_run_command(pm: &str, script: &str) -> String {
+    if pm == "npm" && script == "start" {
+        "npm start".to_string()
+    } else {
+        format!("{pm} run {script}")
+    }
 }
 
 /// Auto-detect how to start a project root (`.chat/run.json`, `package.json`, `Cargo.toml`, `go.mod`, Python).
@@ -431,6 +535,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
         && let Some(command) = parsed.command.filter(|c| !c.trim().is_empty())
     {
         return Some(ProjectRunConfig {
+            name: None,
             role: parsed.role.unwrap_or(ProjectRole::Frontend),
             command,
             port: parsed.port,
@@ -445,15 +550,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
     if let Ok(raw) = std::fs::read_to_string(root.join("package.json"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
     {
-        let pm = if root.join("bun.lockb").exists() || root.join("bun.lock").exists() {
-            "bun"
-        } else if root.join("pnpm-lock.yaml").exists() {
-            "pnpm"
-        } else if root.join("yarn.lock").exists() {
-            "yarn"
-        } else {
-            "npm"
-        };
+        let pm = detect_package_manager(root);
         let scripts = json.get("scripts").and_then(|s| s.as_object());
         let script_name = scripts.and_then(|map| {
             ["dev", "start", "serve", "preview"]
@@ -500,15 +597,10 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
                 Some(3000)
             };
 
-            let command = if pm == "npm" && script != "start" {
-                format!("npm run {script}")
-            } else if pm == "npm" {
-                "npm start".to_string()
-            } else {
-                format!("{pm} run {script}")
-            };
+            let command = format_pm_run_command(pm, script);
 
             return Some(ProjectRunConfig {
+                name: None,
                 role: if is_backend {
                     ProjectRole::Backend
                 } else {
@@ -527,6 +619,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
     // 3. Rust (`Cargo.toml`)
     if root.join("Cargo.toml").exists() {
         return Some(ProjectRunConfig {
+            name: None,
             role: ProjectRole::Backend,
             command: "cargo run".to_string(),
             port: None,
@@ -540,6 +633,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
     // 4. Go (`go.mod`)
     if root.join("go.mod").exists() {
         return Some(ProjectRunConfig {
+            name: None,
             role: ProjectRole::Backend,
             command: "go run .".to_string(),
             port: None,
@@ -553,6 +647,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
     // 5. Python (`manage.py`, `pyproject.toml`, `requirements.txt`)
     if root.join("manage.py").exists() {
         return Some(ProjectRunConfig {
+            name: None,
             role: ProjectRole::Backend,
             command: "python3 manage.py runserver".to_string(),
             port: None,
@@ -571,6 +666,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
         .to_lowercase();
         if py_deps.contains("fastapi") || py_deps.contains("uvicorn") {
             return Some(ProjectRunConfig {
+                name: None,
                 role: ProjectRole::Backend,
                 command: "uvicorn main:app --reload".to_string(),
                 port: None,
@@ -582,6 +678,7 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
         }
         if py_deps.contains("flask") {
             return Some(ProjectRunConfig {
+                name: None,
                 role: ProjectRole::Backend,
                 command: "flask run".to_string(),
                 port: None,
@@ -594,6 +691,176 @@ pub fn detect_run_config(root: &Path) -> Option<ProjectRunConfig> {
     }
 
     None
+}
+
+/// Auto-detect extra named scripts from `.chat/run.json` (`scripts` array) and
+/// `package.json` (`runway.scripts` or `scripts` matching `dev:*`, `start:*`, `serve:*`).
+pub fn detect_extra_scripts(
+    root: &Path,
+    primary: Option<&ProjectRunConfig>,
+) -> Vec<ProjectRunConfig> {
+    let mut out = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let primary_cmd = primary.map(|c| c.command.trim());
+
+    let push_unique = |out: &mut Vec<ProjectRunConfig>,
+                       seen: &mut std::collections::HashSet<String>,
+                       cfg: ProjectRunConfig| {
+        let Some(name) = cfg.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+            return;
+        };
+        if cfg.command.trim().is_empty() {
+            return;
+        }
+        if primary_cmd.is_some_and(|pc| pc == cfg.command.trim()) {
+            return;
+        }
+        if seen.insert(name.to_string()) {
+            out.push(cfg);
+        }
+    };
+
+    // 1. Explicit `.chat/run.json` `scripts` array
+    let run_file = root.join(".chat/run.json");
+    if let Ok(raw) = std::fs::read_to_string(&run_file)
+        && let Ok(parsed) = serde_json::from_str::<RepoRunFile>(&raw)
+    {
+        for entry in parsed.scripts {
+            let name = entry.name.trim().to_string();
+            let role = entry.role.unwrap_or_else(|| infer_script_role(&name));
+            push_unique(
+                &mut out,
+                &mut seen_names,
+                ProjectRunConfig {
+                    name: Some(name),
+                    role,
+                    command: entry.command.trim().to_string(),
+                    port: entry.port,
+                    default_port: entry.port,
+                    env: entry.env,
+                    auto_detected: true,
+                    from_repo_config: true,
+                },
+            );
+        }
+    }
+
+    // 2. `package.json`: `runway.scripts` and `dev:*` / `start:*` / `serve:*`
+    if let Ok(raw) = std::fs::read_to_string(root.join("package.json"))
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let pm = detect_package_manager(root);
+        let pkg_scripts = json.get("scripts").and_then(|s| s.as_object());
+
+        if let Some(runway_scripts) = json.get("runway").and_then(|r| r.get("scripts")) {
+            match runway_scripts {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            let body = pkg_scripts
+                                .and_then(|m| m.get(name))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            push_unique(
+                                &mut out,
+                                &mut seen_names,
+                                ProjectRunConfig {
+                                    name: Some(name.to_string()),
+                                    role: infer_script_role(name),
+                                    command: format_pm_run_command(pm, name),
+                                    port: None,
+                                    default_port: extract_port_from_script(body),
+                                    env: BTreeMap::new(),
+                                    auto_detected: true,
+                                    from_repo_config: false,
+                                },
+                            );
+                        }
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for (name, val) in map {
+                        let (cmd, port) = match val {
+                            serde_json::Value::String(s) => {
+                                let port = extract_port_from_script(s);
+                                let cmd = if pkg_scripts.is_some_and(|m| m.contains_key(name)) {
+                                    format_pm_run_command(pm, name)
+                                } else {
+                                    s.trim().to_string()
+                                };
+                                (cmd, port)
+                            }
+                            serde_json::Value::Object(obj) => {
+                                let cmd = obj
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_else(|| format_pm_run_command(pm, name));
+                                let port = obj
+                                    .get("port")
+                                    .and_then(|v| v.as_u64())
+                                    .and_then(|p| u16::try_from(p).ok());
+                                (cmd, port)
+                            }
+                            _ => {
+                                if pkg_scripts.is_some_and(|m| m.contains_key(name)) {
+                                    let body = pkg_scripts
+                                        .and_then(|m| m.get(name))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    (format_pm_run_command(pm, name), extract_port_from_script(body))
+                                } else {
+                                    continue;
+                                }
+                            }
+                        };
+                        push_unique(
+                            &mut out,
+                            &mut seen_names,
+                            ProjectRunConfig {
+                                name: Some(name.clone()),
+                                role: infer_script_role(name),
+                                command: cmd,
+                                port,
+                                default_port: port,
+                                env: BTreeMap::new(),
+                                auto_detected: true,
+                                from_repo_config: false,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(scripts) = pkg_scripts {
+            for (name, val) in scripts {
+                if name.starts_with("dev:")
+                    || name.starts_with("start:")
+                    || name.starts_with("serve:")
+                {
+                    let body = val.as_str().unwrap_or("");
+                    push_unique(
+                        &mut out,
+                        &mut seen_names,
+                        ProjectRunConfig {
+                            name: Some(name.clone()),
+                            role: infer_script_role(name),
+                            command: format_pm_run_command(pm, name),
+                            port: None,
+                            default_port: extract_port_from_script(body),
+                            env: BTreeMap::new(),
+                            auto_detected: true,
+                            from_repo_config: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn extract_port_from_script(script: &str) -> Option<u16> {
@@ -801,6 +1068,7 @@ mod tests {
     #[test]
     fn build_launch_injects_port_env_and_custom_flag() {
         let cfg = ProjectRunConfig {
+            name: None,
             role: ProjectRole::Frontend,
             command: "bun run dev".into(),
             port: Some(5174),
@@ -847,8 +1115,9 @@ mod tests {
     #[test]
     fn status_for_reports_stopped_and_external() {
         let mut mgr = DevServerManager::default();
-        let root = PathBuf::from("/tmp/example-app");
+        let id = DevServerId::primary(PathBuf::from("/tmp/example-app"));
         let cfg = ProjectRunConfig {
+            name: None,
             role: ProjectRole::Frontend,
             command: "npm run dev".into(),
             port: None,
@@ -858,7 +1127,7 @@ mod tests {
             from_repo_config: false,
         };
 
-        assert_eq!(mgr.status_for(&root, Some(&cfg)), RootRuntimeStatus::Stopped);
+        assert_eq!(mgr.status_for(&id, Some(&cfg)), RootRuntimeStatus::Stopped);
 
         mgr.external_ports.insert(
             5173,
@@ -869,7 +1138,7 @@ mod tests {
             },
         );
         assert_eq!(
-            mgr.status_for(&root, Some(&cfg)),
+            mgr.status_for(&id, Some(&cfg)),
             RootRuntimeStatus::RunningExternal {
                 pid: 4242,
                 process_name: "vite".into(),
@@ -881,6 +1150,7 @@ mod tests {
     #[test]
     fn build_launch_handles_npm_and_next_custom_ports() {
         let npm_cfg = ProjectRunConfig {
+            name: None,
             role: ProjectRole::Frontend,
             command: "npm run dev".into(),
             port: Some(4000),
@@ -894,6 +1164,7 @@ mod tests {
         assert!(envs.iter().any(|(k, v)| k == "PORT" && v == "4000"));
 
         let next_cfg = ProjectRunConfig {
+            name: None,
             role: ProjectRole::Frontend,
             command: "npx next dev".into(),
             port: Some(3005),
@@ -979,16 +1250,17 @@ mod tests {
         let canon_root = std::fs::canonicalize(&dir).unwrap();
 
         let mut mgr = DevServerManager::default();
-        mgr.push_log(&dir, "starting server...");
-        mgr.push_log(&dir, "Error: boom at src/server.ts:99:1");
-        let crash = mgr.live_crashes.get(&dir).expect("crash recorded");
+        let id = DevServerId::primary(dir.clone());
+        mgr.push_log(&id, "starting server...");
+        mgr.push_log(&id, "Error: boom at src/server.ts:99:1");
+        let crash = mgr.live_crashes.get(&id).expect("crash recorded");
         assert_eq!(crash.file_hint, Some(canon_root.join("src/server.ts")));
         assert_eq!(crash.line_hint, Some(99));
         assert!(crash.trace_excerpt.contains("starting server..."));
         assert!(crash.trace_excerpt.contains("Error: boom"));
 
         mgr.dismiss_crash(&dir);
-        assert!(!mgr.live_crashes.contains_key(&dir));
+        assert!(!mgr.live_crashes.contains_key(&id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1008,6 +1280,62 @@ mod tests {
         assert!(cfg.from_repo_config);
         assert_eq!(cfg.role, ProjectRole::Backend);
         assert_eq!(cfg.effective_port(), Some(9090));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_extra_scripts_reads_runway_dev_colon_and_repo_run_json() {
+        let dir = std::env::temp_dir().join(format!("chat-extra-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".chat")).unwrap();
+        std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{
+                "scripts": {
+                    "dev": "vite",
+                    "dev:both": "node dev-both.mjs",
+                    "dev:api": "node api.mjs --port 4000",
+                    "build": "vite build"
+                },
+                "runway": {
+                    "scripts": {
+                        "dev:both": "node dev-both.mjs"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".chat/run.json"),
+            r#"{
+                "scripts": [
+                    { "name": "fullstack", "command": "pnpm run dev:both", "port": 3000 }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let primary = detect_run_config(&dir);
+        let extras = detect_extra_scripts(&dir, primary.as_ref());
+        let names: Vec<&str> = extras
+            .iter()
+            .filter_map(|c| c.name.as_deref())
+            .collect();
+        assert!(names.contains(&"fullstack"));
+        assert!(names.contains(&"dev:both"));
+        assert!(names.contains(&"dev:api"));
+        assert!(!names.contains(&"build"));
+        assert_eq!(names.iter().filter(|n| **n == "dev:both").count(), 1);
+
+        let api = extras
+            .iter()
+            .find(|c| c.name.as_deref() == Some("dev:api"))
+            .unwrap();
+        assert_eq!(api.role, ProjectRole::Backend);
+        assert_eq!(api.default_port, Some(4000));
+        assert_eq!(api.command, "pnpm run dev:api");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
