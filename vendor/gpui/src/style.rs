@@ -645,7 +645,7 @@ impl Style {
             // border colour frosts this background instead of drawing a border.
             if let Some(marker) = self
                 .border_color
-                .filter(|color| crate::backdrop_blur_sigma(*color).is_some())
+                .filter(|color| crate::backdrop_effect(*color).is_some())
             {
                 border_color = marker;
             }

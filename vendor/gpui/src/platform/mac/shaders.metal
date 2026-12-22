@@ -1256,7 +1256,31 @@ struct BackdropCompositeParams {
   float2 region_size;
   float2 viewport_size;
   float corner_radii[4];
+  uint mode;
+  float param;
+  float seed;
+  float _pad;
+  float4 bg_color;
 };
+
+static inline uint backdrop_hash_u32(uint h) {
+  h ^= h >> 16; h *= 0x7feb352du;
+  h ^= h >> 15; h *= 0x846ca68bu;
+  return h ^ (h >> 16);
+}
+
+static inline float backdrop_value_noise(float2 p) {
+  float2 i = floor(p);
+  float2 f = fract(p);
+  float2 u = f * f * (3.0 - 2.0 * f);
+  uint ix = uint(int(i.x));
+  uint iy = uint(int(i.y));
+  float a = float(backdrop_hash_u32(ix + backdrop_hash_u32(iy)) >> 8) / 16777216.0;
+  float b = float(backdrop_hash_u32((ix + 1u) + backdrop_hash_u32(iy)) >> 8) / 16777216.0;
+  float c = float(backdrop_hash_u32(ix + backdrop_hash_u32(iy + 1u)) >> 8) / 16777216.0;
+  float d = float(backdrop_hash_u32((ix + 1u) + backdrop_hash_u32(iy + 1u)) >> 8) / 16777216.0;
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
 
 vertex BackdropVertexOutput backdrop_composite_vertex(
     uint vertex_id [[vertex_id]],
@@ -1269,15 +1293,17 @@ vertex BackdropVertexOutput backdrop_composite_vertex(
   return output;
 }
 
-// Writes the blurred backdrop inside the rounded bounds, keeping the original
-// pixels outside so the antialiased corner blends into what was there.
+// Composites a Metal backdrop post-process inside the rounded bounds:
+// mode 0 = uniform gaussian blur, 1 = progressive blur (top->bottom),
+// 2 = progressive blur (bottom->top), 3 = optical drop lens refraction,
+// 4 = right-to-left organic archive dissolve with ember front.
 fragment float4 backdrop_composite_fragment(BackdropVertexOutput input [[stage_in]],
                                             texture2d<float> blurred [[texture(0)]],
                                             texture2d<float> original [[texture(1)]],
                                             constant BackdropCompositeParams *params [[buffer(0)]]) {
   float2 position = input.position.xy;
-  uint2 texel = uint2(clamp(position - params->region_origin, float2(0.), params->region_size - 1.));
-  float4 soft = blurred.read(texel);
+  float2 local_texel = clamp(position - params->region_origin, float2(0.), params->region_size - 1.);
+  uint2 texel = uint2(local_texel);
   float4 sharp = original.read(texel);
   float2 half_size = params->bounds_size * 0.5;
   float2 center_to_point = position - (params->bounds_origin + half_size);
@@ -1286,5 +1312,170 @@ fragment float4 backdrop_composite_fragment(BackdropVertexOutput input [[stage_i
       : (center_to_point.x < 0. ? params->corner_radii[3] : params->corner_radii[2]);
   float2 corner = abs(center_to_point) - half_size + radius;
   float distance = length(max(corner, float2(0.))) + min(max(corner.x, corner.y), 0.) - radius;
-  return mix(sharp, soft, saturate(0.5 - distance));
+  float inside = saturate(0.5 - distance);
+
+  if (params->mode <= 2u) {
+    float4 soft = blurred.read(texel);
+    float factor = inside;
+    if (params->mode == 1u) {
+      float y = saturate((position.y - params->bounds_origin.y) / max(params->bounds_size.y, 1.0));
+      factor *= smoothstep(0.0, 1.0, y);
+    } else if (params->mode == 2u) {
+      float y = saturate((position.y - params->bounds_origin.y) / max(params->bounds_size.y, 1.0));
+      factor *= 1.0 - smoothstep(0.0, 1.0, y);
+    }
+    return mix(sharp, soft, factor);
+  }
+
+  if (params->mode == 3u) {
+    // Optical lens refraction near the rounded perimeter with subtle chromatic split and rim sheen.
+    float rim_band = saturate(1.0 + distance / max(min(half_size.x, half_size.y) * 0.28, 12.0));
+    float2 normal = normalize(center_to_point + float2(1e-4));
+    float refract_px = (6.0 * params->param) * rim_band * rim_band;
+    float2 base_p = local_texel - normal * refract_px;
+    float2 chroma = normal * (1.25 * params->param * rim_band);
+    float2 max_p = params->region_size - 1.0;
+    float4 s_r = original.read(uint2(clamp(base_p + chroma, float2(0.), max_p)));
+    float4 s_g = original.read(uint2(clamp(base_p, float2(0.), max_p)));
+    float4 s_b = original.read(uint2(clamp(base_p - chroma, float2(0.), max_p)));
+    float4 refracted = float4(s_r.r, s_g.g, s_b.b, sharp.a);
+    float rim_highlight = exp(-abs(distance + 1.5) * 0.45) * 0.22 * params->param;
+    refracted.rgb = saturate(refracted.rgb + float3(0.45, 0.72, 1.0) * rim_highlight);
+    return mix(sharp, refracted, inside);
+  }
+
+  if (params->mode == 4u) {
+    // mode == 4u: right-to-left organic dissolve with an ember front.
+    float progress = saturate(params->param);
+    float u = saturate((position.x - params->bounds_origin.x) / max(params->bounds_size.x, 1.0));
+    float2 noise_uv = (position - params->bounds_origin) * 0.085 + float2(params->seed * 37.0, params->seed * 19.0);
+    float n = backdrop_value_noise(noise_uv) * 0.65 + backdrop_value_noise(noise_uv * 2.3) * 0.35;
+    float front = 1.0 - progress * 1.35;
+    float edge = (u - front) + (n - 0.5) * 0.28;
+    float dissolved = smoothstep(0.0, 0.16, edge);
+    float ember_band = exp(-pow((edge - 0.04) / 0.055, 2.0)) * (1.0 - progress * 0.4);
+    float3 ember_col = float3(0.96, 0.52, 0.22);
+    float4 out_col = mix(sharp, float4(params->bg_color.rgb, sharp.a), dissolved);
+    out_col.rgb = mix(out_col.rgb, ember_col, saturate(ember_band * 0.75));
+    return mix(sharp, out_col, inside);
+  }
+
+  if (params->mode == 5u) {
+    // mode == 5u: Liquid Glass (blurred body + SDF perimeter lens refraction + chromatic rim + Fresnel bevel).
+    float rim_width = clamp(min(half_size.x, half_size.y) * 0.26, 8.0, 26.0);
+    float rim_t = saturate(1.0 + distance / rim_width);
+    float2 normal = normalize(center_to_point + float2(1e-4));
+    float2 max_p = params->region_size - 1.0;
+    float refract_px = 5.5 * rim_t * rim_t;
+    float2 base_p = local_texel - normal * refract_px;
+    float2 chroma = normal * (1.1 * rim_t);
+    float4 b_r = blurred.read(uint2(clamp(base_p + chroma, float2(0.), max_p)));
+    float4 b_g = blurred.read(uint2(clamp(base_p, float2(0.), max_p)));
+    float4 b_b = blurred.read(uint2(clamp(base_p - chroma, float2(0.), max_p)));
+    float4 glass = float4(b_r.r, b_g.g, b_b.b, sharp.a);
+    // Directional Fresnel specular bevel (stronger along top-left catchlight).
+    float fresnel = pow(rim_t, 2.6) * exp(-abs(distance + 1.2) * 0.28);
+    float top_catch = saturate(-normal.y * 0.65 - normal.x * 0.25 + 0.55);
+    float bevel = fresnel * (0.14 + 0.22 * top_catch);
+    float top_sheen = exp(-max(position.y - params->bounds_origin.y, 0.0) * 0.12) * 0.045;
+    glass.rgb = saturate(glass.rgb + float3(bevel + top_sheen));
+    return mix(sharp, glass, inside);
+  }
+
+  if (params->mode == 6u) {
+    // mode == 6u: State edge (working traveling comet or warm approval breath around rounded border).
+    float border_band = exp(-pow((distance + 1.25) / 1.8, 2.0));
+    float inner_halo = exp(-max(-distance, 0.0) * 0.14) * inside;
+    float3 tint = params->bg_color.rgb;
+    if (params->seed < 0.5) {
+      // Traveling comet light along perimeter angle.
+      float angle = atan2(center_to_point.y, center_to_point.x);
+      float u = fract(angle / (2.0 * M_PI_F) + 0.5);
+      float delta = fract(u - params->param + 1.0);
+      float comet = exp(-delta * 6.5) + exp(-(1.0 - delta) * 28.0);
+      float glow = saturate(border_band * (0.18 + 0.85 * comet) + inner_halo * 0.07 * comet);
+      float3 out_rgb = mix(sharp.rgb, tint, saturate(glow * 0.85));
+      return float4(out_rgb, sharp.a);
+    } else {
+      // Approval breath: soft synchronized breathing glow around the entire perimeter.
+      float breath = 0.45 + 0.55 * sin(params->param * 2.0 * M_PI_F);
+      float glow = saturate(border_band * (0.35 + 0.55 * breath) + inner_halo * (0.08 + 0.09 * breath));
+      float3 out_rgb = mix(sharp.rgb, tint, saturate(glow * 0.8));
+      return float4(out_rgb, sharp.a);
+    }
+  }
+
+  if (params->mode == 7u) {
+    // mode == 7u: Expanding optical distortion wave (inspired by MIT distortion-waves).
+    float p = saturate(params->param);
+    float max_r = length(half_size) * 1.15;
+    float wave_r = p * max_r;
+    float dist_from_center = length(center_to_point);
+    float d_ring = dist_from_center - wave_r;
+    float band_w = max(min(half_size.x, half_size.y) * 0.16, 42.0);
+    float env = exp(-pow(d_ring / band_w, 2.0)) * (1.0 - smoothstep(0.68, 1.0, p));
+    float2 dir = normalize(center_to_point + float2(1e-4));
+    float2 max_p = params->region_size - 1.0;
+    float bend = sin(d_ring / (band_w * 0.35)) * 11.0 * env;
+    float2 base_p = local_texel - dir * bend;
+    float2 chroma = dir * (2.6 * env);
+    float4 w_r = original.read(uint2(clamp(base_p + chroma, float2(0.), max_p)));
+    float4 w_g = original.read(uint2(clamp(base_p, float2(0.), max_p)));
+    float4 w_b = original.read(uint2(clamp(base_p - chroma, float2(0.), max_p)));
+    float rim = exp(-pow(d_ring / (band_w * 0.22), 2.0)) * 0.16 * (1.0 - p);
+    float4 wave_col = float4(saturate(float3(w_r.r, w_g.g, w_b.b) + float3(rim)), sharp.a);
+    return mix(sharp, wave_col, inside);
+  }
+
+  if (params->mode == 8u) {
+    // mode == 8u: Procedural flowing-noise agent status orb.
+    float r = min(half_size.x, half_size.y);
+    float d_circle = length(center_to_point) - r;
+    float mask = saturate(0.5 - d_circle);
+    float2 p_norm = center_to_point / max(r, 1.0);
+    float z = sqrt(saturate(1.0 - dot(p_norm, p_norm)));
+    float phase = params->param * 6.2831853;
+    float2 n_uv = p_norm * 2.2 + float2(cos(phase) * 0.65, sin(phase) * 0.65);
+    float n = backdrop_value_noise(n_uv + 7.3) * 0.6 + backdrop_value_noise(n_uv * 2.1 - 3.1) * 0.4;
+    float3 base_tint = params->bg_color.rgb;
+    float3 col;
+    if (params->seed < 0.34) {
+      // Working: luminous flowing bands with soft sphere shading.
+      float3 hi = saturate(base_tint * 1.35 + float3(0.18));
+      col = mix(base_tint * 0.72, hi, smoothstep(0.25, 0.78, n));
+      col *= (0.72 + 0.38 * z);
+    } else if (params->seed < 0.67) {
+      // Settled / done: calm muted orb.
+      float lum = dot(base_tint, float3(0.299, 0.587, 0.114));
+      col = mix(float3(lum), base_tint, 0.35) * (0.68 + 0.32 * z);
+    } else {
+      // Failed: dark sphere with sharp glowing crack in error tint.
+      float crack = exp(-abs(p_norm.x + (n - 0.5) * 0.55 - p_norm.y * 0.4) * 14.0);
+      col = mix(base_tint * 0.32, saturate(base_tint * 1.45 + float3(0.25, 0.08, 0.05)), crack);
+    }
+    float spec = pow(saturate(dot(normalize(float3(p_norm, z)), normalize(float3(-0.35, -0.45, 0.82)))), 12.0) * 0.32;
+    col = saturate(col + float3(spec));
+    return mix(sharp, float4(col, sharp.a), mask);
+  }
+
+  if (params->mode == 9u) {
+    // mode == 9u: Subtle triangular-distribution integer-hash film grain.
+    uint px_x = uint(position.x);
+    uint px_y = uint(position.y);
+    float h1 = float(backdrop_hash_u32(px_x + backdrop_hash_u32(px_y)) >> 8) / 16777216.0;
+    float h2 = float(backdrop_hash_u32((px_x + 17u) + backdrop_hash_u32(px_y + 31u)) >> 8) / 16777216.0;
+    float tri = (h1 + h2) - 1.0; // [-1, 1] triangular distribution
+    float3 grained = saturate(sharp.rgb + float3(tri * params->param * 0.032));
+    return mix(sharp, float4(grained, sharp.a), inside);
+  }
+
+  // mode == 10u: Fold lens smear along a collapsing/expanding message cut line.
+  float ny = (position.y - (params->bounds_origin.y + half_size.y)) / max(half_size.y, 1.0);
+  float lens = exp(-ny * ny * 3.8) * params->param;
+  float2 max_p = params->region_size - 1.0;
+  float2 smear_p = clamp(local_texel + float2(0.0, ny * 6.5 * lens), float2(0.), max_p);
+  float4 smeared = original.read(uint2(smear_p));
+  float hairline = exp(-abs(ny) * 14.0) * 0.14 * params->param;
+  smeared.rgb = saturate(smeared.rgb + float3(hairline));
+  return mix(sharp, smeared, inside);
 }

@@ -373,7 +373,7 @@ impl MetalRenderer {
             && scene
                 .quads
                 .iter()
-                .any(|quad| crate::backdrop_blur_sigma(quad.border_color).is_some())
+                .any(|quad| crate::backdrop_effect(quad.border_color).is_some())
         {
             layer.set_framebuffer_only(false);
         }
@@ -475,7 +475,7 @@ impl MetalRenderer {
                     let mut start = 0;
                     let mut ok = true;
                     for (ix, quad) in quads.iter().enumerate() {
-                        let Some(sigma) = crate::backdrop_blur_sigma(quad.border_color) else {
+                        let Some(effect) = crate::backdrop_effect(quad.border_color) else {
                             continue;
                         };
                         if drawable.texture().framebuffer_only() {
@@ -492,10 +492,10 @@ impl MetalRenderer {
                             break;
                         }
                         command_encoder.end_encoding();
-                        self.backdrop_blur.blur(
+                        self.backdrop_blur.apply_effect(
                             &self.device,
                             quad,
-                            sigma,
+                            effect,
                             drawable.texture(),
                             viewport_size,
                             command_buffer,

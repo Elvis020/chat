@@ -471,8 +471,84 @@ impl From<Quad> for Primitive {
 // is this marker (with no border width) asks the renderer to blur what is
 // already drawn beneath it first, like CSS `backdrop-filter: blur()`.
 const BACKDROP_MARKER_HUE: f32 = 0.707_106_77;
+const BACKDROP_PROG_BOTTOM_HUE: f32 = 0.713_912_1;
+const BACKDROP_PROG_TOP_HUE: f32 = 0.721_483_3;
+const BACKDROP_DROP_LENS_HUE: f32 = 0.729_054_5;
+const BACKDROP_DISSOLVE_HUE: f32 = 0.736_625_7;
+const BACKDROP_LIQUID_GLASS_HUE: f32 = 0.744_196_9;
+const BACKDROP_STATE_EDGE_HUE: f32 = 0.751_768_1;
+const BACKDROP_WAVE_HUE: f32 = 0.759_339_3;
+const BACKDROP_AGENT_ORB_HUE: f32 = 0.766_910_5;
+const BACKDROP_FILM_GRAIN_HUE: f32 = 0.774_481_7;
+const BACKDROP_FOLD_LENS_HUE: f32 = 0.782_052_9;
 const BACKDROP_MARKER_SATURATION: f32 = 0.577_215_7;
 const BACKDROP_MAX_SIGMA: f32 = 4096.;
+
+/// Metal backdrop post-process effect encoded on a zero-alpha quad border colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackdropEffect {
+    /// Uniform Gaussian blur of `sigma` device pixels.
+    UniformBlur {
+        /// Blur radius in device pixels.
+        sigma: f32,
+    },
+    /// Progressive Gaussian blur ramping from sharp at the top edge to `sigma` at the bottom.
+    ProgressiveBlurBottom {
+        /// Maximum blur radius at the bottom edge in device pixels.
+        sigma: f32,
+    },
+    /// Progressive Gaussian blur ramping from `sigma` at the top edge to sharp at the bottom.
+    ProgressiveBlurTop {
+        /// Maximum blur radius at the top edge in device pixels.
+        sigma: f32,
+    },
+    /// Optical glass lens refraction with rim highlight for file drag-and-drop targets.
+    DropLens {
+        /// Refraction strength in `0..=1`.
+        intensity: f32,
+    },
+    /// Right-to-left organic dissolve with an ember front for archiving rows.
+    ArchiveDissolve {
+        /// Normalized animation progress in `0..=1`.
+        progress: f32,
+        /// Per-row noise seed in `0.01..=1`.
+        seed: f32,
+    },
+    /// Liquid Glass surface combining backdrop blur, perimeter refraction, chromatic rim, and Fresnel bevel.
+    LiquidGlass {
+        /// Blur radius in device pixels.
+        sigma: f32,
+    },
+    /// Animated rounded-perimeter light for working comet or approval-waiting breath.
+    StateEdge {
+        /// Normalized animation phase in `0.01..=1`.
+        phase: f32,
+        /// Variant selector: `< 0.5` for traveling working comet, `>= 0.5` for approval breath.
+        variant: f32,
+    },
+    /// Expanding optical distortion wave for theme switches and workspace transitions.
+    DistortionWave {
+        /// Normalized wave progress in `0.01..=1`.
+        progress: f32,
+    },
+    /// Procedural noise-shaded agent status sphere.
+    AgentOrb {
+        /// Flowing phase in `0.01..=1`.
+        phase: f32,
+        /// Encoded state: `0.2` working, `0.5` settled, `0.85` failed.
+        state: f32,
+    },
+    /// Subtle triangular hash film grain to eliminate banding on gradient surfaces.
+    FilmGrain {
+        /// Grain strength in `0.01..=1`.
+        strength: f32,
+    },
+    /// Vertical optical lens smear along a collapsing or expanding message cut line.
+    FoldLens {
+        /// Smear intensity in `0.01..=1`.
+        intensity: f32,
+    },
+}
 
 /// The border colour that marks a quad as frosted glass: before drawing it,
 /// the renderer blurs what is already drawn behind it by `sigma` device
@@ -487,6 +563,113 @@ pub fn backdrop_blur_marker(sigma: f32) -> Hsla {
     }
 }
 
+/// Marks a quad for a progressive bottom blur (sharp at top, frosted at bottom).
+pub fn backdrop_progressive_blur_bottom_marker(sigma: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_PROG_BOTTOM_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: (sigma / BACKDROP_MAX_SIGMA).clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for a progressive top blur (frosted at top, sharp at bottom).
+pub fn backdrop_progressive_blur_top_marker(sigma: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_PROG_TOP_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: (sigma / BACKDROP_MAX_SIGMA).clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for the Metal file-drop optical lens refraction shader.
+pub fn backdrop_drop_lens_marker(intensity: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_DROP_LENS_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: intensity.clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for the Metal right-to-left archive dissolve shader.
+/// Pass the surrounding surface RGB as a zero-alpha background colour on the quad.
+pub fn backdrop_archive_dissolve_marker(progress: f32, seed: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_DISSOLVE_HUE,
+        s: seed.clamp(0.01, 1.),
+        l: progress.clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad as a Metal Liquid Glass surface (blur + perimeter refraction + Fresnel bevel).
+pub fn backdrop_liquid_glass_marker(sigma: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_LIQUID_GLASS_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: (sigma / BACKDROP_MAX_SIGMA).clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for an animated rounded-perimeter state edge light.
+/// Pass `approval = false` for a traveling working comet or `true` for an approval breath glow.
+pub fn backdrop_state_edge_marker(phase: f32, approval: bool) -> Hsla {
+    Hsla {
+        h: BACKDROP_STATE_EDGE_HUE,
+        s: if approval { 0.8 } else { 0.2 },
+        l: phase.clamp(0.01, 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for the full-pane optical distortion wave transition.
+pub fn backdrop_distortion_wave_marker(progress: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_WAVE_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: progress.clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad as a procedural flowing-noise agent status orb (`state`: 0 working, 1 done, 2 failed).
+pub fn backdrop_agent_orb_marker(phase: f32, state: u8) -> Hsla {
+    let encoded_state = match state {
+        0 => 0.2,
+        1 => 0.5,
+        _ => 0.85,
+    };
+    Hsla {
+        h: BACKDROP_AGENT_ORB_HUE,
+        s: encoded_state,
+        l: phase.clamp(0.01, 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for subtle triangular-noise film grain dithering.
+pub fn backdrop_film_grain_marker(strength: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_FILM_GRAIN_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: strength.clamp(0., 1.),
+        a: 0.,
+    }
+}
+
+/// Marks a quad for the vertical optical fold-lens smear along a message cut line.
+pub fn backdrop_fold_lens_marker(intensity: f32) -> Hsla {
+    Hsla {
+        h: BACKDROP_FOLD_LENS_HUE,
+        s: BACKDROP_MARKER_SATURATION,
+        l: intensity.clamp(0., 1.),
+        a: 0.,
+    }
+}
+
 /// The blur in device pixels that a border colour made by
 /// [`backdrop_blur_marker`] asks for, or `None` for any other colour.
 pub fn backdrop_blur_sigma(color: Hsla) -> Option<f32> {
@@ -495,6 +678,66 @@ pub fn backdrop_blur_sigma(color: Hsla) -> Option<f32> {
         && color.a == 0.
         && color.l > 0.)
         .then_some(color.l * BACKDROP_MAX_SIGMA)
+}
+
+/// Decodes any backdrop Metal post-process marker encoded on a quad border colour.
+pub fn backdrop_effect(color: Hsla) -> Option<BackdropEffect> {
+    if color.a != 0. || color.l <= 0. {
+        return None;
+    }
+    if color.s == BACKDROP_MARKER_SATURATION {
+        if color.h == BACKDROP_MARKER_HUE {
+            return Some(BackdropEffect::UniformBlur {
+                sigma: color.l * BACKDROP_MAX_SIGMA,
+            });
+        }
+        if color.h == BACKDROP_PROG_BOTTOM_HUE {
+            return Some(BackdropEffect::ProgressiveBlurBottom {
+                sigma: color.l * BACKDROP_MAX_SIGMA,
+            });
+        }
+        if color.h == BACKDROP_PROG_TOP_HUE {
+            return Some(BackdropEffect::ProgressiveBlurTop {
+                sigma: color.l * BACKDROP_MAX_SIGMA,
+            });
+        }
+        if color.h == BACKDROP_DROP_LENS_HUE {
+            return Some(BackdropEffect::DropLens { intensity: color.l });
+        }
+        if color.h == BACKDROP_LIQUID_GLASS_HUE {
+            return Some(BackdropEffect::LiquidGlass {
+                sigma: color.l * BACKDROP_MAX_SIGMA,
+            });
+        }
+        if color.h == BACKDROP_WAVE_HUE {
+            return Some(BackdropEffect::DistortionWave { progress: color.l });
+        }
+        if color.h == BACKDROP_FILM_GRAIN_HUE {
+            return Some(BackdropEffect::FilmGrain { strength: color.l });
+        }
+        if color.h == BACKDROP_FOLD_LENS_HUE {
+            return Some(BackdropEffect::FoldLens { intensity: color.l });
+        }
+    }
+    if color.h == BACKDROP_DISSOLVE_HUE && color.s > 0. {
+        return Some(BackdropEffect::ArchiveDissolve {
+            progress: color.l,
+            seed: color.s,
+        });
+    }
+    if color.h == BACKDROP_STATE_EDGE_HUE && color.s > 0. {
+        return Some(BackdropEffect::StateEdge {
+            phase: color.l,
+            variant: color.s,
+        });
+    }
+    if color.h == BACKDROP_AGENT_ORB_HUE && color.s > 0. {
+        return Some(BackdropEffect::AgentOrb {
+            phase: color.l,
+            state: color.s,
+        });
+    }
+    None
 }
 
 // Chat: backdrop blur, adapted from Monocode (MIT).
@@ -515,6 +758,29 @@ mod backdrop_blur_tests {
         assert!(backdrop_blur_sigma(visible).is_none());
         // Element opacity scales alpha only, which stays zero.
         assert!(backdrop_blur_sigma(backdrop_blur_marker(24.).opacity(0.5)).is_some());
+    }
+
+    #[test]
+    fn backdrop_effects_round_trip() {
+        assert!(matches!(
+            backdrop_effect(backdrop_progressive_blur_bottom_marker(28.)),
+            Some(BackdropEffect::ProgressiveBlurBottom { sigma }) if (sigma - 28.).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_progressive_blur_top_marker(18.)),
+            Some(BackdropEffect::ProgressiveBlurTop { sigma }) if (sigma - 18.).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_drop_lens_marker(0.85)),
+            Some(BackdropEffect::DropLens { intensity }) if (intensity - 0.85).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_archive_dissolve_marker(0.45, 0.72)),
+            Some(BackdropEffect::ArchiveDissolve { progress, seed })
+                if (progress - 0.45).abs() < 0.01 && (seed - 0.72).abs() < 0.01
+        ));
+        assert!(backdrop_effect(backdrop_drop_lens_marker(0.)).is_none());
+        assert!(backdrop_effect(backdrop_archive_dissolve_marker(0., 0.5)).is_none());
     }
 }
 

@@ -10,7 +10,7 @@
 // itself on top as the tint. Textures and kernels are cached and dropped once
 // idle, so windows without frosted quads pay nothing.
 
-use crate::{DevicePixels, Quad, Size};
+use crate::{BackdropEffect, DevicePixels, Quad, Rgba, Size};
 use foreign_types::ForeignTypeRef;
 use objc::{
     msg_send,
@@ -59,6 +59,11 @@ struct BackdropCompositeParams {
     viewport_size: [f32; 2],
     /// Top left, top right, bottom right, bottom left.
     corner_radii: [f32; 4],
+    mode: u32,
+    param: f32,
+    seed: f32,
+    _pad: f32,
+    bg_color: [f32; 4],
 }
 
 pub(crate) struct BackdropBlur {
@@ -109,14 +114,14 @@ impl BackdropBlur {
             .retain(|scratch| now.duration_since(scratch.used) < IDLE);
     }
 
-    /// Replace what is drawn inside `quad` with a gaussian blur of `sigma`
-    /// device pixels of what is drawn there and around it. Must be called
-    /// between render passes; the quad itself is drawn afterwards.
-    pub(crate) fn blur(
+    /// Apply a Metal backdrop effect (uniform blur, progressive blur, drop lens,
+    /// or archive dissolve) to the region beneath `quad`. Must be called between
+    /// render passes; the quad itself is drawn afterwards.
+    pub(crate) fn apply_effect(
         &mut self,
         device: &metal::DeviceRef,
         quad: &Quad,
-        sigma: f32,
+        effect: BackdropEffect,
         target: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
         command_buffer: &metal::CommandBufferRef,
@@ -125,15 +130,47 @@ impl BackdropBlur {
             i32::from(viewport_size.width) as f32,
             i32::from(viewport_size.height) as f32,
         ];
-        // Frosting stops where the quad is clipped, like the quad itself.
+        // Effects stop where the quad is clipped, like the quad itself.
         let clip = quad.bounds.intersect(&quad.content_mask.bounds);
-        if clip.size.width.0 <= 0. || clip.size.height.0 <= 0. || !(sigma > 0.) {
+        if clip.size.width.0 <= 0. || clip.size.height.0 <= 0. {
             return;
         }
-        // The gaussian reaches about 3 sigma, so snapshot that much around the
-        // glass: the blur near its edges then averages the backdrop beyond
-        // them instead of fading.
-        let bleed = (sigma * 3.).ceil() + 2.;
+        let (mode, sigma_opt, param, seed, bleed) = match effect {
+            BackdropEffect::UniformBlur { sigma } if sigma > 0. => {
+                (0u32, Some(sigma), 0., 0., (sigma * 3.).ceil() + 2.)
+            }
+            BackdropEffect::ProgressiveBlurBottom { sigma } if sigma > 0. => {
+                (1u32, Some(sigma), 0., 0., (sigma * 3.).ceil() + 2.)
+            }
+            BackdropEffect::ProgressiveBlurTop { sigma } if sigma > 0. => {
+                (2u32, Some(sigma), 0., 0., (sigma * 3.).ceil() + 2.)
+            }
+            BackdropEffect::DropLens { intensity } if intensity > 0. => {
+                (3u32, None, intensity, 0., 12.)
+            }
+            BackdropEffect::ArchiveDissolve { progress, seed } if progress > 0. => {
+                (4u32, None, progress, seed, 2.)
+            }
+            BackdropEffect::LiquidGlass { sigma } if sigma > 0. => {
+                (5u32, Some(sigma), 1., 0., (sigma * 3.).ceil() + 10.)
+            }
+            BackdropEffect::StateEdge { phase, variant } if phase > 0. => {
+                (6u32, None, phase, variant, 2.)
+            }
+            BackdropEffect::DistortionWave { progress } if progress > 0. => {
+                (7u32, None, progress, 0., 2.)
+            }
+            BackdropEffect::AgentOrb { phase, state } if phase > 0. => {
+                (8u32, None, phase, state, 2.)
+            }
+            BackdropEffect::FilmGrain { strength } if strength > 0. => {
+                (9u32, None, strength, 0., 0.)
+            }
+            BackdropEffect::FoldLens { intensity } if intensity > 0. => {
+                (10u32, None, intensity, 0., 10.)
+            }
+            _ => return,
+        };
         let left = (clip.origin.x.0 - bleed).floor().max(0.);
         let top = (clip.origin.y.0 - bleed).floor().max(0.);
         let right = (clip.origin.x.0 + clip.size.width.0 + bleed)
@@ -146,8 +183,12 @@ impl BackdropBlur {
             return;
         }
         let region = ((right - left) as u64, (bottom - top) as u64);
-        let Some(kernel) = self.kernel(device, sigma) else {
-            return;
+        let kernel = match sigma_opt {
+            Some(sigma) => match self.kernel(device, sigma) {
+                Some(k) => Some(k),
+                None => return,
+            },
+            None => None,
         };
         let (original, blurred) = self.scratch(device, region, target.pixel_format());
 
@@ -172,18 +213,21 @@ impl BackdropBlur {
             metal::MTLOrigin { x: 0, y: 0, z: 0 },
         );
         blit.end_encoding();
-        // Safety: all three are live Metal objects held for this frame, and
-        // the selector matches MPSUnaryImageKernel's encoding method.
-        unsafe {
-            let _: () = msg_send![
-                *kernel,
-                encodeToCommandBuffer: command_buffer.as_ptr() as *mut Object
-                sourceTexture: original.as_ptr() as *mut Object
-                destinationTexture: blurred.as_ptr() as *mut Object
-            ];
+        if let Some(kernel) = kernel {
+            // Safety: all three are live Metal objects held for this frame, and
+            // the selector matches MPSUnaryImageKernel's encoding method.
+            unsafe {
+                let _: () = msg_send![
+                    *kernel,
+                    encodeToCommandBuffer: command_buffer.as_ptr() as *mut Object
+                    sourceTexture: original.as_ptr() as *mut Object
+                    destinationTexture: blurred.as_ptr() as *mut Object
+                ];
+            }
         }
 
         let radii = quad.corner_radii;
+        let bg: Rgba = quad.background.solid.into();
         let params = BackdropCompositeParams {
             clip_origin: [clip.origin.x.0, clip.origin.y.0],
             clip_size: [clip.size.width.0, clip.size.height.0],
@@ -198,6 +242,11 @@ impl BackdropBlur {
                 radii.bottom_right.0,
                 radii.bottom_left.0,
             ],
+            mode,
+            param,
+            seed,
+            _pad: 0.,
+            bg_color: [bg.r, bg.g, bg.b, bg.a],
         };
         let render_pass_descriptor = metal::RenderPassDescriptor::new();
         let color_attachment = render_pass_descriptor
