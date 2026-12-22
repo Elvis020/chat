@@ -216,6 +216,162 @@ fn system_reduced() -> bool {
     false
 }
 
+/// Configuration for a velocity-preserving 120 Hz damped harmonic spring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringConfig {
+    /// Spring stiffness (k). Higher values respond faster.
+    pub stiffness: f32,
+    /// Viscous damping (c). Critical damping is `2 * sqrt(stiffness * mass)`.
+    pub damping: f32,
+    /// Mass (m), normally 1.0.
+    pub mass: f32,
+    /// Position epsilon for settling to the exact target.
+    pub rest_delta: f32,
+    /// Velocity epsilon for settling to zero motion.
+    pub rest_velocity: f32,
+}
+
+impl SpringConfig {
+    /// Crisp, critically-damped spring for sidebars and side panels.
+    pub const fn panel() -> Self {
+        Self {
+            stiffness: 320.0,
+            damping: 35.8,
+            mass: 1.0,
+            rest_delta: 0.001,
+            rest_velocity: 0.005,
+        }
+    }
+
+    /// Snappy critically-damped spring for accordions and disclosures.
+    pub const fn snappy() -> Self {
+        Self {
+            stiffness: 380.0,
+            damping: 39.0,
+            mass: 1.0,
+            rest_delta: 0.001,
+            rest_velocity: 0.005,
+        }
+    }
+
+    /// Smooth spring for the composer launch glide from center to dock.
+    pub const fn composer() -> Self {
+        Self {
+            stiffness: 260.0,
+            damping: 32.2,
+            mass: 1.0,
+            rest_delta: 0.001,
+            rest_velocity: 0.005,
+        }
+    }
+}
+
+/// Real-time damped harmonic spring integrator that preserves velocity across
+/// mid-flight target reversals and settles cleanly at 60 Hz or 120 Hz.
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    last_tick: Instant,
+}
+
+impl Spring {
+    /// Start a spring at `initial` heading toward `target`.
+    pub fn new(initial: f32, target: f32, now: Instant) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.0,
+            target,
+            last_tick: now,
+        }
+    }
+
+    /// Update the target without resetting velocity.
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// Advance the spring to `now` using fixed-substep semi-implicit Euler
+    /// integration (240 Hz internal substeps, clamped to 50 ms max dt).
+    /// Returns `(value, active)`.
+    pub fn step(&mut self, config: SpringConfig, now: Instant, reduce: bool) -> (f32, bool) {
+        if reduce {
+            self.value = self.target;
+            self.velocity = 0.0;
+            self.last_tick = now;
+            return (self.value, false);
+        }
+        let dt_total = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .min(0.05);
+        self.last_tick = now;
+
+        if dt_total > 0.0 {
+            const SUBSTEP: f32 = 1.0 / 240.0;
+            let mut remaining = dt_total;
+            let inv_mass = 1.0 / config.mass.max(0.001);
+            while remaining > 0.0 {
+                let h = remaining.min(SUBSTEP);
+                let force = -config.stiffness * (self.value - self.target)
+                    - config.damping * self.velocity;
+                self.velocity += force * inv_mass * h;
+                self.value += self.velocity * h;
+                remaining -= h;
+            }
+        }
+
+        let settled = (self.value - self.target).abs() <= config.rest_delta
+            && self.velocity.abs() <= config.rest_velocity;
+        if settled {
+            self.value = self.target;
+            self.velocity = 0.0;
+            (self.value, false)
+        } else {
+            (self.value, true)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpringTransition {
+    target: bool,
+    spring: Spring,
+}
+
+impl SpringTransition {
+    fn settled(target: bool, now: Instant) -> Self {
+        let v = target as u8 as f32;
+        Self {
+            target,
+            spring: Spring::new(v, v, now),
+        }
+    }
+
+    fn new(target: bool, started: Instant, now: Instant, config: SpringConfig, reduce: bool) -> Self {
+        let initial = if reduce {
+            target as u8 as f32
+        } else {
+            (!target) as u8 as f32
+        };
+        let mut spring = Spring::new(initial, target as u8 as f32, started);
+        if started < now {
+            spring.step(config, now, reduce);
+        }
+        Self { target, spring }
+    }
+
+    fn advance(&mut self, target: bool, config: SpringConfig, now: Instant, reduce: bool) -> (f32, bool) {
+        if self.target != target {
+            self.target = target;
+            self.spring.set_target(target as u8 as f32);
+        }
+        let (val, active) = self.spring.step(config, now, reduce);
+        (val.clamp(0.0, 1.0), active)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Transition {
     target: bool,
@@ -332,23 +488,19 @@ impl<E: IntoElement + 'static> Element for PanelReveal<E> {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let global_id = global_id.expect("panel reveals always have an id");
         let open = self.open;
-        let surface = self.surface;
+        let _ = self.surface;
         let now = Instant::now();
-        let started_at = self.started_at.unwrap_or(now);
+        let started_at = self.started_at;
         let reduce = reduced();
 
-        window.with_element_state(global_id, |state: Option<Transition>, window| {
-            let mut state = state.unwrap_or_else(|| Transition::new(open, started_at));
-            let progress = state.sample(surface, now, reduce);
-            if state.target != open {
-                state = Transition {
-                    target: open,
-                    from: progress,
-                    started: now,
-                };
-            }
-            let progress = state.sample(surface, now, reduce);
-            if state.running(surface, now, reduce) {
+        window.with_element_state(global_id, |state: Option<SpringTransition>, window| {
+            let config = SpringConfig::panel();
+            let mut state = state.unwrap_or_else(|| match started_at {
+                Some(started) => SpringTransition::new(open, started, now, config, reduce),
+                None => SpringTransition::settled(open, now),
+            });
+            let (progress, active) = state.advance(open, config, now, reduce);
+            if active {
                 window.request_animation_frame();
             }
 
@@ -474,23 +626,19 @@ impl<E1: IntoElement + 'static, E2: IntoElement + 'static> Element for SidebarRe
     ) -> (LayoutId, Self::RequestLayoutState) {
         let global_id = global_id.expect("sidebar reveals always have an id");
         let open = self.open;
-        let surface = self.surface;
+        let _ = self.surface;
         let now = Instant::now();
-        let started_at = self.started_at.unwrap_or(now);
+        let started_at = self.started_at;
         let reduce = reduced();
 
-        window.with_element_state(global_id, |state: Option<Transition>, window| {
-            let mut state = state.unwrap_or_else(|| Transition::new(open, started_at));
-            let prev = state.sample(surface, now, reduce);
-            if state.target != open {
-                state = Transition {
-                    target: open,
-                    from: prev,
-                    started: now,
-                };
-            }
-            let progress = state.sample(surface, now, reduce);
-            if state.running(surface, now, reduce) {
+        window.with_element_state(global_id, |state: Option<SpringTransition>, window| {
+            let config = SpringConfig::panel();
+            let mut state = state.unwrap_or_else(|| match started_at {
+                Some(started) => SpringTransition::new(open, started, now, config, reduce),
+                None => SpringTransition::settled(open, now),
+            });
+            let (progress, active) = state.advance(open, config, now, reduce);
+            if active {
                 window.request_animation_frame();
             }
 
@@ -641,28 +789,23 @@ impl<E: IntoElement + 'static> Element for AccordionReveal<E> {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let global_id = global_id.expect("accordion reveals always have an id");
         let open = self.open;
-        let surface = self.surface;
+        let _ = self.surface;
         let now = Instant::now();
         let started_at = self.started_at.unwrap_or(now);
         let reduce = reduced();
 
-        window.with_element_state(global_id, |state: Option<Transition>, window| {
-            let mut state = state.unwrap_or_else(|| Transition::new(open, started_at));
-            let prev = state.sample(surface, now, reduce);
-            if state.target != open {
-                state = Transition {
-                    target: open,
-                    from: prev,
-                    started: now,
-                };
-            }
-            let progress = state.sample(surface, now, reduce);
-            if state.running(surface, now, reduce) {
+        window.with_element_state(global_id, |state: Option<SpringTransition>, window| {
+            let config = SpringConfig::snappy();
+            let mut state = state.unwrap_or_else(|| {
+                SpringTransition::new(open, started_at, now, config, reduce)
+            });
+            let (progress, active) = state.advance(open, config, now, reduce);
+            if active {
                 window.request_animation_frame();
             }
 
             let inner_child = self.child.take().expect("accordion child taken once");
-            let mut elem = if !state.running(surface, now, reduce) && open {
+            let mut elem = if !active && open {
                 div().w_full().child(inner_child).into_any_element()
             } else {
                 let current_h = (self.height * progress).max(px(0.));
@@ -1169,5 +1312,40 @@ mod tests {
             pop_in_sample(duration + Duration::from_millis(50), duration, false),
             1.0
         );
+    }
+
+    #[test]
+    fn spring_converges_preserves_velocity_and_settles() {
+        let start = Instant::now();
+        let config = SpringConfig::panel();
+        let mut spring = Spring::new(0.0, 1.0, start);
+
+        // Advance 10 frames at 120 Hz (~83 ms)
+        let mut t = start;
+        let mut val = 0.0;
+        let mut active = true;
+        for _ in 0..10 {
+            t += Duration::from_micros(8333);
+            (val, active) = spring.step(config, t, false);
+        }
+        assert!(active);
+        assert!(val > 0.2 && val < 0.95);
+        assert!(spring.velocity > 0.0, "spring builds positive velocity");
+
+        // Mid-flight reversal keeps momentum rather than snapping velocity to zero.
+        let vel_before = spring.velocity;
+        spring.set_target(0.0);
+        t += Duration::from_micros(8333);
+        let (after_rev, _) = spring.step(config, t, false);
+        assert!(after_rev >= val - 0.02, "reversal decelerates smoothly");
+        assert!(spring.velocity < vel_before);
+
+        // Settles completely within ~600 ms so idle CPU drops to 0 frames.
+        for _ in 0..80 {
+            t += Duration::from_micros(8333);
+            (val, active) = spring.step(config, t, false);
+        }
+        assert!(!active);
+        assert_eq!(val, 0.0);
     }
 }

@@ -216,22 +216,18 @@ pub fn working_dots((prefix, key): (&'static str, usize), color: u32) -> AnyElem
     use gpui::{Animation, AnimationExt};
     use std::time::Duration;
 
-    let dot = |slot: usize, phase: f32, static_alpha: f32| -> AnyElement {
-        let base = div().size(px(4.)).rounded_full().bg(rgb(color));
-        if crate::motion::reduced() {
-            return base.opacity(static_alpha).into_any_element();
-        }
-        base.with_animation(
-            (prefix, key.saturating_mul(4).saturating_add(slot)),
-            Animation::new(Duration::from_millis(1200)).repeat(),
-            move |el, delta| {
-                let t = (delta + 1.0 - phase).fract();
-                let wave = 0.5 + 0.5 * (t * std::f32::consts::TAU).cos();
-                el.opacity(0.22 + 0.78 * wave)
-            },
-        )
-        .into_any_element()
-    };
+    let dot = move |alpha: f32| div().size(px(4.)).rounded_full().bg(rgb(color)).opacity(alpha);
+    if crate::motion::reduced() {
+        return col()
+            .size(px(12.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .child(row().gap(px(2.)).child(dot(0.95)).child(dot(0.70)))
+            .child(row().gap(px(2.)).child(dot(0.30)).child(dot(0.45)))
+            .into_any_element();
+    }
 
     col()
         .size(px(12.))
@@ -239,8 +235,19 @@ pub fn working_dots((prefix, key): (&'static str, usize), color: u32) -> AnyElem
         .items_center()
         .justify_center()
         .gap(px(2.))
-        .child(row().gap(px(2.)).child(dot(0, 0.0, 0.95)).child(dot(1, 0.25, 0.70)))
-        .child(row().gap(px(2.)).child(dot(2, 0.75, 0.30)).child(dot(3, 0.50, 0.45)))
+        .with_animation(
+            (prefix, key),
+            Animation::new(Duration::from_millis(1200)).repeat(),
+            move |el, delta| {
+                let alpha = |phase: f32| {
+                    let t = (delta + 1.0 - phase).fract();
+                    let wave = 0.5 + 0.5 * (t * std::f32::consts::TAU).cos();
+                    0.22 + 0.78 * wave
+                };
+                el.child(row().gap(px(2.)).child(dot(alpha(0.0))).child(dot(alpha(0.25))))
+                    .child(row().gap(px(2.)).child(dot(alpha(0.75))).child(dot(alpha(0.50))))
+            },
+        )
         .into_any_element()
 }
 pub fn count_badge(colors: Palette, n: usize) -> Div {

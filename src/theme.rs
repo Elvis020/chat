@@ -26,18 +26,20 @@ thread_local! {
     static MONOSPACE_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the Glass setting is on. It only takes effect in dark mode on macOS.
     static GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Multiplier applied to font sizes based on the active window width.
+    static WINDOW_FONT_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
 /// How much of the theme chrome covers the blurred desktop behind the window.
-const GLASS_WINDOW_ALPHA: f32 = 0.78;
-/// The main pane's extra tint over the window glass, so content reads clearly.
-const GLASS_PANE_ALPHA: f32 = 0.5;
-/// Cards such as the composer let a little glass through.
-const GLASS_CARD_ALPHA: f32 = 0.62;
-/// Frosted popovers and menus keep this much of their fill so the blur shows.
-const GLASS_POPOVER_ALPHA: f32 = 0.72;
+const GLASS_WINDOW_ALPHA: f32 = 0.70;
+/// The main pane's extra tint over the window frost, so content reads clearly.
+const GLASS_PANE_ALPHA: f32 = 0.38;
+/// Cards such as the composer read as frosted glass rather than clear transparency.
+const GLASS_CARD_ALPHA: f32 = 0.52;
+/// Frosted popovers and menus keep this much of their fill so the blur reads as frost, not clear glass.
+const GLASS_POPOVER_ALPHA: f32 = 0.68;
 /// How far frosted surfaces blur what lies behind them, in logical pixels.
-const FROST_SIGMA: f32 = 24.;
+const FROST_SIGMA: f32 = 32.;
 
 /// Resolve the default `(ui, mono)` font families for this machine, preferring
 /// Geist and Geist Mono when installed and falling back to system defaults.
@@ -1244,12 +1246,59 @@ impl Palette {
         }
     }
 
-    /// The backdrop blur marker for frosted surfaces, when glass is on: a quad
-    /// with this border colour (and no border width) blurs what is drawn
-    /// beneath it. Chat: backdrop blur, adapted from Monocode (MIT).
+    /// The backdrop blur marker for frosted surfaces, when frosted glass is on:
+    /// uses uniform Gaussian blur without liquid refraction or chromatic rims.
     pub fn frost(&self, window: &Window) -> Option<Hsla> {
         self.glass()
             .then(|| backdrop_blur_marker(FROST_SIGMA * window.scale_factor()))
+    }
+
+    /// Progressive bottom blur marker (sharp at top edge, frosted at bottom)
+    /// for the scroll-edge ramp behind the floating composer.
+    pub fn progressive_blur_bottom(&self, window: &Window) -> Hsla {
+        backdrop_progressive_blur_bottom_marker(12.0 * window.scale_factor())
+    }
+
+    /// Progressive top blur marker (frosted at top edge, sharp at bottom)
+    /// for the upper transcript scroll-edge fade.
+    pub fn progressive_blur_top(&self, window: &Window) -> Hsla {
+        backdrop_progressive_blur_top_marker(9.0 * window.scale_factor())
+    }
+
+    /// Metal optical refraction lens marker for file drag-and-drop overlays.
+    pub fn drop_lens_marker(&self, intensity: f32) -> Hsla {
+        backdrop_drop_lens_marker(intensity)
+    }
+
+    /// Metal right-to-left organic dissolve marker for archiving sidebar rows.
+    pub fn archive_dissolve_marker(progress: f32, seed: f32) -> Hsla {
+        backdrop_archive_dissolve_marker(progress, seed)
+    }
+
+    /// Metal state-edge perimeter light marker (`approval = false` for working comet,
+    /// `true` for warm approval breath).
+    pub fn state_edge_marker(phase: f32, approval: bool) -> Hsla {
+        backdrop_state_edge_marker(phase, approval)
+    }
+
+    /// Metal expanding optical distortion wave marker for theme transitions.
+    pub fn distortion_wave_marker(progress: f32) -> Hsla {
+        backdrop_distortion_wave_marker(progress)
+    }
+
+    /// Metal procedural noise-shaded agent status orb (`state`: 0 working, 1 done, 2 failed).
+    pub fn agent_orb_marker(phase: f32, state: u8) -> Hsla {
+        backdrop_agent_orb_marker(phase, state)
+    }
+
+    /// Metal subtle triangular-noise film grain marker for gradient themes.
+    pub fn film_grain_marker(strength: f32) -> Hsla {
+        backdrop_film_grain_marker(strength)
+    }
+
+    /// Metal vertical optical smear along a collapsing/expanding message cut.
+    pub fn fold_lens_marker(intensity: f32) -> Hsla {
+        backdrop_fold_lens_marker(intensity)
     }
 
     /// Fill for popovers and menus: translucent over frosted glass when glass is on.
@@ -1267,7 +1316,7 @@ impl Palette {
             return surface.bg(fill);
         }
         let colors = *self;
-        surface.child(
+        surface.relative().child(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
@@ -1321,11 +1370,45 @@ pub fn ui_font() -> SharedString {
 pub fn mono() -> SharedString {
     TYPOGRAPHY.with_borrow(|t| t.1.clone())
 }
+/// Window width at or above which fonts render at 100% of the configured base size.
+const FONT_SCALE_FULL_WIDTH: f32 = 1920.;
+/// Window width at or below which fonts clamp to `FONT_SCALE_MIN`.
+const FONT_SCALE_MIN_WIDTH: f32 = 980.;
+/// Minimum responsive font scale at compact window widths.
+const FONT_SCALE_MIN: f32 = 0.78;
+
+/// Compute a smooth, stepped font multiplier for the given window width.
+pub fn window_font_scale_for_width(width: f32) -> f32 {
+    if !width.is_finite() || width >= FONT_SCALE_FULL_WIDTH {
+        return 1.0;
+    }
+    let t = ((width - FONT_SCALE_MIN_WIDTH) / (FONT_SCALE_FULL_WIDTH - FONT_SCALE_MIN_WIDTH))
+        .clamp(0.0, 1.0);
+    let raw = FONT_SCALE_MIN + (1.0 - FONT_SCALE_MIN) * t;
+    // Quantize to 0.02 steps so resizing transitions cleanly without sub-pixel jitter.
+    ((raw * 50.0).round() / 50.0).clamp(FONT_SCALE_MIN, 1.0)
+}
+
+/// Update the responsive font scale for the current window width.
+/// Safe to call at the start of `Workspace::render`; updates both the
+/// thread-local multiplier and GPUI `Theme` font sizes without triggering a loop.
+pub fn set_window_font_scale(width: f32, cx: &mut App) -> bool {
+    let next = window_font_scale_for_width(width);
+    if (next - WINDOW_FONT_SCALE.get()).abs() < 0.005 {
+        return false;
+    }
+    WINDOW_FONT_SCALE.set(next);
+    let t = Theme::global_mut(cx);
+    t.font_size = px(ui_size() + 2.);
+    t.mono_font_size = px(mono_size());
+    true
+}
+
 pub fn ui_size() -> f32 {
-    TYPOGRAPHY.with_borrow(|t| t.2)
+    TYPOGRAPHY.with_borrow(|t| t.2) * WINDOW_FONT_SCALE.get()
 }
 pub fn mono_size() -> f32 {
-    TYPOGRAPHY.with_borrow(|t| t.3)
+    TYPOGRAPHY.with_borrow(|t| t.3) * WINDOW_FONT_SCALE.get()
 }
 /// Scale a deliberately smaller or larger interface label with the selected base size.
 pub fn scaled_ui(size: f32) -> f32 {
@@ -1731,6 +1814,60 @@ mod frost_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn all_metal_backdrop_effects_round_trip() {
+        use gpui::{
+            BackdropEffect, backdrop_agent_orb_marker, backdrop_archive_dissolve_marker,
+            backdrop_distortion_wave_marker, backdrop_drop_lens_marker, backdrop_effect,
+            backdrop_film_grain_marker, backdrop_fold_lens_marker, backdrop_liquid_glass_marker,
+            backdrop_progressive_blur_bottom_marker, backdrop_progressive_blur_top_marker,
+            backdrop_state_edge_marker,
+        };
+        assert!(matches!(
+            backdrop_effect(backdrop_progressive_blur_bottom_marker(18.)),
+            Some(BackdropEffect::ProgressiveBlurBottom { sigma }) if (sigma - 18.).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_progressive_blur_top_marker(14.)),
+            Some(BackdropEffect::ProgressiveBlurTop { sigma }) if (sigma - 14.).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_drop_lens_marker(0.85)),
+            Some(BackdropEffect::DropLens { intensity }) if (intensity - 0.85).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_archive_dissolve_marker(0.5, 0.7)),
+            Some(BackdropEffect::ArchiveDissolve { progress, seed })
+                if (progress - 0.5).abs() < 0.01 && (seed - 0.7).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_liquid_glass_marker(24.)),
+            Some(BackdropEffect::LiquidGlass { sigma }) if (sigma - 24.).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_state_edge_marker(0.4, true)),
+            Some(BackdropEffect::StateEdge { phase, variant })
+                if (phase - 0.4).abs() < 0.01 && variant >= 0.5
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_distortion_wave_marker(0.6)),
+            Some(BackdropEffect::DistortionWave { progress }) if (progress - 0.6).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_agent_orb_marker(0.3, 2)),
+            Some(BackdropEffect::AgentOrb { phase, state })
+                if (phase - 0.3).abs() < 0.01 && state > 0.67
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_film_grain_marker(0.42)),
+            Some(BackdropEffect::FilmGrain { strength }) if (strength - 0.42).abs() < 0.01
+        ));
+        assert!(matches!(
+            backdrop_effect(backdrop_fold_lens_marker(0.65)),
+            Some(BackdropEffect::FoldLens { intensity }) if (intensity - 0.65).abs() < 0.01
+        ));
+    }
+
+    #[::core::prelude::v1::test]
     fn popover_fill_is_translucent_only_on_dark_glass() {
         let prev = GLASS.get();
         let dark = Palette::dark(ThemePreset::DraculaSoft);
@@ -1744,9 +1881,23 @@ mod frost_tests {
         GLASS.set(true);
         assert_eq!(light.popover_bg(), Hsla::from(rgb(light.popover)), "light stays opaque");
         if cfg!(target_os = "macos") {
-            assert!((dark.popover_bg().a - 0.72).abs() < 1e-6);
-            assert_eq!(dark.card_bg().a, 0.62, "card glass alpha unchanged");
+            assert!((dark.popover_bg().a - super::GLASS_POPOVER_ALPHA).abs() < 1e-6);
+            assert_eq!(dark.card_bg().a, super::GLASS_CARD_ALPHA, "card frosted glass alpha");
         }
         GLASS.set(prev);
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_font_scale_clamps_and_steps() {
+        use super::{FONT_SCALE_MIN, window_font_scale_for_width};
+
+        assert_eq!(window_font_scale_for_width(2200.), 1.0);
+        assert_eq!(window_font_scale_for_width(1920.), 1.0);
+        assert_eq!(window_font_scale_for_width(f32::NAN), 1.0);
+        assert_eq!(window_font_scale_for_width(980.), FONT_SCALE_MIN);
+        assert_eq!(window_font_scale_for_width(720.), FONT_SCALE_MIN);
+
+        let laptop = window_font_scale_for_width(1440.);
+        assert!(laptop < 0.92 && laptop > FONT_SCALE_MIN, "laptop={laptop}");
     }
 }

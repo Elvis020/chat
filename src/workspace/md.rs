@@ -119,9 +119,95 @@ thread_local! {
 fn parse_markdown(text: &str) -> Result<Rc<Node>, ()> {
     #[cfg(test)]
     PARSE_COUNT.with(|count| count.set(count.get() + 1));
-    markdown::to_mdast(text, &markdown::ParseOptions::gfm())
+    let bracketed = bracket_spaced_paths(text);
+    markdown::to_mdast(bracketed.as_ref(), &markdown::ParseOptions::gfm())
         .map(Rc::new)
         .map_err(|_| ())
+}
+
+/// Wrap local link and image targets containing spaces in `<…>` so GFM parses
+/// them (e.g. `![a](/Users/me/Application Support/a.png)`). Fenced code blocks
+/// are left untouched.
+fn bracket_spaced_paths(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut fence: Option<&str> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(f), Some(m))
+                if f == m
+                    && trimmed
+                        .trim_start_matches(m.chars().next().unwrap())
+                        .trim()
+                        .is_empty() =>
+            {
+                fence = None
+            }
+            _ => {}
+        }
+        if fence.is_some() || marker.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("](") {
+            let (head, tail) = rest.split_at(at + 2);
+            out.push_str(head);
+            rest = tail;
+            let Some(end) = rest.find(')') else { break };
+            let target = &rest[..end];
+            let local = target.starts_with('/')
+                || target.starts_with("~/")
+                || target.starts_with("file://")
+                || target.starts_with("./")
+                || target.starts_with("../");
+            if local
+                && target.contains(' ')
+                && !target.contains(['"', '\'', '<', '('])
+                && !target.ends_with(' ')
+            {
+                out.push('<');
+                out.push_str(target);
+                out.push('>');
+                rest = &rest[end..];
+            }
+        }
+        out.push_str(rest);
+    }
+    if out == text {
+        text.into()
+    } else {
+        out.into()
+    }
+}
+
+/// Whether `text` ends inside an unclosed fenced code block (still streaming).
+fn ends_in_open_fence(text: &str) -> bool {
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(ch) = trimmed.chars().next().filter(|c| *c == '`' || *c == '~') else {
+            continue;
+        };
+        let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+        if count < 3 {
+            continue;
+        }
+        let rest = trimmed[count..].trim();
+        match fence {
+            None => fence = Some((ch, count)),
+            Some((open_ch, open_len)) if open_ch == ch && count >= open_len && rest.is_empty() => {
+                fence = None;
+            }
+            _ => {}
+        }
+    }
+    fence.is_some()
 }
 
 fn parsed_markdown_by_text(text: &str) -> Result<Rc<Node>, ()> {
@@ -237,6 +323,10 @@ struct Ctx {
     /// rendered word's index. `None` for everything else.
     fade: Option<super::reveal::Fade>,
     word: Cell<usize>,
+    /// End offset of the source text when it ends inside an unclosed code fence.
+    open_fence_end: Option<usize>,
+    /// The Markdown file's folder when rendering a file rather than a message.
+    base: Option<Rc<std::path::Path>>,
 }
 
 /// What clicking a link does; without one, only web and mail links open.
@@ -291,10 +381,14 @@ struct Inline {
     chips: Vec<(Range<usize>, SharedString)>,
     /// Inline file links drawn with a leading tinted file-kind icon.
     file_badges: Vec<(Range<usize>, SharedString, super::file_kind::Tint)>,
-    /// Local images, drawn below the text: as written, and where they are.
-    images: Vec<(String, std::path::PathBuf)>,
+    /// Images drawn below the text: original address, resolved target, and HTML sizing.
+    images: Vec<(String, Picture, Sizing)>,
+    /// How an HTML block asked its contents to line up, e.g. `<p align="center">`.
+    align: Align,
     /// Whether file paths written as plain text become links.
     autolink: bool,
+    /// Folder relative image paths resolve against (the Markdown file's directory).
+    base: Option<Rc<std::path::Path>>,
 }
 
 /// If `url` points to a local/workspace file (not http/https/mailto/chip), return
@@ -403,13 +497,18 @@ impl Inline {
                     Breaks::Hard => self.push_linking_paths(&t.value, style),
                 },
                 Node::Break(_) => self.push("\n", style),
-                Node::InlineCode(c) => self.push_linking_paths(
-                    &c.value,
-                    &Style {
+                Node::InlineCode(c) => {
+                    let code = Style {
                         code: true,
                         ..style.clone()
-                    },
-                ),
+                    };
+                    match spaced_path(&c.value) {
+                        Some(path) if self.autolink && style.link.is_none() && !style.chip => {
+                            self.push(&c.value, &Style { link: Some(path.to_string()), ..code })
+                        }
+                        _ => self.push_linking_paths(&c.value, &code),
+                    }
+                }
                 Node::Strong(s) => self.walk(
                     &s.children,
                     &Style {
@@ -462,7 +561,9 @@ impl Inline {
                     }
                 }
                 Node::LinkReference(l) => self.walk(&l.children, style, breaks),
-                Node::Image(i) if let Some(path) = crate::agent::local_image(&i.url) => self.images.push((i.url.clone(), path)),
+                Node::Image(i) if let Some(picture) = Picture::find(&i.url, self.base.as_deref()) => {
+                    self.images.push((i.url.clone(), picture, Sizing::default()));
+                }
                 Node::Image(i) => self.push(
                     &format!("[{}]", if i.alt.is_empty() { "image" } else { &i.alt }),
                     &Style {
@@ -474,6 +575,17 @@ impl Inline {
                     let lower = h.value.to_ascii_lowercase();
                     if lower.starts_with("<br") {
                         self.push("\n", style);
+                    }
+                    if self.align == Align::Left {
+                        let detected = html_align(&h.value);
+                        if detected != Align::Left {
+                            self.align = detected;
+                        }
+                    }
+                    for (src, _alt, sizing) in html_images(&h.value) {
+                        if let Some(picture) = Picture::find(&src, self.base.as_deref()) {
+                            self.images.push((src, picture, sizing));
+                        }
                     }
                 }
                 other => {
@@ -489,8 +601,49 @@ impl Inline {
         if images.is_empty() {
             return self.text_element(cx);
         }
-        let text = (!self.text.trim().is_empty()).then(|| self.text_element(cx));
-        col().w_full().gap_2().children(text).children(images.into_iter().map(|(url, path)| image(url, path, cx))).into_any_element()
+        let align = self.align;
+        let text = (!self.text.trim().is_empty()).then(|| {
+            let text = self.text_element(cx);
+            match align {
+                Align::Left => text,
+                Align::Center => div().w_full().text_center().child(text).into_any_element(),
+                Align::Right => div().w_full().text_right().child(text).into_any_element(),
+            }
+        });
+        // A Markdown file lays its images out as GitHub does: each at its own
+        // size (or the one its tag asks for), clamped to page width, side by
+        // side while they fit.
+        if cx.base.is_some() {
+            let pictures = row()
+                .w_full()
+                .flex_wrap()
+                .gap_1()
+                .map(|d| match align {
+                    Align::Left => d,
+                    Align::Center => d.justify_center(),
+                    Align::Right => d.justify_end(),
+                })
+                .children(
+                    images
+                        .into_iter()
+                        .map(|(url, picture, sizing)| page_image(url, picture, sizing, cx)),
+                );
+            return col()
+                .w_full()
+                .gap_2()
+                .children(text)
+                .child(pictures)
+                .into_any_element();
+        }
+        col()
+            .w_full()
+            .gap_2()
+            .children(text)
+            .children(images.into_iter().map(|(url, picture, _)| match picture {
+                Picture::Local(path) => image(url, path, cx),
+                Picture::Svg(path) => svg_image(&path, cx),
+            }))
+            .into_any_element()
     }
     fn text_element(mut self, cx: &Ctx) -> AnyElement {
         let colors = cx.colors;
@@ -579,10 +732,12 @@ impl Inline {
     }
 }
 
-/// `runs` with the still-fading words of `text` drawn at their opacity. Words
-/// are counted from `word` on, in rendered order, and `word` moves past them.
-/// Runs split only around faded words, so settled text keeps its runs.
+/// `runs` with the still-fading words of `text` drawn with a left-to-right
+/// soft-mask opacity gradient. Words are counted from `word` on, in rendered
+/// order, and `word` moves past them. Runs split only around faded words, so
+/// settled text keeps its runs untouched.
 fn fade_runs(text: &str, runs: Vec<TextRun>, fade: &super::reveal::Fade, word: &Cell<usize>) -> Vec<TextRun> {
+    const SOFT_MASK_SPREAD: f32 = 0.45;
     let mut dim: Vec<(Range<usize>, f32)> = Vec::new();
     let mut n = word.get();
     let mut start = None;
@@ -597,10 +752,35 @@ fn fade_runs(text: &str, runs: Vec<TextRun>, fade: &super::reveal::Fade, word: &
         if alpha >= 1. {
             continue;
         }
-        match dim.last_mut() {
-            // Words fading together share one run, spaces included.
-            Some((range, a)) if *a == alpha => range.end = i,
-            _ => dim.push((s..i, alpha)),
+        if alpha <= 0. {
+            match dim.last_mut() {
+                Some((range, a)) if *a == 0. => range.end = i,
+                _ => dim.push((s..i, 0.)),
+            }
+            continue;
+        }
+        let slice = &text[s..i];
+        let count = slice.chars().count();
+        if count <= 1 {
+            dim.push((s..i, alpha));
+            continue;
+        }
+        let denom = (count - 1) as f32;
+        for (k, (off, ch)) in slice.char_indices().enumerate() {
+            let frac = k as f32 / denom;
+            let t = (alpha * (1. + SOFT_MASK_SPREAD) - frac * SOFT_MASK_SPREAD).clamp(0., 1.);
+            let char_alpha = t * t * (3. - 2. * t);
+            let ch_start = s + off;
+            let ch_end = ch_start + ch.len_utf8();
+            if char_alpha >= 1. {
+                continue;
+            }
+            match dim.last_mut() {
+                Some((range, a)) if range.end == ch_start && (*a - char_alpha).abs() < 0.01 => {
+                    range.end = ch_end;
+                }
+                _ => dim.push((ch_start..ch_end, char_alpha)),
+            }
         }
     }
     word.set(n);
@@ -724,6 +904,301 @@ impl Element for Chips {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Picture {
+    Local(std::path::PathBuf),
+    /// An SVG file, rasterized offline via `resvg` so colors render accurately.
+    Svg(std::path::PathBuf),
+}
+
+fn is_raster_image(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff"
+            )
+        })
+}
+
+impl Picture {
+    /// Resolve a local image address: absolute path, `~/…`, `file://…`, or
+    /// (when rendering a Markdown file) relative to `base`.
+    fn find(url: &str, base: Option<&std::path::Path>) -> Option<Picture> {
+        if let Some(path) = crate::agent::local_image(url) {
+            return Some(Picture::Local(path));
+        }
+        let url = url
+            .strip_prefix('<')
+            .and_then(|u| u.strip_suffix('>'))
+            .unwrap_or(url);
+        // `#anchor` and `?raw=true` do not identify a different file on disk.
+        let url = url.split(['#', '?']).next().unwrap_or_default();
+        if url.is_empty() || url.starts_with("data:") {
+            return None;
+        }
+        let (raw, is_file_uri) = match url.strip_prefix("file://") {
+            Some(rest) => (rest, true),
+            None => (url, false),
+        };
+        if !is_file_uri && raw.contains("://") {
+            return None;
+        }
+        let decoded = raw.replace("%20", " ");
+        let path = if let Some(rest) = decoded.strip_prefix("~/") {
+            std::env::home_dir()?.join(rest)
+        } else {
+            let p = std::path::Path::new(&decoded);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                let base = base?;
+                base.join(p.strip_prefix("./").unwrap_or(p))
+            }
+        };
+        if !path.is_file() {
+            return None;
+        }
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if ext == "svg" {
+            Some(Picture::Svg(path))
+        } else {
+            is_raster_image(&path).then_some(Picture::Local(path))
+        }
+    }
+}
+
+/// How an HTML block aligns its contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Explicit dimensions requested by an HTML `<img>` tag.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sizing {
+    width: Option<Extent>,
+    height: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Extent {
+    Px(f32),
+    /// Fraction of the page width (`0.0..=1.0`).
+    Part(f32),
+}
+
+impl Extent {
+    fn parse(value: &str) -> Option<Extent> {
+        let value = value.trim();
+        if let Some(percent) = value.strip_suffix('%') {
+            let p: f32 = percent.trim().parse().ok()?;
+            return (p > 0.).then(|| Extent::Part((p / 100.).min(1.)));
+        }
+        let n: f32 = value.strip_suffix("px").unwrap_or(value).trim().parse().ok()?;
+        (n > 0.).then_some(Extent::Px(n))
+    }
+}
+
+/// Detect horizontal alignment requested by `align="…"`, `text-align: …`, or `<center>`.
+fn html_align(html: &str) -> Align {
+    let squeezed: String = html
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+        .collect();
+    let asks = |side: &str| {
+        squeezed.contains(&format!("align={side}"))
+            || squeezed.contains(&format!("text-align:{side}"))
+    };
+    if asks("center") || squeezed.starts_with("<center") {
+        Align::Center
+    } else if asks("right") {
+        Align::Right
+    } else {
+        Align::Left
+    }
+}
+
+/// Extract each `<img>` tag's `(src, alt, sizing)` from an HTML snippet.
+fn html_images(html: &str) -> Vec<(String, String, Sizing)> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(start) = lower[at..].find("<img").map(|i| at + i) {
+        let end = lower[start..].find('>').map_or(html.len(), |i| start + i);
+        let (tag, tag_lower) = (&html[start..end], &lower[start..end]);
+        let attr = |name: &str| -> Option<String> {
+            // Match ` src=` but not `data-src=`: require preceding whitespace.
+            let i = tag_lower
+                .match_indices(name)
+                .find(|(i, _)| tag_lower[..*i].ends_with(char::is_whitespace))?
+                .0;
+            let rest = tag[i + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+            Some(match rest.chars().next()? {
+                q @ ('"' | '\'') => rest[1..].split(q).next()?.to_string(),
+                _ => rest
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()?
+                    .to_string(),
+            })
+        };
+        if let Some(src) = attr("src").filter(|s| !s.is_empty()) {
+            let sizing = Sizing {
+                width: attr("width").and_then(|w| Extent::parse(&w)),
+                height: attr("height").and_then(|h| match Extent::parse(&h)? {
+                    Extent::Px(h) => Some(h),
+                    Extent::Part(_) => None,
+                }),
+            };
+            out.push((src, attr("alt").unwrap_or_default(), sizing));
+        }
+        at = end;
+    }
+    out
+}
+
+fn image_size(path: &std::path::Path) -> Option<(f32, f32)> {
+    let (w, h) = image::image_dimensions(path).ok()?;
+    Some((w as f32, h as f32))
+}
+
+/// An image on a Markdown page, laid out at requested or natural size and clamped to page width.
+fn page_image(url: String, picture: Picture, sizing: Sizing, cx: &Ctx) -> AnyElement {
+    let id = cx.id("image");
+    let selector: SharedString = format!("md-image {url}").into();
+    match picture {
+        Picture::Local(path) => {
+            let natural = image_size(&path);
+            sized(img(path), natural, sizing, id, selector)
+        }
+        Picture::Svg(path) => match super::mermaid::rasterize_svg_file(&path, 2400) {
+            Some(png) => {
+                let natural = super::mermaid::svg_size_file(&path).or_else(|| {
+                    image_size(&png).map(|(w, h)| {
+                        (
+                            w / super::mermaid::RENDER_SCALE,
+                            h / super::mermaid::RENDER_SCALE,
+                        )
+                    })
+                });
+                sized(img(png), natural, sizing, id, selector)
+            }
+            None => div()
+                .text_color(rgb(cx.colors.quiet))
+                .child(format!(
+                    "[{}]",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ))
+                .into_any_element(),
+        },
+    }
+}
+
+/// Frame `picture` at its requested or natural width, clamped to `max_w_full()`,
+/// preserving aspect ratio (or stretching when both width and height in px are given).
+fn sized(
+    picture: Img,
+    natural: Option<(f32, f32)>,
+    sizing: Sizing,
+    id: ElementId,
+    selector: SharedString,
+) -> AnyElement {
+    let Some((w, h)) = natural.filter(|(w, h)| *w > 0. && *h > 0.) else {
+        return div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .max_w_full()
+            .child(picture.max_w_full())
+            .into_any_element();
+    };
+    let aspect = match sizing {
+        Sizing {
+            width: Some(Extent::Px(sw)),
+            height: Some(sh),
+        } => sh / sw,
+        _ => h / w,
+    };
+    let frame = div()
+        .id(id)
+        .debug_selector(move || selector.to_string())
+        .flex_shrink_0()
+        .max_w_full();
+    let frame = match sizing {
+        Sizing {
+            width: Some(Extent::Px(sw)),
+            ..
+        } => frame.w(px(sw)),
+        Sizing {
+            width: Some(Extent::Part(part)),
+            ..
+        } => frame.w(relative(part)),
+        Sizing {
+            width: None,
+            height: Some(sh),
+        } => frame.w(px(sh / aspect)),
+        Sizing {
+            width: None,
+            height: None,
+        } => frame.w(px(w)),
+    };
+    frame
+        .relative()
+        .map(|mut d| {
+            d.style().aspect_ratio = Some(1. / aspect);
+            d
+        })
+        .child(
+            picture
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Fill),
+        )
+        .into_any_element()
+}
+
+/// An SVG file rasterized offline for display in a chat message.
+fn svg_image(path: &std::path::Path, cx: &Ctx) -> AnyElement {
+    let Some(png) = super::mermaid::rasterize_svg_file(path, 2400) else {
+        return div()
+            .text_color(rgb(cx.colors.quiet))
+            .child(format!(
+                "[{}]",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+            .into_any_element();
+    };
+    let natural = super::mermaid::svg_size_file(path).or_else(|| {
+        image_size(&png).map(|(w, h)| {
+            (
+                w / super::mermaid::RENDER_SCALE,
+                h / super::mermaid::RENDER_SCALE,
+            )
+        })
+    });
+    let width = natural.map(|(w, _)| w.min(560.));
+    let sizing = Sizing {
+        width: width.map(Extent::Px),
+        height: None,
+    };
+    row()
+        .w_full()
+        .child(sized(
+            img(png),
+            natural,
+            sizing,
+            cx.id("svg"),
+            "md-svg".into(),
+        ))
+        .into_any_element()
+}
+
 /// An image in the transcript, at most a comfortable size; clicking it opens
 /// it in a tab, as its link would.
 fn image(url: String, path: std::path::PathBuf, cx: &Ctx) -> AnyElement {
@@ -751,7 +1226,11 @@ fn inline(nodes: &[Node], cx: &Ctx) -> AnyElement {
 }
 
 fn inline_styled(nodes: &[Node], style: &Style, cx: &Ctx) -> AnyElement {
-    let mut i = Inline { autolink: cx.on_link.is_some(), ..Inline::default() };
+    let mut i = Inline {
+        autolink: cx.on_link.is_some(),
+        base: cx.base.clone(),
+        ..Inline::default()
+    };
     i.walk(nodes, style, cx.breaks);
     i.element(cx)
 }
@@ -817,6 +1296,91 @@ pub(super) fn mark_copied(id: ElementId, cx: &mut App) {
     .detach();
 }
 
+fn copy_button(
+    code: String,
+    copy_id: ElementId,
+    copied: bool,
+    label: &'static str,
+    colors: Palette,
+) -> impl IntoElement {
+    row()
+        .id(copy_id.clone())
+        .h(px(22.))
+        .gap(px(4.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .text_color(rgb(if copied { colors.green } else { colors.muted }))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+        .when(copied, |d| {
+            d.child(
+                super::ui::icon(gpui_component::IconName::Check)
+                    .size(px(11.))
+                    .text_color(rgb(colors.green)),
+            )
+        })
+        .child(if copied { "Copied" } else { label })
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+            mark_copied(copy_id.clone(), cx);
+        })
+}
+
+/// A rendered Mermaid diagram framed like a code block, with a Copy Source button.
+fn mermaid_block(
+    path: std::path::PathBuf,
+    code: String,
+    copy_id: ElementId,
+    copied: bool,
+    cx: &Ctx,
+) -> AnyElement {
+    let colors = cx.colors;
+    let natural = image_size(&path).map(|(w, h)| {
+        (
+            w / super::mermaid::RENDER_SCALE,
+            h / super::mermaid::RENDER_SCALE,
+        )
+    });
+    div()
+        .w_full()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(rgb(colors.row_border))
+        .bg(rgb(colors.panel))
+        .overflow_hidden()
+        .group("code")
+        .child(
+            row()
+                .h(px(28.))
+                .px_3()
+                .border_b_1()
+                .border_color(rgb(colors.row_border))
+                .font_family(cx.mono.clone())
+                .text_size(px(crate::theme::scaled_mono(11.)))
+                .text_color(rgb(colors.quiet))
+                .child("mermaid")
+                .child(div().flex_1())
+                .child(copy_button(code, copy_id, copied, "Copy Source", colors)),
+        )
+        .child(
+            div()
+                .id(cx.id("mermaid"))
+                .debug_selector(|| "mermaid-diagram".into())
+                .w_full()
+                .flex()
+                .justify_center()
+                .p(px(12.))
+                .child(sized(
+                    img(path),
+                    natural,
+                    Sizing::default(),
+                    cx.id("mermaid-picture"),
+                    "mermaid-picture".into(),
+                )),
+        )
+        .into_any_element()
+}
+
 fn blocks(nodes: &[Node], cx: &Ctx) -> Vec<AnyElement> {
     nodes.iter().filter_map(|n| block(n, cx)).collect()
 }
@@ -877,6 +1441,17 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
             let code = c.value.clone();
             let copy_id = cx.id("copy");
             let copied = recently_copied(&copy_id);
+            let streaming = cx
+                .open_fence_end
+                .is_some_and(|end| c.position.as_ref().is_some_and(|p| p.end.offset >= end));
+            // Mermaid fences draw as diagrams once complete; streaming or
+            // unparseable blocks stay as syntax-highlighted source code.
+            if !streaming
+                && c.lang.as_deref().is_some_and(super::mermaid::is_mermaid)
+                && let Some(path) = super::mermaid::render_mermaid(&c.value, colors.dark)
+            {
+                return Some(mermaid_block(path, code, copy_id, copied, cx));
+            }
             // Fenced blocks that name a language get its colours.
             let styles = c.lang.as_deref().and_then(|lang| super::syntax::cached(lang, &c.value));
             let lines = super::syntax::lines(&c.value);
@@ -898,29 +1473,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                         .text_color(rgb(colors.quiet))
                         .child(c.lang.as_deref().unwrap_or("text").to_string())
                         .child(div().flex_1())
-                        .child(
-                            row()
-                                .id(copy_id.clone())
-                                .h(px(22.))
-                                .gap(px(4.))
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .text_color(rgb(if copied { colors.green } else { colors.muted }))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-                                .when(copied, |d| {
-                                    d.child(
-                                        super::ui::icon(gpui_component::IconName::Check)
-                                            .size(px(11.))
-                                            .text_color(rgb(colors.green)),
-                                    )
-                                })
-                                .child(if copied { "Copied" } else { "Copy" })
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                                    mark_copied(copy_id.clone(), cx);
-                                }),
-                        ),
+                        .child(copy_button(code, copy_id, copied, "Copy", colors)),
                 )
                 .child(
                     div()
@@ -1004,10 +1557,27 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
         }
         Node::Html(h) => {
             let text = strip_tags(&h.value);
-            if text.is_empty() {
-                return None;
+            // READMEs put their logos and screenshots in `<img>` tags.
+            let images: Vec<_> = html_images(&h.value)
+                .into_iter()
+                .filter_map(|(src, _alt, sizing)| {
+                    Some((src.clone(), Picture::find(&src, cx.base.as_deref())?, sizing))
+                })
+                .collect();
+            if images.is_empty() {
+                if text.is_empty() {
+                    return None;
+                }
+                return Some(div().w_full().text_color(rgb(colors.muted)).child(text).into_any_element());
             }
-            div().w_full().text_color(rgb(colors.muted)).child(text).into_any_element()
+            let mut i = Inline {
+                base: cx.base.clone(),
+                images,
+                align: html_align(&h.value),
+                ..Inline::default()
+            };
+            i.push(&text, &Style::default());
+            i.element(cx)
         }
         Node::Root(r) => col().w_full().gap(px(10.)).children(blocks(&r.children, cx)).into_any_element(),
         Node::Definition(_) | Node::FootnoteDefinition(_) | Node::Yaml(_) | Node::Toml(_) => return None,
@@ -1030,7 +1600,22 @@ pub fn render(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
 ) -> AnyElement {
-    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, None).0
+    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, None, None).0
+}
+
+/// Render a Markdown file as a page: source newlines are spaces, and relative
+/// image paths resolve against `dir`.
+#[allow(dead_code)]
+pub fn render_file(
+    id: SharedString,
+    text: &str,
+    dir: &std::path::Path,
+    colors: Palette,
+    mono: SharedString,
+    mono_size: Pixels,
+) -> AnyElement {
+    let base = Some(Rc::from(dir));
+    render_with(id, text, Breaks::Soft, colors, mono, mono_size, None, None, None, base).0
 }
 
 /// Render the revealed part of a streaming reply, fading its words in by
@@ -1047,7 +1632,7 @@ pub fn render_revealing(
     on_link: Option<OnLink>,
     fade: super::reveal::Fade,
 ) -> (AnyElement, usize) {
-    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, Some(fade))
+    render_with(id, text, breaks, colors, mono, mono_size, select, on_link, Some(fade), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1061,8 +1646,10 @@ fn render_with(
     select: Option<(super::select::Shared, usize)>,
     on_link: Option<OnLink>,
     fade: Option<super::reveal::Fade>,
+    base: Option<Rc<std::path::Path>>,
 ) -> (AnyElement, usize) {
     super::syntax::set_dark(colors.dark);
+    let open_fence_end = ends_in_open_fence(text).then(|| bracket_spaced_paths(text).len());
     let cx = Ctx {
         id,
         next: Cell::new(0),
@@ -1075,6 +1662,8 @@ fn render_with(
         on_link,
         fade,
         word: Cell::new(0),
+        open_fence_end,
+        base,
     };
     let element = render_ast(&cx, text);
     (element, cx.word.get())
@@ -1190,7 +1779,14 @@ pub(super) fn mentioned_paths(text: &str) -> Vec<String> {
     fn visit(node: &Node, paths: &mut Vec<String>) {
         let value = match node {
             Node::Text(text) => Some(&text.value),
-            Node::InlineCode(code) => Some(&code.value),
+            Node::InlineCode(code) => {
+                if let Some(path) = spaced_path(&code.value) {
+                    paths.push(path.to_string());
+                    None
+                } else {
+                    Some(&code.value)
+                }
+            }
             Node::Image(image) => {
                 paths.push(image.url.clone());
                 None
@@ -1257,6 +1853,21 @@ fn path_spans(s: &str) -> Vec<Range<usize>> {
     spans
 }
 
+/// A code span holding one existing absolute or `~/` path containing spaces,
+/// e.g. `/Users/me/Library/Application Support/x.jpg`.
+fn spaced_path(code: &str) -> Option<&str> {
+    let path = code.trim();
+    let spaced = path.contains(' ') && !path.contains(['\n', '\t']) && !path.contains("  ");
+    if !spaced || !(path.starts_with('/') || path.starts_with("~/")) || !is_path(&path.replace(' ', "_")) {
+        return None;
+    }
+    let file = match path.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir()?.join(rest),
+        None => std::path::PathBuf::from(path),
+    };
+    file.exists().then_some(path)
+}
+
 fn is_path(word: &str) -> bool {
     if word.contains("://") || !word.contains('/') {
         return false;
@@ -1312,9 +1923,16 @@ mod tests {
         let word = std::cell::Cell::new(0);
         let runs = super::fade_runs(text, vec![run(4), run(14)], &fade, &word);
         assert_eq!(word.get(), 4);
-        let shape: Vec<(usize, f32)> = runs.iter().map(|r| (r.len, r.color.a)).collect();
-        assert_eq!(shape, [(4, 1.), (4, 1.), (5, 0.5), (1, 1.), (4, 0.)]);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        // First two words stay fully opaque; trailing word sweeps left-to-right; unreported word is 0.
+        assert_eq!((runs[0].len, runs[0].color.a), (4, 1.));
+        assert_eq!((runs[1].len, runs[1].color.a), (4, 1.));
+        let mid_alphas: Vec<f32> = runs[2..7].iter().map(|r| r.color.a).collect();
+        assert!(
+            mid_alphas.windows(2).all(|w| w[0] > w[1]),
+            "soft-mask reveal should sweep left-to-right: {mid_alphas:?}"
+        );
+        assert_eq!((runs.last().unwrap().len, runs.last().unwrap().color.a), (4, 0.));
         // Settled text keeps its runs untouched; the count carries across blocks.
         let runs = super::fade_runs("five six", vec![run(8)], &Fade::new(9, vec![]), &word);
         assert_eq!(runs.len(), 1);
@@ -1400,8 +2018,121 @@ mod tests {
     #[test]
     fn local_images_leave_the_text() {
         let i = flatten("See ![chart](/tmp/chart.png) and ![remote](https://x.dev/a.png) and ![v](/tmp/a.mp4)", Breaks::Soft);
-        assert_eq!(i.images, [("/tmp/chart.png".to_string(), std::path::PathBuf::from("/tmp/chart.png"))]);
+        assert_eq!(
+            i.images,
+            [(
+                "/tmp/chart.png".to_string(),
+                super::Picture::Local(std::path::PathBuf::from("/tmp/chart.png")),
+                super::Sizing::default(),
+            )]
+        );
         assert_eq!(i.text, "See  and [remote] and [v]");
+    }
+
+    #[test]
+    fn finds_images_beside_the_file() {
+        let dir = std::env::temp_dir().join(format!("md-images-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/shot.png"), b"png").unwrap();
+        std::fs::write(dir.join("logo.svg"), "<svg/>").unwrap();
+        let find = |url: &str| super::Picture::find(url, Some(&dir));
+        assert_eq!(
+            find("docs/shot.png"),
+            Some(super::Picture::Local(dir.join("docs/shot.png")))
+        );
+        assert_eq!(
+            find("./docs/shot.png?raw=true"),
+            Some(super::Picture::Local(dir.join("docs/shot.png")))
+        );
+        assert_eq!(
+            find("<logo.svg>"),
+            Some(super::Picture::Svg(dir.join("logo.svg")))
+        );
+        assert_eq!(find("missing.png"), None);
+        assert_eq!(super::Picture::find("docs/shot.png", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_img_tags() {
+        let html = r#"<p align="center"><img data-src="no.png" src="assets/logo.png" alt='Logo' width=200><IMG SRC=a.svg /></p>"#;
+        let px = |w| super::Sizing {
+            width: Some(super::Extent::Px(w)),
+            height: None,
+        };
+        assert_eq!(
+            super::html_images(html),
+            vec![
+                ("assets/logo.png".into(), "Logo".into(), px(200.)),
+                ("a.svg".into(), String::new(), super::Sizing::default())
+            ]
+        );
+        let half = super::html_images(r#"<img src="a.png" width="50%" height="40px">"#);
+        assert_eq!(
+            half[0].2,
+            super::Sizing {
+                width: Some(super::Extent::Part(0.5)),
+                height: Some(40.)
+            }
+        );
+        assert!(super::html_images("<details><summary>x</summary></details>").is_empty());
+        assert_eq!(super::html_align(html), super::Align::Center);
+        assert_eq!(
+            super::html_align("<div style=\"text-align: right\">x</div>"),
+            super::Align::Right
+        );
+        assert_eq!(super::html_align("<details>x</details>"), super::Align::Left);
+    }
+
+    #[test]
+    fn spaced_targets_are_bracketed() {
+        use super::bracket_spaced_paths as b;
+        assert_eq!(
+            b("![s](/Users/a/Library/Application Support/s.jpg)."),
+            "![s](</Users/a/Library/Application Support/s.jpg>)."
+        );
+        assert_eq!(
+            b("[x](~/My Files/a.md) and [y](./my dir/b.md)"),
+            "[x](<~/My Files/a.md>) and [y](<./my dir/b.md>)"
+        );
+        for same in [
+            "![s](</a b/s.jpg>)",
+            "[w](https://x.dev/a b)",
+            "[t](/a.png \"a title\")",
+            "```\n![s](/a b/s.jpg)\n```\n",
+            "no links here",
+        ] {
+            assert_eq!(b(same), same);
+        }
+        assert_eq!(
+            b("```md\n[x](/a b)\n```\n[x](/a b)"),
+            "```md\n[x](/a b)\n```\n[x](</a b>)"
+        );
+    }
+
+    #[test]
+    fn spaced_paths_in_code() {
+        let dir = std::env::temp_dir().join("md spaced path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("stitched.jpg");
+        std::fs::write(&file, b"").unwrap();
+        let p = file.to_string_lossy().into_owned();
+        assert_eq!(super::spaced_path(&p), Some(p.as_str()));
+        assert_eq!(super::spaced_path(&format!(" {p} ")), Some(p.as_str()));
+        assert_eq!(super::spaced_path("/no such/place.jpg"), None);
+        assert_eq!(super::spaced_path("git add src/a.rs"), None);
+        assert_eq!(super::spaced_path("/usr/bin/env node"), None);
+        assert_eq!(mentioned_paths(&format!("saved at `{p}`.")), vec![p.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_open_fences() {
+        assert!(!super::ends_in_open_fence("plain"));
+        assert!(super::ends_in_open_fence("```mermaid\nflowchart TD\n  A --> B"));
+        assert!(!super::ends_in_open_fence("```mermaid\nflowchart TD\n  A --> B\n```"));
+        assert!(super::ends_in_open_fence("~~~mermaid\ngraph LR"));
+        assert!(!super::ends_in_open_fence("~~~mermaid\ngraph LR\n~~~"));
     }
 
     #[test]

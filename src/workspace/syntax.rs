@@ -74,6 +74,8 @@ pub fn language(name: &str) -> Option<&'static str> {
         "ejs" => "ejs",
         "make" | "mk" => "make",
         "cmake" => "cmake",
+        "tf" | "tfvars" | "hcl" | "terraform" | "nomad" => "hcl",
+        "prisma" => "prisma",
         _ => return None,
     })
 }
@@ -106,6 +108,16 @@ fn highlight_with_themes(
     }
     if text.len() > MAX_BYTES {
         return None;
+    }
+    // gpui-component 0.5.0 does not bundle tree-sitter-hcl or tree-sitter-prisma-io,
+    // so highlight these two languages directly through the same One Light/Dark themes.
+    if matches!(lang, "hcl" | "prisma") {
+        let tokens = if lang == "hcl" { tokenize_hcl(lines) } else { tokenize_prisma(lines) };
+        let apply = |theme: &HighlightTheme| apply_tokens(&tokens, theme);
+        return Some(Highlights {
+            light: if want_light { apply(&ONE_LIGHT) } else { Vec::new() },
+            dark: if want_dark { apply(&ONE_DARK) } else { Vec::new() },
+        });
     }
     let mut highlighter = SyntaxHighlighter::new(lang);
     highlighter.update(None, &Rope::from_str(&text));
@@ -443,6 +455,678 @@ fn per_line(styles: &[(Range<usize>, HighlightStyle)], starts: &[usize], lines: 
     out
 }
 
+type TokenLine = Vec<(Range<usize>, &'static str)>;
+
+fn apply_tokens(tokens: &[TokenLine], theme: &HighlightTheme) -> Vec<LineStyles> {
+    tokens
+        .iter()
+        .map(|line| {
+            line.iter()
+                .filter_map(|(range, capture)| {
+                    if range.is_empty() {
+                        return None;
+                    }
+                    let style = theme.style.syntax.style(capture)?;
+                    if style == HighlightStyle::default() {
+                        return None;
+                    }
+                    Some((range.clone(), style))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_hcl_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_prisma_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn scan_number(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut e = i + 1;
+        if e < bytes.len() && (bytes[e] == b'+' || bytes[e] == b'-') {
+            e += 1;
+        }
+        let digits_start = e;
+        while e < bytes.len() && bytes[e].is_ascii_digit() {
+            e += 1;
+        }
+        if e > digits_start {
+            i = e;
+        }
+    }
+    i
+}
+
+fn scan_quoted_string_simple(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn scan_hcl_template_expr(s: &str, bytes: &[u8], mut i: usize, out: &mut TokenLine) -> usize {
+    let mut brace_depth = 1usize;
+    let mut prev_dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'~' && i + 1 < bytes.len() && bytes[i + 1] == b'}' && brace_depth == 1 {
+            out.push((i..i + 2, "punctuation.special"));
+            return i + 2;
+        }
+        if b == b'}' {
+            brace_depth -= 1;
+            if brace_depth == 0 {
+                out.push((i..i + 1, "punctuation.special"));
+                return i + 1;
+            }
+            out.push((i..i + 1, "punctuation.bracket"));
+            i += 1;
+            prev_dot = false;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            out.push((i..i + 1, "punctuation.bracket"));
+            i += 1;
+            prev_dot = false;
+            continue;
+        }
+        if b == b'"' {
+            i = scan_hcl_string(s, bytes, i, false, out);
+            prev_dot = false;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let end = scan_number(bytes, i);
+            out.push((i..end, "number"));
+            i = end;
+            prev_dot = false;
+            continue;
+        }
+        if is_ident_start(b) {
+            let mut end = i + 1;
+            while end < bytes.len() && is_hcl_ident_continue(bytes[end]) {
+                end += 1;
+            }
+            let word = &s[i..end];
+            let next = skip_ws(bytes, end);
+            let capture = if next < bytes.len() && bytes[next] == b'(' {
+                "function"
+            } else if prev_dot {
+                "property"
+            } else if matches!(word, "true" | "false") {
+                "boolean"
+            } else if word == "null" {
+                "constant"
+            } else if matches!(word, "for" | "in" | "if" | "else" | "endif" | "endfor") {
+                "keyword"
+            } else if matches!(
+                word,
+                "var" | "local" | "module" | "data" | "each" | "count" | "self" | "path" | "terraform"
+            ) {
+                "variable.special"
+            } else {
+                "variable"
+            };
+            out.push((i..end, capture));
+            i = end;
+            prev_dot = false;
+            continue;
+        }
+        if let Some((len, cap)) = scan_hcl_punct(bytes, i) {
+            prev_dot = &bytes[i..i + len] == b".";
+            out.push((i..i + len, cap));
+            i += len;
+            continue;
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+        prev_dot = false;
+    }
+    i
+}
+
+fn scan_hcl_string(
+    s: &str,
+    bytes: &[u8],
+    start: usize,
+    is_block_label: bool,
+    out: &mut TokenLine,
+) -> usize {
+    let string_cap = if is_block_label { "string.special" } else { "string" };
+    out.push((start..start + 1, string_cap));
+    let mut i = start + 1;
+    let mut seg_start = i;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            if seg_start < i {
+                out.push((seg_start..i, string_cap));
+            }
+            let esc_end = (i + 2).min(bytes.len());
+            out.push((i..esc_end, "string.escape"));
+            i = esc_end;
+            seg_start = i;
+            continue;
+        }
+        if !is_block_label && (b == b'$' || b == b'%') && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if seg_start < i {
+                out.push((seg_start..i, string_cap));
+            }
+            let open_end = if i + 2 < bytes.len() && bytes[i + 2] == b'~' { i + 3 } else { i + 2 };
+            out.push((i..open_end, "punctuation.special"));
+            i = scan_hcl_template_expr(s, bytes, open_end, out);
+            seg_start = i;
+            continue;
+        }
+        if b == b'"' {
+            if seg_start < i {
+                out.push((seg_start..i, string_cap));
+            }
+            out.push((i..i + 1, string_cap));
+            return i + 1;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        out.push((seg_start..bytes.len(), string_cap));
+    }
+    bytes.len()
+}
+
+fn scan_hcl_punct(bytes: &[u8], i: usize) -> Option<(usize, &'static str)> {
+    let rest = &bytes[i..];
+    if rest.starts_with(b"...") {
+        return Some((3, "punctuation.special"));
+    }
+    if rest.starts_with(b"[*]") {
+        return Some((3, "punctuation.delimiter"));
+    }
+    if rest.starts_with(b"!=")
+        || rest.starts_with(b"==")
+        || rest.starts_with(b"<=")
+        || rest.starts_with(b">=")
+        || rest.starts_with(b"&&")
+        || rest.starts_with(b"||")
+        || rest.starts_with(b"=>")
+    {
+        return Some((2, "operator"));
+    }
+    if rest.starts_with(b".*") {
+        return Some((2, "punctuation.delimiter"));
+    }
+    match bytes[i] {
+        b'!' | b'%' | b'*' | b'+' | b'-' | b'/' | b'<' | b'=' | b'>' | b'?' | b':' => {
+            Some((1, "operator"))
+        }
+        b'.' | b',' => Some((1, "punctuation.delimiter")),
+        b'(' | b')' | b'[' | b']' | b'{' | b'}' => Some((1, "punctuation.bracket")),
+        _ => None,
+    }
+}
+
+fn is_hcl_block_header(s: &str, bytes: &[u8], after_ident: usize) -> bool {
+    let mut i = skip_ws(bytes, after_ident);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => return true,
+            b'"' => {
+                i = skip_ws(bytes, scan_quoted_string_simple(bytes, i));
+            }
+            b if is_ident_start(b) => {
+                i += 1;
+                while i < bytes.len() && is_hcl_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                i = skip_ws(bytes, i);
+                // Avoid misclassifying `foo = bar` or expressions.
+                if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'{' && !is_ident_start(bytes[i])) {
+                    return false;
+                }
+            }
+            _ => {
+                let _ = s;
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn scan_hcl_heredoc_line(s: &str, out: &mut TokenLine) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'$' || b == b'%') && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if seg_start < i {
+                out.push((seg_start..i, "string"));
+            }
+            let open_end = if i + 2 < bytes.len() && bytes[i + 2] == b'~' { i + 3 } else { i + 2 };
+            out.push((i..open_end, "punctuation.special"));
+            i = scan_hcl_template_expr(s, bytes, open_end, out);
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        out.push((seg_start..bytes.len(), "string"));
+    }
+}
+
+fn tokenize_hcl(lines: &[SharedString]) -> Vec<TokenLine> {
+    #[derive(Default)]
+    enum HclState {
+        #[default]
+        Normal,
+        BlockComment,
+        Heredoc { marker: String, strip_indent: bool },
+    }
+
+    let mut state = HclState::default();
+    let mut result = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let s: &str = line.as_ref();
+        let bytes = s.as_bytes();
+        let mut out = TokenLine::new();
+        let mut i = 0;
+        let mut pending_heredoc: Option<(String, bool)> = None;
+        let mut in_block_header = false;
+        let mut seen_token = false;
+        let mut prev_dot = false;
+
+        if let HclState::Heredoc { marker, strip_indent } = &state {
+            let trimmed = if *strip_indent { s.trim_start() } else { s };
+            if trimmed == marker.as_str() {
+                let start = s.len() - trimmed.len();
+                out.push((start..s.len(), "punctuation.special"));
+                state = HclState::Normal;
+            } else {
+                scan_hcl_heredoc_line(s, &mut out);
+            }
+            result.push(out);
+            continue;
+        }
+
+        while i < bytes.len() {
+            if matches!(state, HclState::BlockComment) {
+                if let Some(rel) = s[i..].find("*/") {
+                    let end = i + rel + 2;
+                    out.push((i..end, "comment"));
+                    i = end;
+                    state = HclState::Normal;
+                } else {
+                    out.push((i..bytes.len(), "comment"));
+                    break;
+                }
+                continue;
+            }
+
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+                out.push((i..bytes.len(), "comment"));
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                state = HclState::BlockComment;
+                if let Some(rel) = s[i + 2..].find("*/") {
+                    let end = i + 2 + rel + 2;
+                    out.push((i..end, "comment"));
+                    i = end;
+                    state = HclState::Normal;
+                } else {
+                    out.push((i..bytes.len(), "comment"));
+                    break;
+                }
+                continue;
+            }
+            if b == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                let strip = i + 2 < bytes.len() && bytes[i + 2] == b'-';
+                let m_start = i + if strip { 3 } else { 2 };
+                let mut m_end = m_start;
+                if m_end < bytes.len() && is_ident_start(bytes[m_end]) {
+                    m_end += 1;
+                    while m_end < bytes.len() && is_hcl_ident_continue(bytes[m_end]) {
+                        m_end += 1;
+                    }
+                    out.push((i..m_end, "punctuation.special"));
+                    pending_heredoc = Some((s[m_start..m_end].to_string(), strip));
+                    i = m_end;
+                    seen_token = true;
+                    prev_dot = false;
+                    continue;
+                }
+            }
+            if b == b'"' {
+                i = scan_hcl_string(s, bytes, i, in_block_header, &mut out);
+                seen_token = true;
+                prev_dot = false;
+                continue;
+            }
+            if b.is_ascii_digit() {
+                let end = scan_number(bytes, i);
+                out.push((i..end, "number"));
+                i = end;
+                seen_token = true;
+                prev_dot = false;
+                continue;
+            }
+            if is_ident_start(b) {
+                let mut end = i + 1;
+                while end < bytes.len() && is_hcl_ident_continue(bytes[end]) {
+                    end += 1;
+                }
+                let word = &s[i..end];
+                let next = skip_ws(bytes, end);
+                let followed_by_single_eq =
+                    next < bytes.len() && bytes[next] == b'=' && bytes.get(next + 1) != Some(&b'=') && bytes.get(next + 1) != Some(&b'>');
+                let is_root_var = matches!(
+                    word,
+                    "var" | "local" | "module" | "data" | "each" | "count" | "self" | "path" | "terraform"
+                );
+                let capture = if !seen_token && is_hcl_block_header(s, bytes, end) {
+                    in_block_header = true;
+                    "type"
+                } else if next < bytes.len() && bytes[next] == b'(' {
+                    "function"
+                } else if prev_dot {
+                    "property"
+                } else if followed_by_single_eq && !is_root_var {
+                    "property"
+                } else if matches!(word, "true" | "false") {
+                    "boolean"
+                } else if word == "null" {
+                    "constant"
+                } else if matches!(word, "for" | "in" | "if" | "else" | "endif" | "endfor") {
+                    "keyword"
+                } else if is_root_var {
+                    "variable.special"
+                } else {
+                    "variable"
+                };
+                out.push((i..end, capture));
+                i = end;
+                seen_token = true;
+                prev_dot = false;
+                continue;
+            }
+            if b == b'{' {
+                in_block_header = false;
+            }
+            if let Some((len, cap)) = scan_hcl_punct(bytes, i) {
+                prev_dot = &bytes[i..i + len] == b".";
+                out.push((i..i + len, cap));
+                i += len;
+                seen_token = true;
+                continue;
+            }
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+            seen_token = true;
+            prev_dot = false;
+        }
+
+        if let Some((marker, strip_indent)) = pending_heredoc {
+            state = HclState::Heredoc { marker, strip_indent };
+        }
+        result.push(out);
+    }
+
+    result
+}
+
+fn tokenize_prisma(lines: &[SharedString]) -> Vec<TokenLine> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrismaBlock {
+        TopLevel,
+        TypeDecl,
+        EnumDecl,
+        ConfigDecl,
+    }
+
+    let mut in_block_comment = false;
+    let mut block = PrismaBlock::TopLevel;
+    let mut pending_block: Option<PrismaBlock> = None;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut result = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let s: &str = line.as_ref();
+        let bytes = s.as_bytes();
+        let mut out = TokenLine::new();
+        let mut i = 0;
+        let mut line_idents = 0usize;
+
+        while i < bytes.len() {
+            if in_block_comment {
+                if let Some(rel) = s[i..].find("*/") {
+                    let end = i + rel + 2;
+                    out.push((i..end, "comment"));
+                    i = end;
+                    in_block_comment = false;
+                } else {
+                    out.push((i..bytes.len(), "comment"));
+                    break;
+                }
+                continue;
+            }
+
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes[i..].starts_with(b"///") {
+                out.push((i..bytes.len(), "comment.doc"));
+                break;
+            }
+            if b == b'/' && bytes[i..].starts_with(b"//") {
+                out.push((i..bytes.len(), "comment"));
+                break;
+            }
+            if b == b'/' && bytes[i..].starts_with(b"/*") {
+                in_block_comment = true;
+                if let Some(rel) = s[i + 2..].find("*/") {
+                    let end = i + 2 + rel + 2;
+                    out.push((i..end, "comment"));
+                    i = end;
+                    in_block_comment = false;
+                } else {
+                    out.push((i..bytes.len(), "comment"));
+                    break;
+                }
+                continue;
+            }
+            if b == b'"' {
+                let end = scan_quoted_string_simple(bytes, i);
+                out.push((i..end, "string"));
+                i = end;
+                continue;
+            }
+            if b == b'@' {
+                let mut end = if i + 1 < bytes.len() && bytes[i + 1] == b'@' { i + 2 } else { i + 1 };
+                while end < bytes.len() && (is_prisma_ident_continue(bytes[end]) || bytes[end] == b'.') {
+                    end += 1;
+                }
+                out.push((i..end, "attribute"));
+                i = end;
+                continue;
+            }
+            if b.is_ascii_digit() {
+                let end = scan_number(bytes, i);
+                out.push((i..end, "number"));
+                i = end;
+                continue;
+            }
+            if is_ident_start(b) {
+                let mut end = i + 1;
+                while end < bytes.len() && is_prisma_ident_continue(bytes[end]) {
+                    end += 1;
+                }
+                let word = &s[i..end];
+                let next = skip_ws(bytes, end);
+                let capture = if paren_depth > 0 {
+                    if matches!(word, "true" | "false") {
+                        "boolean"
+                    } else if word == "null" {
+                        "constant"
+                    } else if next < bytes.len() && bytes[next] == b'(' {
+                        "function"
+                    } else if next < bytes.len() && bytes[next] == b':' {
+                        "property"
+                    } else {
+                        "constant"
+                    }
+                } else if brace_depth == 0 {
+                    match word {
+                        "datasource" | "generator" => {
+                            pending_block = Some(PrismaBlock::ConfigDecl);
+                            "keyword"
+                        }
+                        "model" | "view" | "type" => {
+                            pending_block = Some(PrismaBlock::TypeDecl);
+                            "keyword"
+                        }
+                        "enum" => {
+                            pending_block = Some(PrismaBlock::EnumDecl);
+                            "keyword"
+                        }
+                        _ => match pending_block {
+                            Some(PrismaBlock::ConfigDecl) => "variable.special",
+                            Some(PrismaBlock::TypeDecl | PrismaBlock::EnumDecl) => "type",
+                            _ => {
+                                if next < bytes.len() && bytes[next] == b'(' {
+                                    "function"
+                                } else {
+                                    "variable"
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    match block {
+                        PrismaBlock::ConfigDecl => {
+                            if matches!(word, "true" | "false") {
+                                "boolean"
+                            } else if word == "null" {
+                                "constant"
+                            } else if next < bytes.len() && bytes[next] == b'=' {
+                                "property"
+                            } else if next < bytes.len() && bytes[next] == b'(' {
+                                "function"
+                            } else {
+                                "variable"
+                            }
+                        }
+                        PrismaBlock::EnumDecl => {
+                            if line_idents == 0 {
+                                "constant"
+                            } else {
+                                "variable"
+                            }
+                        }
+                        PrismaBlock::TypeDecl => {
+                            if line_idents == 0 {
+                                "property"
+                            } else if line_idents == 1 {
+                                "type"
+                            } else if matches!(word, "true" | "false") {
+                                "boolean"
+                            } else if word == "null" {
+                                "constant"
+                            } else if next < bytes.len() && bytes[next] == b'(' {
+                                "function"
+                            } else {
+                                "variable"
+                            }
+                        }
+                        PrismaBlock::TopLevel => "variable",
+                    }
+                };
+                line_idents += 1;
+                out.push((i..end, capture));
+                i = end;
+                continue;
+            }
+            match b {
+                b'{' => {
+                    if brace_depth == 0 {
+                        block = pending_block.take().unwrap_or(PrismaBlock::TopLevel);
+                    }
+                    brace_depth += 1;
+                    out.push((i..i + 1, "punctuation.bracket"));
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if brace_depth == 0 {
+                        block = PrismaBlock::TopLevel;
+                        pending_block = None;
+                    }
+                    out.push((i..i + 1, "punctuation.bracket"));
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    out.push((i..i + 1, "punctuation.bracket"));
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    out.push((i..i + 1, "punctuation.bracket"));
+                }
+                b'[' | b']' => out.push((i..i + 1, "punctuation.bracket")),
+                b',' | b'.' | b':' => out.push((i..i + 1, "punctuation.delimiter")),
+                b'=' | b'?' => out.push((i..i + 1, "operator")),
+                _ => {}
+            }
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+
+        result.push(out);
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -457,6 +1141,103 @@ mod tests {
         assert_eq!(language("Makefile"), Some("make"));
         assert_eq!(language("py"), Some("python"));
         assert_eq!(language("notes.txt"), None);
+        assert_eq!(language("infra/main.tf"), Some("hcl"));
+        assert_eq!(language("prod.tfvars"), Some("hcl"));
+        assert_eq!(language("app.hcl"), Some("hcl"));
+        assert_eq!(language("prisma/schema.prisma"), Some("prisma"));
+    }
+
+    #[test]
+    fn highlights_hcl_with_one_theme_colors() {
+        let lines = [
+            "resource \"aws_instance\" \"web\" {",
+            "  ami   = var.ami # pinned",
+            "  tags  = local.tags",
+            "  count = length(var.items)",
+            "  note  = <<EOF",
+            "hello ${var.name}",
+            "EOF",
+            "}",
+        ]
+        .map(SharedString::from);
+        let h = highlight("hcl", &lines).expect("hcl highlighter");
+        let plain = super::ONE_DARK.style.editor_foreground;
+        let coloured = |n: usize, word: &str| {
+            let at = lines[n].find(word).unwrap();
+            h.dark[n].iter().any(|(r, s)| {
+                r.start <= at && at + word.len() <= r.end && s.color.is_some() && s.color != plain
+            })
+        };
+        for (n, word) in [
+            (0, "resource"),
+            (0, "aws_instance"),
+            (1, "ami"),
+            (1, "var"),
+            (1, "# pinned"),
+            (2, "local"),
+            (3, "length"),
+            (4, "<<EOF"),
+            (5, "var"),
+            (6, "EOF"),
+        ] {
+            assert!(coloured(n, word), "{word:?} on line {n} should be coloured");
+        }
+        for (n, styles) in h.light.iter().enumerate() {
+            assert!(styles.iter().all(|(r, _)| r.end <= lines[n].len()));
+        }
+    }
+
+    #[test]
+    fn highlights_prisma_with_one_theme_colors() {
+        let lines = [
+            "/// Application user",
+            "datasource db {",
+            "  provider = \"postgresql\"",
+            "  url      = env(\"DATABASE_URL\")",
+            "}",
+            "model User {",
+            "  id    Int     @id @default(autoincrement())",
+            "  email String? @unique",
+            "  @@map(\"users\")",
+            "}",
+            "enum Role {",
+            "  ADMIN",
+            "}",
+        ]
+        .map(SharedString::from);
+        let h = highlight("prisma", &lines).expect("prisma highlighter");
+        let plain = super::ONE_DARK.style.editor_foreground;
+        let coloured = |n: usize, word: &str| {
+            let at = lines[n].find(word).unwrap();
+            h.dark[n].iter().any(|(r, s)| {
+                r.start <= at && at + word.len() <= r.end && s.color.is_some() && s.color != plain
+            })
+        };
+        for (n, word) in [
+            (0, "/// Application user"),
+            (1, "datasource"),
+            (1, "db"),
+            (2, "provider"),
+            (2, "postgresql"),
+            (3, "env"),
+            (5, "model"),
+            (5, "User"),
+            (6, "id"),
+            (6, "Int"),
+            (6, "@id"),
+            (6, "@default"),
+            (6, "autoincrement"),
+            (7, "?"),
+            (8, "@@map"),
+            (10, "enum"),
+            (10, "Role"),
+            (11, "ADMIN"),
+        ] {
+            assert!(coloured(n, word), "{word:?} on line {n} should be coloured");
+        }
+        for (n, styles) in h.dark.iter().enumerate() {
+            assert!(styles.iter().all(|(r, _)| r.end <= lines[n].len()));
+        }
     }
     #[test]
     fn styles_stay_within_their_lines() {
