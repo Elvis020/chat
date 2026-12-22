@@ -27,6 +27,26 @@ pub struct Turn {
     pub rebuilt: bool,
 }
 
+/// One persisted context audit snapshot, for longitudinal review.
+#[derive(Clone, Debug, Default)]
+pub struct AuditRow {
+    pub thread: i64,
+    pub project: String,
+    pub agent: String,
+    /// Unix ms.
+    pub updated_at: i64,
+    pub used_tokens: u64,
+    pub window_size: u64,
+    pub instructions_tokens: u64,
+    pub skills_tokens: u64,
+    pub tool_output_tokens: u64,
+    pub conversation_tokens: u64,
+    pub system_tokens: u64,
+    pub loaded_skills: Vec<String>,
+    pub available_skills: usize,
+    pub frontmatter_tokens: u64,
+}
+
 /// Everything kept, read in one go.
 #[derive(Default)]
 pub struct History {
@@ -34,6 +54,8 @@ pub struct History {
     pub limits: Vec<LimitRow>,
     /// Thread titles by id, for those not deleted.
     pub titles: HashMap<i64, String>,
+    /// Persisted context audits by thread.
+    pub audits: Vec<AuditRow>,
 }
 
 /// How far back the dashboard looks.
@@ -624,6 +646,451 @@ impl Stats {
     }
 }
 
+/// Severity of a weekly workflow review issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReviewSeverity {
+    High,
+    Medium,
+    Low,
+}
+
+impl ReviewSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewSeverity::High => "High",
+            ReviewSeverity::Medium => "Medium",
+            ReviewSeverity::Low => "Low",
+        }
+    }
+}
+
+/// One concrete friction signal surfaced by the weekly workflow review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewIssue {
+    pub severity: ReviewSeverity,
+    pub title: String,
+    pub metric: String,
+    pub detail: String,
+    pub suggestion: String,
+    pub thread: Option<i64>,
+}
+
+/// 7-day workflow summary compared with the prior 7 days.
+#[derive(Clone, Debug, Default)]
+pub struct WeeklyReview {
+    pub period_start: NaiveDate,
+    pub period_end: NaiveDate,
+    pub turns: u32,
+    pub prev_turns: u32,
+    pub tokens: u64,
+    pub prev_tokens: u64,
+    pub cost: f64,
+    pub prev_cost: f64,
+    pub currency: String,
+    pub cache_hit_pct: Option<f64>,
+    pub prev_cache_hit_pct: Option<f64>,
+    pub denied_tools: u32,
+    pub prev_denied_tools: u32,
+    pub audited_threads: usize,
+    pub top_skills: Vec<(String, usize)>,
+    pub issues: Vec<ReviewIssue>,
+}
+
+impl WeeklyReview {
+    pub fn compute(history: &History, now: DateTime<Local>) -> WeeklyReview {
+        let now_ms = now.timestamp_millis();
+        let week_start = (now - Duration::days(7)).timestamp_millis();
+        let prev_start = (now - Duration::days(14)).timestamp_millis();
+
+        let cur_turns: Vec<&Turn> = history
+            .turns
+            .iter()
+            .filter(|t| t.started_at >= week_start && t.started_at <= now_ms)
+            .collect();
+        let prev_turns: Vec<&Turn> = history
+            .turns
+            .iter()
+            .filter(|t| t.started_at >= prev_start && t.started_at < week_start)
+            .collect();
+
+        let sum_tokens = |slice: &[&Turn]| -> u64 {
+            slice
+                .iter()
+                .filter(|t| !t.rebuilt)
+                .map(|t| t.tokens.total())
+                .sum()
+        };
+        let cache_pct = |slice: &[&Turn]| -> (Option<f64>, u64) {
+            let mut input = 0u64;
+            let mut read = 0u64;
+            for t in slice.iter().filter(|t| !t.rebuilt) {
+                input += t.tokens.input;
+                read += t.tokens.cache_read;
+            }
+            let denom = input + read;
+            let pct = (denom > 0).then(|| read as f64 / denom as f64 * 100.0);
+            (pct, denom)
+        };
+
+        let tokens = sum_tokens(&cur_turns);
+        let prev_tokens = sum_tokens(&prev_turns);
+        let cost: f64 = cur_turns.iter().map(|t| t.cost).sum();
+        let prev_cost: f64 = prev_turns.iter().map(|t| t.cost).sum();
+        let currency = cur_turns
+            .iter()
+            .chain(prev_turns.iter())
+            .find_map(|t| t.currency.clone())
+            .unwrap_or_else(|| "USD".into());
+
+        let (cache_hit_pct, cache_denom) = cache_pct(&cur_turns);
+        let (prev_cache_hit_pct, _) = cache_pct(&prev_turns);
+
+        let mut total_tool_calls = 0u32;
+        let mut denied_tools = 0u32;
+        let mut denied_by_kind: HashMap<&str, u32> = HashMap::new();
+        let mut thread_tokens: HashMap<i64, (u64, u32)> = HashMap::new();
+        let mut durations: Vec<i64> = Vec::new();
+        for t in &cur_turns {
+            if !t.rebuilt {
+                if let Some(id) = t.thread {
+                    let entry = thread_tokens.entry(id).or_default();
+                    entry.0 += t.tokens.total();
+                    entry.1 += 1;
+                }
+            }
+            if t.ended_at > t.started_at {
+                durations.push(t.ended_at - t.started_at);
+            }
+            for (kind, calls, denied) in &t.tools {
+                total_tool_calls += *calls;
+                denied_tools += *denied;
+                if *denied > 0 {
+                    *denied_by_kind.entry(kind.as_str()).or_insert(0) += *denied;
+                }
+            }
+        }
+        let prev_denied_tools: u32 = prev_turns
+            .iter()
+            .flat_map(|t| t.tools.iter())
+            .map(|(_, _, denied)| *denied)
+            .sum();
+
+        let cur_audits: Vec<&AuditRow> = history
+            .audits
+            .iter()
+            .filter(|a| a.updated_at >= week_start && a.updated_at <= now_ms)
+            .collect();
+
+        let mut skill_counts: HashMap<String, usize> = HashMap::new();
+        for a in &cur_audits {
+            for skill in &a.loaded_skills {
+                *skill_counts.entry(skill.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut top_skills: Vec<(String, usize)> = skill_counts.into_iter().collect();
+        top_skills.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_skills.truncate(6);
+
+        let mut issues = Vec::new();
+
+        // 1. Prompt cache hit rate
+        if let Some(hit) = cache_hit_pct {
+            let drop_pts = prev_cache_hit_pct.map_or(0.0, |p| p - hit);
+            if cache_denom >= 20_000 && (hit < 75.0 || drop_pts >= 10.0) {
+                let sev = if hit < 55.0 || drop_pts >= 20.0 {
+                    ReviewSeverity::High
+                } else {
+                    ReviewSeverity::Medium
+                };
+                let delta = prev_cache_hit_pct
+                    .map(|p| format!(" (prev {p:.0}%)"))
+                    .unwrap_or_default();
+                issues.push(ReviewIssue {
+                    severity: sev,
+                    title: "Low prompt cache hit rate".into(),
+                    metric: format!("{hit:.0}% cache hit{delta}"),
+                    detail: "Frequent uncached input reads increase token burn and latency.".into(),
+                    suggestion: "Keep long sessions in one model when possible and avoid churning instruction files mid-thread.".into(),
+                    thread: None,
+                });
+            }
+        }
+
+        // 2. Denied tool calls
+        if denied_tools >= 3 {
+            let rate = if total_tool_calls > 0 {
+                denied_tools as f64 / total_tool_calls as f64 * 100.0
+            } else {
+                0.0
+            };
+            let top_kind = denied_by_kind
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .map(|(k, c)| format!(" Top denied kind: {k} ({c})."))
+                .unwrap_or_default();
+            issues.push(ReviewIssue {
+                severity: if denied_tools >= 10 || rate >= 15.0 {
+                    ReviewSeverity::High
+                } else {
+                    ReviewSeverity::Medium
+                },
+                title: "Frequent tool denials".into(),
+                metric: format!("{denied_tools} denied ({rate:.0}% of calls)"),
+                detail: format!("Agents are repeatedly hitting permission friction.{top_kind}"),
+                suggestion: "Tighten AGENTS.md tool guidance or allowlist safe recurring commands.".into(),
+                thread: None,
+            });
+        }
+
+        // 3. Tool output bloat from context audits
+        if let Some(worst) = cur_audits
+            .iter()
+            .filter(|a| a.used_tokens > 0 && a.tool_output_tokens >= 30_000)
+            .filter(|a| a.tool_output_tokens as f64 / a.used_tokens as f64 >= 0.45)
+            .max_by_key(|a| a.tool_output_tokens)
+        {
+            let share = worst.tool_output_tokens as f64 / worst.used_tokens as f64 * 100.0;
+            let title = history
+                .titles
+                .get(&worst.thread)
+                .cloned()
+                .unwrap_or_else(|| format!("thread {}", worst.thread));
+            issues.push(ReviewIssue {
+                severity: if share >= 60.0 {
+                    ReviewSeverity::High
+                } else {
+                    ReviewSeverity::Medium
+                },
+                title: "Heavy tool output bloat".into(),
+                metric: format!("{} tool output ({share:.0}%)", fmt_short_tokens(worst.tool_output_tokens)),
+                detail: format!("In \"{title}\", tool outputs dominate the context window."),
+                suggestion: "Encourage narrower reads/searches or compress noisy command output with ztk.".into(),
+                thread: Some(worst.thread),
+            });
+        }
+
+        // 4. Near-limit context window sessions
+        if let Some(worst) = cur_audits
+            .iter()
+            .filter(|a| a.window_size > 0)
+            .filter(|a| a.used_tokens as f64 / a.window_size as f64 >= 0.80)
+            .max_by(|a, b| {
+                let ra = a.used_tokens as f64 / a.window_size as f64;
+                let rb = b.used_tokens as f64 / b.window_size as f64;
+                ra.total_cmp(&rb)
+            })
+        {
+            let pct = worst.used_tokens as f64 / worst.window_size as f64 * 100.0;
+            let title = history
+                .titles
+                .get(&worst.thread)
+                .cloned()
+                .unwrap_or_else(|| format!("thread {}", worst.thread));
+            issues.push(ReviewIssue {
+                severity: if pct >= 90.0 {
+                    ReviewSeverity::High
+                } else {
+                    ReviewSeverity::Medium
+                },
+                title: "Sessions approaching context limit".into(),
+                metric: format!("{pct:.0}% window used"),
+                detail: format!("\"{title}\" filled {pct:.0}% of its context window."),
+                suggestion: "Use Compact & Continue or Hand off with a Note earlier before quality degrades.".into(),
+                thread: Some(worst.thread),
+            });
+        }
+
+        // 5. Always-on instruction + skill frontmatter overhead
+        if let Some(worst) = cur_audits
+            .iter()
+            .filter(|a| {
+                let overhead = a.instructions_tokens + a.frontmatter_tokens;
+                overhead >= 12_000 && a.used_tokens > 0 && overhead as f64 / a.used_tokens as f64 >= 0.20
+            })
+            .max_by_key(|a| a.instructions_tokens + a.frontmatter_tokens)
+        {
+            let overhead = worst.instructions_tokens + worst.frontmatter_tokens;
+            let title = history
+                .titles
+                .get(&worst.thread)
+                .cloned()
+                .unwrap_or_else(|| format!("thread {}", worst.thread));
+            issues.push(ReviewIssue {
+                severity: ReviewSeverity::Low,
+                title: "High always-on context overhead".into(),
+                metric: format!("{} fixed overhead", fmt_short_tokens(overhead)),
+                detail: format!(
+                    "In \"{title}\", instructions ({}) and skill frontmatter ({}) take a large slice.",
+                    fmt_short_tokens(worst.instructions_tokens),
+                    fmt_short_tokens(worst.frontmatter_tokens),
+                ),
+                suggestion: "Trim redundant instruction prose or disable unused skills for this project.".into(),
+                thread: Some(worst.thread),
+            });
+        }
+
+        // 6. Token spend jump week-over-week
+        if prev_tokens >= 20_000 && tokens >= prev_tokens.saturating_mul(14) / 10 {
+            let growth = (tokens as f64 / prev_tokens as f64 - 1.0) * 100.0;
+            issues.push(ReviewIssue {
+                severity: if growth >= 80.0 {
+                    ReviewSeverity::Medium
+                } else {
+                    ReviewSeverity::Low
+                },
+                title: "Weekly token usage jumped".into(),
+                metric: format!("+{growth:.0}% vs prior week"),
+                detail: format!(
+                    "Token volume rose from {} to {}.",
+                    fmt_short_tokens(prev_tokens),
+                    fmt_short_tokens(tokens),
+                ),
+                suggestion: "Check whether oversized threads or repeated retries drove the increase.".into(),
+                thread: None,
+            });
+        }
+
+        // 7. Single dominant thread
+        if tokens >= 20_000 {
+            if let Some((&id, &(t_tok, t_turns))) = thread_tokens.iter().max_by_key(|(_, (tok, _))| *tok) {
+                let share = t_tok as f64 / tokens as f64 * 100.0;
+                if t_turns >= 10 && share >= 50.0 {
+                    let title = history
+                        .titles
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("thread {id}"));
+                    issues.push(ReviewIssue {
+                        severity: ReviewSeverity::Low,
+                        title: "One thread drove most weekly tokens".into(),
+                        metric: format!("{share:.0}% across {t_turns} turns"),
+                        detail: format!("\"{title}\" consumed {} this week.", fmt_short_tokens(t_tok)),
+                        suggestion: "Split unrelated work into fresh threads to keep context lean and focused.".into(),
+                        thread: Some(id),
+                    });
+                }
+            }
+        }
+
+        // 8. Slow median turn duration
+        if durations.len() >= 5 {
+            durations.sort_unstable();
+            let median_ms = durations[durations.len() / 2];
+            if median_ms >= 90_000 {
+                issues.push(ReviewIssue {
+                    severity: ReviewSeverity::Low,
+                    title: "Slow median turn time".into(),
+                    metric: format!("{}s median", median_ms / 1000),
+                    detail: "Half of this week's turns took 90 seconds or longer.".into(),
+                    suggestion: "Break large requests into smaller steps or review long-running tool calls.".into(),
+                    thread: None,
+                });
+            }
+        }
+
+        issues.sort_by_key(|i| i.severity);
+
+        WeeklyReview {
+            period_start: local_date(week_start),
+            period_end: local_date(now_ms),
+            turns: cur_turns.len() as u32,
+            prev_turns: prev_turns.len() as u32,
+            tokens,
+            prev_tokens,
+            cost,
+            prev_cost,
+            currency,
+            cache_hit_pct,
+            prev_cache_hit_pct,
+            denied_tools,
+            prev_denied_tools,
+            audited_threads: cur_audits.len(),
+            top_skills,
+            issues,
+        }
+    }
+
+    /// Compact Markdown brief used to seed a weekend review thread.
+    pub fn to_prompt(&self, titles: &HashMap<i64, String>) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# Weekly Workflow Review ({} to {})\n\n",
+            self.period_start.format("%b %-d"),
+            self.period_end.format("%b %-d"),
+        ));
+        out.push_str("Please walk through this week's workflow signals with me one issue at a time. ");
+        out.push_str("For each issue, propose one concrete improvement we can add now (an AGENTS.md rule, a skill change, disabled skills, a permission tweak, or a Chat app improvement), and wait for my choice before editing files.\n\n");
+
+        out.push_str("## Weekly Snapshot\n");
+        out.push_str(&format!("- Turns: {} (prior week: {})\n", self.turns, self.prev_turns));
+        out.push_str(&format!(
+            "- Tokens: {} (prior week: {})\n",
+            fmt_short_tokens(self.tokens),
+            fmt_short_tokens(self.prev_tokens),
+        ));
+        if self.cost > 0.0 || self.prev_cost > 0.0 {
+            out.push_str(&format!(
+                "- Cost: {} {:.2} (prior week: {} {:.2})\n",
+                self.currency, self.cost, self.currency, self.prev_cost
+            ));
+        }
+        if let Some(hit) = self.cache_hit_pct {
+            let prev = self
+                .prev_cache_hit_pct
+                .map(|p| format!(" (prior week: {p:.0}%)"))
+                .unwrap_or_default();
+            out.push_str(&format!("- Cache hit rate: {hit:.0}%{prev}\n"));
+        }
+        out.push_str(&format!(
+            "- Denied tool calls: {} (prior week: {})\n",
+            self.denied_tools, self.prev_denied_tools
+        ));
+        out.push_str(&format!("- Audited threads: {}\n", self.audited_threads));
+
+        if !self.top_skills.is_empty() {
+            let skills: Vec<String> = self
+                .top_skills
+                .iter()
+                .map(|(name, n)| format!("{name} ({n})"))
+                .collect();
+            out.push_str(&format!("- Most loaded skills: {}\n", skills.join(", ")));
+        }
+
+        out.push_str("\n## Issues Highlighted\n");
+        if self.issues.is_empty() {
+            out.push_str("- No automated friction signals triggered this week. Suggest 1-2 lightweight improvements based on our recent work if appropriate.\n");
+        } else {
+            for (idx, issue) in self.issues.iter().enumerate() {
+                let thread_note = issue
+                    .thread
+                    .and_then(|id| titles.get(&id).map(|t| format!(" [thread: {t}]")))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{}. [{}] {} — {}{}\n   - {}\n   - Suggested direction: {}\n",
+                    idx + 1,
+                    issue.severity.label(),
+                    issue.title,
+                    issue.metric,
+                    thread_note,
+                    issue.detail,
+                    issue.suggestion,
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn fmt_short_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.0}k", n as f64 / 1_000.0)
+    } else {
+        format!("{n}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,6 +1140,7 @@ mod tests {
                 LimitRow { at: at(2026, 11, 21, 13), agent: "Claude".into(), window: "five_hour".into(), status: "rejected".into(), used: Some(100.), resets_at: Some(9) },
             ],
             titles: [(1, "Build the dashboard".to_string())].into(),
+            audits: Vec::new(),
         };
         let s = Stats::compute(&history, Range::Week, now);
         assert_eq!(s.tokens, 6_500, "the October turn is out of range");
@@ -782,5 +1250,68 @@ mod tests {
 
         let empty = Stats::compute(&History::default(), Range::All, now);
         assert_eq!(empty.cache_hit_pct, None);
+    }
+
+    #[test]
+    fn weekly_review_flags_cache_denials_and_context_bloat() {
+        let now = Local.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).single().unwrap();
+        let this_week = (now - Duration::days(2)).timestamp_millis();
+        let last_week = (now - Duration::days(10)).timestamp_millis();
+        let mut titles = HashMap::new();
+        titles.insert(42, "Refactor dashboard".into());
+
+        let history = History {
+            turns: vec![
+                Turn {
+                    thread: Some(42),
+                    project: "/a/chat".into(),
+                    started_at: last_week,
+                    ended_at: last_week + 20_000,
+                    tokens: Tokens { input: 2_000, output: 1_000, cache_read: 28_000, cache_write: 0 },
+                    cost: 1.0,
+                    currency: Some("USD".into()),
+                    ..Default::default()
+                },
+                Turn {
+                    thread: Some(42),
+                    project: "/a/chat".into(),
+                    started_at: this_week,
+                    ended_at: this_week + 120_000,
+                    tokens: Tokens { input: 20_000, output: 2_000, cache_read: 10_000, cache_write: 0 },
+                    cost: 2.0,
+                    currency: Some("USD".into()),
+                    tools: vec![("execute".into(), 10, 4)],
+                    ..Default::default()
+                },
+            ],
+            titles,
+            audits: vec![AuditRow {
+                thread: 42,
+                project: "/a/chat".into(),
+                agent: "claude".into(),
+                updated_at: this_week,
+                used_tokens: 170_000,
+                window_size: 200_000,
+                instructions_tokens: 14_000,
+                tool_output_tokens: 100_000,
+                frontmatter_tokens: 22_000,
+                loaded_skills: vec!["rust".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let review = WeeklyReview::compute(&history, now);
+        assert_eq!(review.turns, 1);
+        assert_eq!(review.prev_turns, 1);
+        assert_eq!(review.denied_tools, 4);
+        assert!(review.issues.iter().any(|i| i.title == "Low prompt cache hit rate"));
+        assert!(review.issues.iter().any(|i| i.title == "Frequent tool denials"));
+        assert!(review.issues.iter().any(|i| i.title == "Heavy tool output bloat"));
+        assert!(review.issues.iter().any(|i| i.title == "Sessions approaching context limit"));
+        assert!(review.issues.iter().any(|i| i.title == "High always-on context overhead"));
+        let prompt = review.to_prompt(&history.titles);
+        assert!(prompt.contains("Weekly Workflow Review"));
+        assert!(prompt.contains("Refactor dashboard"));
     }
 }
