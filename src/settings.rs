@@ -524,6 +524,9 @@ pub struct ProjectEntry {
     pub folders: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emoji: Option<String>,
+    /// Custom project folder icon picture (absolute path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<PathBuf>,
 }
 
 /// Earlier settings listed projects as bare paths.
@@ -539,13 +542,33 @@ enum SavedEntry {
         folders: Vec<PathBuf>,
         #[serde(default)]
         emoji: Option<String>,
+        #[serde(default)]
+        icon: Option<PathBuf>,
     },
 }
 impl From<SavedEntry> for ProjectEntry {
     fn from(saved: SavedEntry) -> Self {
         match saved {
-            SavedEntry::Path(path) => Self { path, name: None, folders: Vec::new(), emoji: None },
-            SavedEntry::Full { path, name, folders, emoji } => Self { path, name, folders, emoji },
+            SavedEntry::Path(path) => Self {
+                path,
+                name: None,
+                folders: Vec::new(),
+                emoji: None,
+                icon: None,
+            },
+            SavedEntry::Full {
+                path,
+                name,
+                folders,
+                emoji,
+                icon,
+            } => Self {
+                path,
+                name,
+                folders,
+                emoji,
+                icon,
+            },
         }
     }
 }
@@ -635,6 +658,10 @@ pub struct Settings {
     /// Per-project-root dev server run configurations (role, command, custom port).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub run_configs: std::collections::BTreeMap<PathBuf, crate::dev_server::ProjectRunConfig>,
+    /// Extra named dev-server / custom scripts configured per project root.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_run_configs:
+        std::collections::BTreeMap<PathBuf, Vec<crate::dev_server::ProjectRunConfig>>,
     /// Compress noisy agent shell output via `ztk` (hooks for Claude/Gemini,
     /// concise session guidance for Codex, and live savings telemetry); enabled by default.
     #[serde(default = "default_true")]
@@ -702,6 +729,31 @@ pub struct Settings {
     /// Per-project MCP server names disabled for threads in that project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disabled_mcp_servers: BTreeMap<PathBuf, Vec<String>>,
+    /// Stored database ID of the thread open before the app closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_thread: Option<i64>,
+    /// Project key (`""` for Chats or folder path) open before the app closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_project: Option<String>,
+    /// Project keys (`""` for Chats or folder path) whose thread list uses manual drag order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub manual_thread_order_projects: std::collections::BTreeSet<String>,
+    /// Confetti style thrown when a Git push or sync lands; defaults to full window shower.
+    #[serde(default)]
+    pub confetti: Confetti,
+}
+
+/// How confetti celebrates a landed Git push or sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Confetti {
+    /// Shower across the whole window (default).
+    #[default]
+    Window,
+    /// Burst upward from the push button.
+    Button,
+    /// Disabled.
+    Off,
 }
 
 fn default_true() -> bool {
@@ -745,6 +797,7 @@ impl Default for Settings {
             image_diff_stacked: false,
             language_servers: Vec::new(),
             run_configs: std::collections::BTreeMap::new(),
+            custom_run_configs: std::collections::BTreeMap::new(),
             ztk_compression: true,
             revisit_ui: false,
             allow_git_push_pr: None,
@@ -763,6 +816,10 @@ impl Default for Settings {
             surgical_preflight: true,
             shadow_verifier: true,
             disabled_mcp_servers: BTreeMap::new(),
+            last_active_thread: None,
+            last_active_project: None,
+            manual_thread_order_projects: std::collections::BTreeSet::new(),
+            confetti: Confetti::default(),
         }
     }
 }
@@ -1131,7 +1188,7 @@ mod tests {
     fn projects_read_bare_paths_and_full_entries() {
         let settings: Settings =
             serde_json::from_str(r#"{"projects": ["/a", {"path": "/b", "name": "Bee", "folders": ["/c"]}]}"#).unwrap();
-        assert_eq!(settings.projects[0], ProjectEntry { path: "/a".into(), name: None, folders: vec![], emoji: None });
+        assert_eq!(settings.projects[0], ProjectEntry { path: "/a".into(), name: None, folders: vec![], emoji: None, icon: None });
         assert_eq!(settings.projects[1].name.as_deref(), Some("Bee"));
         assert_eq!(settings.projects[1].folders, [PathBuf::from("/c")]);
         let again: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();

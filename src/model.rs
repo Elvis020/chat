@@ -97,6 +97,18 @@ pub struct Permission {
     /// The tool call it's about, by id.
     #[serde(default)]
     pub tool: String,
+    /// When the agent paused for this approval, in epoch milliseconds.
+    #[serde(default)]
+    pub requested_at: Option<i64>,
+    /// When the user confirmed or denied, in epoch milliseconds.
+    #[serde(default)]
+    pub answered_at: Option<i64>,
+    /// When the approved action finished executing, in epoch milliseconds.
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    /// Keep the approval card in-place after confirmation to show live step execution.
+    #[serde(default)]
+    pub keep_inline: bool,
 }
 
 impl Permission {
@@ -107,6 +119,90 @@ impl Permission {
             return Some(false);
         }
         self.answers.iter().find(|a| &a.name == chosen).map(|a| a.allow)
+    }
+
+    /// Plain-language guardrail reason for high-stakes actions that require hold-to-approve.
+    /// Returns `None` for routine tool calls that stay single-click.
+    pub fn guardrail_reason(&self, tool: Option<&ToolCall>, roots: &[PathBuf]) -> Option<&'static str> {
+        let mut combined = self.title.to_ascii_lowercase();
+        if let Some(tool) = tool {
+            if !tool.title.is_empty() {
+                combined.push(' ');
+                combined.push_str(&tool.title.to_ascii_lowercase());
+            }
+        }
+        let is_git_force_push = combined.contains("git push")
+            && (combined.contains(" --force")
+                || combined.contains(" -f")
+                || combined.contains("--force-with-lease"));
+        if is_git_force_push {
+            return Some("Git force push");
+        }
+        let is_destructive_git = combined.contains("git reset --hard")
+            || combined.contains("git clean -f")
+            || combined.contains("git clean -df")
+            || combined.contains("git clean -fd")
+            || combined.contains("git branch -d")
+            || combined.contains("git checkout -- .");
+        if is_destructive_git {
+            return Some("Destructive git command");
+        }
+        let is_destructive_shell = combined.contains("rm -rf")
+            || combined.contains("rm -fr")
+            || combined.contains("rm -r ")
+            || combined.contains("sudo ")
+            || combined.contains("mkfs")
+            || combined.contains("dd if=")
+            || combined.contains("chmod 777")
+            || combined.contains("chmod -r 777")
+            || combined.contains("kill -9")
+            || combined.contains("pkill ")
+            || combined.contains("drop table")
+            || combined.contains("truncate table")
+            || combined.contains("delete from ");
+        if is_destructive_shell {
+            return Some("Destructive shell command");
+        }
+        if let Some(tool) = tool {
+            if tool.kind == Kind::Delete {
+                return Some("Deletes files");
+            }
+            if !roots.is_empty() {
+                let outside_diff = tool.diffs.iter().any(|d| {
+                    d.path.is_absolute() && !roots.iter().any(|r| d.path.starts_with(r))
+                });
+                let outside_loc = matches!(tool.kind, Kind::Edit | Kind::Delete | Kind::Move)
+                    && tool.locations.iter().any(|p| {
+                        p.is_absolute() && !roots.iter().any(|r| p.starts_with(r))
+                    });
+                if outside_diff || outside_loc {
+                    return Some("Writes outside workspace");
+                }
+            }
+        }
+        if combined.contains("/etc/")
+            || combined.contains("/usr/local/")
+            || combined.contains("~/.ssh")
+            || combined.contains("/.ssh/")
+        {
+            return Some("Writes outside workspace");
+        }
+        let is_external_mutation = combined.contains("npm publish")
+            || combined.contains("cargo publish")
+            || combined.contains("wrangler deploy")
+            || combined.contains("kubectl delete")
+            || combined.contains("kubectl apply")
+            || combined.contains("terraform destroy")
+            || combined.contains("terraform apply");
+        if is_external_mutation {
+            return Some("External deployment or publish");
+        }
+        None
+    }
+
+    /// Whether this permission requires hold-to-approve.
+    pub fn is_high_stakes(&self, tool: Option<&ToolCall>, roots: &[PathBuf]) -> bool {
+        self.guardrail_reason(tool, roots).is_some()
     }
 }
 
@@ -493,6 +589,8 @@ pub struct Thread {
     pub active_at: Option<i64>,
     /// When the thread was pinned to the sidebar's Pinned section, in ms since the epoch.
     pub pinned_at: Option<i64>,
+    /// When the thread was archived (e.g. after reaching its context limit), in ms since the epoch.
+    pub archived_at: Option<i64>,
     /// Its row in the database, once saved.
     pub stored: Option<i64>,
     /// Saved, but its blocks not read back yet: they're read when it's opened.
@@ -515,13 +613,21 @@ pub struct Thread {
     pub turn_history: Vec<TurnRecord>,
     /// Latest context audit snapshot computed before saving, persisted to `context_audits`.
     pub latest_audit: Option<ContextAuditSnapshot>,
+    /// True when the thread has new audit-relevant state (turn end, usage, tool completion)
+    /// that hasn't been snapshotted into `latest_audit` yet.
+    pub(crate) audit_dirty: bool,
     /// The full audit is expensive: it walks the transcript and may inspect files.
     /// Keep it with its source thread, not the UI render path.
     audit_cache: RefCell<Option<(u64, Rc<ContextAudit>)>>,
-    /// Cached `Thread::changes()` keyed by `(transcript_revision, blocks.len(), done_diff_count)`.
+    /// Cached `Thread::changes()` keyed by `(diffs_revision, blocks.len(), done_diff_count)`.
     changes_cache: RefCell<Option<((u64, usize, usize), Vec<Change>)>>,
     /// `transcript_revision` when `saved` block hashes were last synced by `Store::plan`.
     pub(crate) saved_revision: Option<u64>,
+    /// Earliest block index modified since the last `Store::plan`, so streaming saves
+    /// only serialize and hash the dirty tail instead of the entire transcript.
+    pub(crate) dirty_block_from: Cell<Option<usize>>,
+    /// Monotonic revision bumped only when tool diffs or transcript structure may have changed.
+    diffs_revision: Cell<u64>,
     /// Per-turn git tree checkpoints recorded as `(block_index, git_tree_sha)`.
     pub(crate) turn_checkpoints: Vec<(usize, String)>,
     /// Build (full tools) vs Plan (read-only) composer/session mode.
@@ -636,6 +742,7 @@ impl Thread {
             created_at: None,
             active_at: None,
             pinned_at: None,
+            archived_at: None,
             stored: None,
             unloaded: false,
             saved: Vec::new(),
@@ -647,9 +754,12 @@ impl Thread {
             finished: Vec::new(),
             turn_history: Vec::new(),
             latest_audit: None,
+            audit_dirty: false,
             audit_cache: RefCell::new(None),
             changes_cache: RefCell::new(None),
             saved_revision: None,
+            dirty_block_from: Cell::new(None),
+            diffs_revision: Cell::new(0),
             turn_checkpoints: Vec::new(),
             work_mode: WorkMode::Build,
             build_mode_choice: None,
@@ -664,11 +774,35 @@ impl Thread {
         self.pinned_at.is_some()
     }
 
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
+
+    /// Archive this thread, clearing any pin and unread flag.
+    pub fn archive(&mut self, at_ms: i64) {
+        self.pinned_at = None;
+        self.unread = false;
+        if self.archived_at.is_none() {
+            self.archived_at = Some(at_ms);
+        }
+    }
+
     /// Drop the derived context audit after any transcript or usage mutation.
     /// Persistence deliberately does not call this: saving consumes the cache.
     pub fn invalidate_context_audit(&self) {
         self.audit_cache.borrow_mut().take();
+        self.diffs_revision
+            .set(self.diffs_revision.get().wrapping_add(1));
+        self.dirty_block_from.set(Some(0));
         self.invalidate_transcript();
+    }
+    /// Mark block `index` and everything after it as needing re-hashing on the next save.
+    pub(crate) fn mark_block_dirty(&self, index: usize) {
+        let next = match self.dirty_block_from.get() {
+            Some(prev) => prev.min(index),
+            None => index,
+        };
+        self.dirty_block_from.set(Some(next));
     }
     /// Invalidate transcript presentation without discarding unrelated analysis.
     pub fn invalidate_transcript(&self) {
@@ -700,6 +834,7 @@ impl Thread {
             prompt = format!("{fork_ctx}\n\n{prompt}");
         }
         self.turn_start = self.blocks.len();
+        self.plan.clear();
         self.blocks.push(Block::User(Message::now(shown)));
         let now = now_ms();
         self.turn_began = Some(now);
@@ -1217,6 +1352,10 @@ impl Thread {
         self.active_turn_worked_ms_at(now_ms())
     }
 
+    pub fn waiting_since(&self) -> Option<i64> {
+        self.waiting_since
+    }
+
     pub(crate) fn begin_user_wait_at(&mut self, now: i64) {
         if self.turn_began.is_some() && self.waiting_since.is_none() {
             self.waiting_since = Some(now);
@@ -1318,8 +1457,26 @@ impl Thread {
                 | Event::Commands(_)
                 | Event::Title(_)
         );
-        if !audit_neutral {
+        let stream_only = matches!(&event, Event::Text(_) | Event::Thought(_));
+        let usage_only = matches!(&event, Event::Usage { .. } | Event::TurnUsage(_));
+        let is_tool = matches!(&event, Event::Tool { .. });
+        if stream_only {
+            self.invalidate_transcript();
+        } else if usage_only {
+            self.audit_cache.borrow_mut().take();
+            self.audit_dirty = true;
+            self.invalidate_transcript();
+        } else if is_tool {
+            self.audit_cache.borrow_mut().take();
+            if matches!(&event, Event::Tool { patch, .. } if patch.diffs.is_some() || patch.status == Some(Status::Done)) {
+                self.diffs_revision
+                    .set(self.diffs_revision.get().wrapping_add(1));
+            }
+            self.audit_dirty = true;
+            self.invalidate_transcript();
+        } else if !audit_neutral {
             self.invalidate_context_audit();
+            self.audit_dirty = true;
         }
         match event {
             Event::Ready { settings, session, history, supports_steering, .. } => {
@@ -1345,26 +1502,33 @@ impl Thread {
                     self.advance_follow_ups();
                 }
             }
-            Event::Text(text) => match self.blocks.last_mut() {
-                Some(Block::Text(existing)) => existing.push_str(&text),
-                _ => self.blocks.push(Block::Text(text)),
-            },
-            Event::Thought(text) => match self.blocks.last_mut() {
-                Some(Block::Thought(existing)) => existing.push_str(&text),
-                _ => self.blocks.push(Block::Thought(text)),
-            },
+            Event::Text(text) => {
+                match self.blocks.last_mut() {
+                    Some(Block::Text(existing)) => existing.push_str(&text),
+                    _ => self.blocks.push(Block::Text(text)),
+                }
+                self.mark_block_dirty(self.blocks.len().saturating_sub(1));
+            }
+            Event::Thought(text) => {
+                match self.blocks.last_mut() {
+                    Some(Block::Thought(existing)) => existing.push_str(&text),
+                    _ => self.blocks.push(Block::Thought(text)),
+                }
+                self.mark_block_dirty(self.blocks.len().saturating_sub(1));
+            }
             Event::Tool { id, patch } => {
                 // Ids are only unique within a session, and a restored thread may
                 // be on a new one; only this turn's calls can be the same call.
-                let existing = self.blocks[self.turn_start..]
-                    .iter_mut()
+                let existing_idx = self.blocks[self.turn_start..]
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .find_map(|b| match b {
-                        Block::Tool(t) if t.id == id => Some(t),
+                    .find_map(|(offset, b)| match b {
+                        Block::Tool(t) if t.id == id => Some(self.turn_start + offset),
                         _ => None,
                     });
-                let tool = match existing {
-                    Some(tool) => tool,
+                let tool_idx = match existing_idx {
+                    Some(idx) => idx,
                     None => {
                         self.blocks.push(Block::Tool(ToolCall {
                             id,
@@ -1375,10 +1539,11 @@ impl Thread {
                             output: String::new(),
                             locations: Vec::new(),
                         }));
-                        let Some(Block::Tool(tool)) = self.blocks.last_mut() else { unreachable!() };
-                        tool
+                        self.blocks.len() - 1
                     }
                 };
+                self.mark_block_dirty(tool_idx);
+                let Some(Block::Tool(tool)) = self.blocks.get_mut(tool_idx) else { unreachable!() };
                 if let Some(title) = patch.title {
                     tool.title = title;
                 }
@@ -1396,6 +1561,20 @@ impl Thread {
                 }
                 if let Some(locations) = patch.locations {
                     tool.locations = locations;
+                }
+                let finished = matches!(tool.status, Status::Done | Status::Failed);
+                let tool_id = tool.id.clone();
+                if finished {
+                    let now = now_ms();
+                    for block in &mut self.blocks[self.turn_start..] {
+                        if let Block::Permission(p) = block
+                            && p.tool == tool_id
+                            && p.answered_at.is_some()
+                            && p.completed_at.is_none()
+                        {
+                            p.completed_at = Some(now);
+                        }
+                    }
                 }
             }
             Event::Plan(plan) => self.plan = plan,
@@ -1420,8 +1599,19 @@ impl Thread {
                 }
             }
             Event::Permission { id, tool, title, answers, .. } => {
-                self.blocks.push(Block::Permission(Permission { id, title, answers, chosen: None, tool }));
-                self.begin_user_wait_at(now_ms());
+                let now = now_ms();
+                self.blocks.push(Block::Permission(Permission {
+                    id,
+                    title,
+                    answers,
+                    chosen: None,
+                    tool,
+                    requested_at: Some(now),
+                    answered_at: None,
+                    completed_at: None,
+                    keep_inline: false,
+                }));
+                self.begin_user_wait_at(now);
             }
             Event::Ask { id, message, questions } => {
                 self.blocks.push(Block::Ask(Ask { id, message, questions, picks: Default::default(), outcome: None }));
@@ -1430,6 +1620,15 @@ impl Thread {
             Event::TurnEnded(result) => {
                 self.keep_images();
                 self.dismiss_permissions();
+                let now = now_ms();
+                for block in &mut self.blocks[self.turn_start..] {
+                    if let Block::Permission(p) = block
+                        && p.answered_at.is_some()
+                        && p.completed_at.is_none()
+                    {
+                        p.completed_at = Some(now);
+                    }
+                }
                 let stop = match &result {
                     Ok(Stop::Finished) => "finished",
                     Ok(Stop::Cancelled) => "cancelled",
@@ -1594,7 +1793,7 @@ impl Thread {
 
     /// Every file the agent's finished edits touched, in the order first touched.
     pub fn changes(&self) -> Vec<Change> {
-        let key = (self.transcript_revision(), self.blocks.len(), self.done_diff_count());
+        let key = (self.diffs_revision.get(), self.blocks.len(), self.done_diff_count());
         if let Some((cached_key, cached)) = self.changes_cache.borrow().as_ref()
             && *cached_key == key
         {
@@ -3390,6 +3589,8 @@ pub struct Project {
     pub folders: Vec<PathBuf>,
     /// Emoji shown on every thread belonging to this project.
     pub emoji: String,
+    /// Optional custom image icon chosen for this project (overrides emoji tile).
+    pub icon: Option<PathBuf>,
     pub threads: Vec<Thread>,
 }
 impl Project {
@@ -3400,6 +3601,7 @@ impl Project {
             path: None,
             folders: Vec::new(),
             emoji: default_project_emoji(None),
+            icon: None,
             threads: Vec::new(),
         }
     }
@@ -3411,6 +3613,7 @@ impl Project {
             path: Some(entry.path),
             folders: entry.folders,
             emoji,
+            icon: entry.icon,
             threads: Vec::new(),
         }
     }
@@ -3419,7 +3622,13 @@ impl Project {
         let path = self.path.clone()?;
         let name = (self.name != folder_name(&path)).then(|| self.name.clone());
         let emoji = (self.emoji != default_project_emoji(Some(&path))).then(|| self.emoji.clone());
-        Some(crate::settings::ProjectEntry { path, name, folders: self.folders.clone(), emoji })
+        Some(crate::settings::ProjectEntry {
+            path,
+            name,
+            folders: self.folders.clone(),
+            emoji,
+            icon: self.icon.clone(),
+        })
     }
     /// Every folder the project spans, the main one first.
     pub fn roots(&self) -> Vec<PathBuf> {
@@ -3458,16 +3667,16 @@ const BRIEF_BUDGET: usize = 60_000;
 const BRIEF_MESSAGE: usize = 4_000;
 /// The latest messages matter most to picking up, so they keep more.
 const BRIEF_RECENT_MESSAGE: usize = 12_000;
-const BRIEF_RECENT_COUNT: usize = 2;
+const BRIEF_RECENT_COUNT: usize = 4;
 const BRIEF_TOOLS: usize = 12;
 const BRIEF_PLAN: usize = 6_000;
 const BRIEF_FILES: usize = 10_000;
 const BRIEF_FAILURE: usize = 2_000;
-const COMPACT_BRIEF_BUDGET: usize = 16_000;
-const COMPACT_MESSAGE: usize = 1_500;
-const COMPACT_RECENT_MESSAGE: usize = 4_000;
-const COMPACT_PLAN: usize = 2_000;
-const COMPACT_FILES: usize = 2_000;
+const COMPACT_BRIEF_BUDGET: usize = 36_000;
+const COMPACT_MESSAGE: usize = 2_500;
+const COMPACT_RECENT_MESSAGE: usize = 8_000;
+const COMPACT_PLAN: usize = 4_000;
+const COMPACT_FILES: usize = 4_000;
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -3725,6 +3934,7 @@ pub fn note_brief(note: &str, from: &str, to: &str, resumed: bool) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkingMemory {
     pub objective: String,
+    pub latest_request: String,
     pub invariants: Vec<String>,
     pub changed_files: Vec<(PathBuf, usize, usize)>,
     pub diff_summary: String,
@@ -3745,6 +3955,15 @@ impl WorkingMemory {
                 Block::User(msg) if !msg.text.trim().is_empty() => Some(handoff_text(&msg.text, 500)),
                 _ => None,
             })
+            .unwrap_or_default();
+        let latest_request = blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block {
+                Block::User(msg) if !msg.text.trim().is_empty() => Some(handoff_text(&msg.text, 500)),
+                _ => None,
+            })
+            .filter(|latest| *latest != objective)
             .unwrap_or_default();
 
         let changes = changes_in(blocks);
@@ -3818,6 +4037,7 @@ impl WorkingMemory {
 
         Self {
             objective,
+            latest_request,
             invariants: Vec::new(),
             changed_files,
             diff_summary,
@@ -3829,6 +4049,7 @@ impl WorkingMemory {
     /// Format this working memory snapshot as a bounded, redacted handoff brief.
     pub fn to_handoff_brief(&self) -> String {
         if self.objective.is_empty()
+            && self.latest_request.is_empty()
             && self.invariants.is_empty()
             && self.changed_files.is_empty()
             && self.diff_summary.is_empty()
@@ -3841,6 +4062,12 @@ impl WorkingMemory {
         let mut out = String::from("## Working Memory");
         if !self.objective.trim().is_empty() {
             out.push_str(&format!("\nObjective: {}", handoff_text(&self.objective, 500)));
+        }
+        if !self.latest_request.trim().is_empty() {
+            out.push_str(&format!(
+                "\nLatest request: {}",
+                handoff_text(&self.latest_request, 500)
+            ));
         }
         if !self.invariants.is_empty() {
             out.push_str("\nInvariants:");
@@ -3922,13 +4149,42 @@ impl Thread {
     pub fn fresh_note_brief(&self, note: &str, agent_name: &str) -> String {
         let from_name = clip(agent_name, 100);
         let title = handoff_text(&self.title, 200);
-        format!(
+        let wm_brief = WorkingMemory::from_blocks_and_plan(&self.blocks, &self.plan, None).to_handoff_brief();
+        let trimmed_note = note.trim();
+        let lower = trimmed_note.to_lowercase();
+        let note_insufficient = trimmed_note.len() < 200
+            || lower.contains("context limit")
+            || lower.contains("token limit")
+            || lower.contains("tokens out of");
+
+        let mut body = format!(
             "<handoff>\nContinuing from thread \"{title}\", which was being worked on by {from_name}. \
              Below is the handoff note {from_name} wrote before opening this fresh thread. The files on disk \
              are as {from_name} left them; read them again rather than trusting the note for their contents. \
-             Pick up from here; the user's new message follows the note.\n\n## Note from {from_name}\n\n{}\n</handoff>",
+             Pick up from here; the user's new message follows the note."
+        );
+        if !wm_brief.is_empty() {
+            body.push_str(&format!("\n\n{wm_brief}"));
+        }
+        body.push_str(&format!(
+            "\n\n## Note from {from_name}\n\n{}",
             handoff_text(note, BRIEF_BUDGET - 1_000)
-        )
+        ));
+        if note_insufficient {
+            let fallback = digest_with(
+                &self.blocks,
+                &self.plan,
+                agent_name,
+                String::new(),
+                "Files touched",
+                DigestConfig::COMPACT,
+            );
+            if !fallback.trim().is_empty() {
+                body.push_str(&format!("\n\n## Recent transcript context\n\n{fallback}"));
+            }
+        }
+        body.push_str("\n</handoff>");
+        body
     }
 }
 
@@ -5578,6 +5834,7 @@ mod tests {
 
         let manual = WorkingMemory {
             objective: "Use api_key=manual-secret".into(),
+            latest_request: String::new(),
             invariants: vec!["Never expose ghp_anothersecret".into()],
             changed_files: vec![(PathBuf::from("src/lib.rs"), 2, 1)],
             diff_summary: "added token=inline-secret-token".into(),
@@ -5646,6 +5903,10 @@ mod tests {
             }],
             chosen: None,
             tool: "tool-1".into(),
+            requested_at: None,
+            answered_at: None,
+            completed_at: None,
+            keep_inline: false,
         }));
         t.begin_user_wait_at(5_000);
 
@@ -5785,6 +6046,7 @@ mod tests {
         assert_eq!(compacted.matches("<handoff>").count(), 1);
         assert_eq!(compacted.matches("</handoff>").count(), 1);
         assert!(compacted.contains("## Working Memory"));
+        assert!(compacted.contains("Objective: Turn 0:"));
         assert!(compacted.contains("Changed files:"));
         assert!(compacted.contains("Plan progress:"));
         assert!(!compacted.contains("## Plan"));
@@ -5834,6 +6096,10 @@ mod tests {
             answers: vec![Answer { id: "allow".into(), name: "Allow".into(), allow: true }],
             chosen: Some("Blocked (Plan)".into()),
             tool: "t1".into(),
+            requested_at: None,
+            answered_at: None,
+            completed_at: None,
+            keep_inline: false,
         };
         assert_eq!(perm.allowed(), Some(false));
 
@@ -5956,6 +6222,10 @@ mod tests {
             answers: Vec::new(),
             chosen: None,
             tool: "e1".into(),
+            requested_at: None,
+            answered_at: None,
+            completed_at: None,
+            keep_inline: false,
         }));
         t.blocks.push(Block::TurnEnded { at: 4_000, worked_ms: 1_500 });
         t.turn_history.push(TurnRecord {

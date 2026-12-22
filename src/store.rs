@@ -46,6 +46,12 @@ pub struct Store {
     /// so only changes are kept.
     limits: Vec<LimitRow>,
     last_limits: std::collections::HashMap<(String, String), LimitRow>,
+    /// Hash of each thread's last-written metadata so unchanged threads skip
+    /// SQLite metadata writes completely.
+    last_meta: std::collections::HashMap<i64, u64>,
+    /// Block indices written while a thread was streaming (`state.busy()`) that
+    /// still need to be indexed in `block_text` once the turn finishes.
+    pending_fts: std::collections::HashMap<i64, std::collections::BTreeSet<i64>>,
 }
 
 /// One reading of a usage limit.
@@ -146,6 +152,8 @@ impl Store {
             next_id,
             limits: Vec::new(),
             last_limits: Default::default(),
+            last_meta: Default::default(),
+            pending_fts: Default::default(),
         })
     }
 
@@ -180,6 +188,7 @@ impl Store {
                 thread.created_at = row.created_at;
                 thread.active_at = row.active_at;
                 thread.pinned_at = row.pinned_at;
+                thread.archived_at = row.archived_at;
                 thread.disabled_skills = row.disabled_skills;
                 thread.work_mode = row.work_mode;
                 thread.turn_checkpoints = row.turn_checkpoints;
@@ -198,7 +207,7 @@ impl Store {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
                     turn_began, created_at, active_at, disabled_skills, pinned_at, saved_at,
-                    work_mode, turn_checkpoints, turn_diffs, pending_fork_context
+                    work_mode, turn_checkpoints, turn_diffs, pending_fork_context, archived_at
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
@@ -230,6 +239,7 @@ impl Store {
                 turn_checkpoints: parse(json(18)?).unwrap_or_default(),
                 turn_diffs: parse(json(19)?).unwrap_or_default(),
                 pending_fork_context: r.get(20)?,
+                archived_at: r.get(21)?,
             })
         })?;
         rows.collect()
@@ -345,6 +355,7 @@ impl Store {
     /// last save. The threads are marked saved as of now.
     pub fn plan(&mut self, projects: &mut [Project], agents: &[AgentSpec]) -> Plan {
         let now = crate::model::now_ms();
+        let mut alive = std::collections::HashSet::new();
         let projects = projects
             .iter_mut()
             .map(|project| {
@@ -359,14 +370,23 @@ impl Store {
                             self.next_id += 1;
                             self.next_id - 1
                         });
-                        let blocks = (!t.unloaded).then(|| changed_blocks(t));
+                        alive.insert(id);
+                        let busy = t.state.busy();
+                        let blocks = (!t.unloaded).then(|| {
+                            let pending = self.pending_fts.entry(id).or_default();
+                            let changes = changed_blocks(t, busy, pending);
+                            if pending.is_empty() {
+                                self.pending_fts.remove(&id);
+                            }
+                            changes
+                        });
                         let trim_turns = (!t.unloaded && std::mem::take(&mut t.turns_trimmed)).then(|| {
                             t.turn_history
                                 .iter()
                                 .map(|r| (r.started_at, r.ended_at))
                                 .collect()
                         });
-                        ThreadPlan {
+                        let mut plan = ThreadPlan {
                             id,
                             position: position as i64,
                             title: t.title.to_string(),
@@ -383,6 +403,7 @@ impl Store {
                             created_at: t.created_at,
                             active_at: t.active_at,
                             pinned_at: t.pinned_at,
+                            archived_at: t.archived_at,
                             disabled_skills: json(&t.disabled_skills),
                             work_mode: match t.work_mode {
                                 WorkMode::Build => "build",
@@ -391,16 +412,23 @@ impl Store {
                             turn_checkpoints: json(&t.turn_checkpoints),
                             turn_diffs: json(&t.turn_diffs),
                             pending_fork_context: t.pending_fork_context.clone(),
+                            meta_changed: true,
+                            is_busy: busy,
                             trim_turns,
                             blocks,
                             turns: std::mem::take(&mut t.finished),
                             audit: t.latest_audit.take(),
-                        }
+                        };
+                        let meta_hash = thread_meta_hash(&key, &plan);
+                        plan.meta_changed = self.last_meta.insert(id, meta_hash) != Some(meta_hash);
+                        plan
                     })
                     .collect();
                 ProjectPlan { key, threads }
             })
             .collect();
+        self.last_meta.retain(|id, _| alive.contains(id));
+        self.pending_fts.retain(|id, _| alive.contains(id));
         Plan { saved_at: now, projects, limits: std::mem::take(&mut self.limits) }
     }
 
@@ -587,27 +615,111 @@ pub fn write_mission(conn: &Mutex<Connection>, mission: &Mission) -> rusqlite::R
 
 /// The blocks of `thread` that differ from what was last saved, and how many
 /// there are now; the saved hashes move up to match.
-fn changed_blocks(thread: &mut Thread) -> BlockChanges {
+///
+/// While `defer_fts` is true (thread actively streaming), changed block bodies
+/// are saved to `blocks` without rewriting the `block_text` trigram FTS5 index;
+/// their indices are recorded in `pending_fts` and flushed once streaming ends.
+fn changed_blocks(
+    thread: &mut Thread,
+    defer_fts: bool,
+    pending_fts: &mut std::collections::BTreeSet<i64>,
+) -> BlockChanges {
     let rev = thread.transcript_revision();
-    if thread.saved_revision == Some(rev) && thread.saved.len() == thread.blocks.len() {
+    let prev_len = thread.saved.len();
+    let new_len = thread.blocks.len();
+    let truncated = new_len < prev_len;
+    if thread.saved_revision == Some(rev) && prev_len == new_len && (defer_fts || pending_fts.is_empty()) {
         return BlockChanges {
-            len: thread.blocks.len() as i64,
+            len: new_len as i64,
+            truncated: false,
+            defer_fts,
             writes: Vec::new(),
+            fts_flush: Vec::new(),
         };
     }
     let mut writes = Vec::new();
-    let mut saved = Vec::with_capacity(thread.blocks.len());
-    for (seq, block) in thread.blocks.iter().enumerate() {
-        let Ok(body) = serde_json::to_string(block) else { continue };
-        let h = hash(&body);
-        if thread.saved.get(seq) != Some(&h) {
-            writes.push(BlockWrite { seq: seq as i64, text: said(block).map(str::to_string), body });
+    let mut written_seqs = std::collections::HashSet::new();
+    if !(thread.saved_revision == Some(rev) && prev_len == new_len) {
+        let start = thread
+            .dirty_block_from
+            .take()
+            .unwrap_or(0)
+            .min(prev_len)
+            .min(new_len);
+        for (seq, block) in thread.blocks.iter().enumerate().skip(start) {
+            let Ok(body) = serde_json::to_string(block) else { continue };
+            let h = hash(&body);
+            if thread.saved.get(seq) != Some(&h) {
+                let seq_i64 = seq as i64;
+                let text = if defer_fts {
+                    pending_fts.insert(seq_i64);
+                    None
+                } else {
+                    pending_fts.remove(&seq_i64);
+                    written_seqs.insert(seq_i64);
+                    said(block).map(str::to_string)
+                };
+                writes.push(BlockWrite { seq: seq_i64, text, body });
+            }
+            if seq < thread.saved.len() {
+                thread.saved[seq] = h;
+            } else {
+                thread.saved.push(h);
+            }
         }
-        saved.push(h);
+        thread.saved.truncate(new_len);
+        thread.saved_revision = Some(rev);
     }
-    thread.saved = saved;
-    thread.saved_revision = Some(rev);
-    BlockChanges { len: thread.blocks.len() as i64, writes }
+    let mut fts_flush = Vec::new();
+    if !defer_fts && !pending_fts.is_empty() {
+        let flushed = std::mem::take(pending_fts);
+        for seq in flushed {
+            if written_seqs.contains(&seq) {
+                continue;
+            }
+            if let Some(block) = thread.blocks.get(seq as usize) {
+                fts_flush.push((seq, said(block).map(str::to_string)));
+            }
+        }
+    } else if truncated && !pending_fts.is_empty() {
+        let len_i64 = new_len as i64;
+        pending_fts.retain(|&seq| seq < len_i64);
+    }
+    BlockChanges {
+        len: new_len as i64,
+        truncated,
+        defer_fts,
+        writes,
+        fts_flush,
+    }
+}
+
+fn thread_meta_hash(project_key: &str, t: &ThreadPlan) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    project_key.hash(&mut h);
+    t.id.hash(&mut h);
+    t.position.hash(&mut h);
+    t.title.hash(&mut h);
+    t.agent.hash(&mut h);
+    t.state.hash(&mut h);
+    t.unread.hash(&mut h);
+    t.session.hash(&mut h);
+    t.picks.hash(&mut h);
+    t.worktrees.hash(&mut h);
+    t.plan.hash(&mut h);
+    t.usage.hash(&mut h);
+    t.cost.hash(&mut h);
+    t.turn_began.hash(&mut h);
+    t.created_at.hash(&mut h);
+    t.active_at.hash(&mut h);
+    t.pinned_at.hash(&mut h);
+    t.archived_at.hash(&mut h);
+    t.disabled_skills.hash(&mut h);
+    t.work_mode.hash(&mut h);
+    t.turn_checkpoints.hash(&mut h);
+    t.turn_diffs.hash(&mut h);
+    t.pending_fork_context.hash(&mut h);
+    h.finish()
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -634,6 +746,7 @@ struct ThreadRow {
     created_at: Option<i64>,
     active_at: Option<i64>,
     pinned_at: Option<i64>,
+    archived_at: Option<i64>,
     disabled_skills: Vec<PathBuf>,
     saved_at: i64,
     work_mode: WorkMode,
@@ -660,6 +773,24 @@ impl Plan {
             .map(|t| t.id)
             .collect()
     }
+
+    /// True if any thread in this save plan carries a new context audit snapshot.
+    pub fn has_audits(&self) -> bool {
+        self.projects
+            .iter()
+            .flat_map(|p| &p.threads)
+            .any(|t| t.audit.is_some())
+    }
+}
+
+/// Read the aggregate audit summary using the shared writer connection, safe to
+/// invoke from a background executor after `write()` completes.
+pub fn audit_summary_on(conn: &Mutex<Connection>) -> AuditHistorySummary {
+    let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+    read_audit_summary(&conn).unwrap_or_else(|e| {
+        eprintln!("chat: couldn't read context audits: {e}");
+        AuditHistorySummary::default()
+    })
 }
 struct ProjectPlan {
     key: String,
@@ -682,11 +813,14 @@ struct ThreadPlan {
     created_at: Option<i64>,
     active_at: Option<i64>,
     pinned_at: Option<i64>,
+    archived_at: Option<i64>,
     disabled_skills: String,
     work_mode: &'static str,
     turn_checkpoints: String,
     turn_diffs: String,
     pending_fork_context: Option<String>,
+    meta_changed: bool,
+    is_busy: bool,
     trim_turns: Option<Vec<(i64, i64)>>,
     /// `None` for a thread whose blocks aren't read in: they stay as they are.
     blocks: Option<BlockChanges>,
@@ -698,7 +832,13 @@ struct ThreadPlan {
 struct BlockChanges {
     /// How many blocks the thread has; saved ones past this go.
     len: i64,
+    /// True when the thread shrank since the last save and rows >= `len` must be deleted.
+    truncated: bool,
+    /// True while streaming: defer `block_text` FTS5 trigram re-indexing until turn end.
+    defer_fts: bool,
     writes: Vec<BlockWrite>,
+    /// Deferred block indices whose `block_text` entries are ready to be indexed.
+    fts_flush: Vec<(i64, Option<String>)>,
 }
 struct BlockWrite {
     seq: i64,
@@ -727,10 +867,22 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
             tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
         }
         for t in &project.threads {
-            write_thread(&tx, project_id, t, plan.saved_at)?;
-            write_thread_skill_snapshot(&tx, t)?;
-            write_thread_pinned(&tx, t)?;
-            write_thread_opencode_state(&tx, t)?;
+            let blocks_changed = t
+                .blocks
+                .as_ref()
+                .is_some_and(|b| !b.writes.is_empty() || b.truncated || !b.fts_flush.is_empty());
+            if t.meta_changed {
+                write_thread_meta(&tx, project_id, t, plan.saved_at)?;
+                write_thread_extras(&tx, t)?;
+            } else if t.is_busy && blocks_changed {
+                tx.prepare_cached("UPDATE threads SET saved_at = ?1 WHERE id = ?2")?
+                    .execute(params![plan.saved_at, t.id])?;
+            }
+            if let Some(blocks) = &t.blocks
+                && blocks_changed
+            {
+                write_blocks(&tx, t.id, blocks)?;
+            }
             if let Some(kept_turns) = &t.trim_turns {
                 trim_thread_turns(&tx, t.id, kept_turns)?;
             }
@@ -942,10 +1094,48 @@ pub fn history(db: &Path) -> rusqlite::Result<crate::stats::History> {
         let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    Ok(History { turns, limits, titles })
+    let audits = {
+        let mut q = conn.prepare(
+            "SELECT thread, project, agent, updated_at, used_tokens, window_size,
+                    instructions_tokens, skills_tokens, tool_output_tokens,
+                    conversation_tokens, system_tokens, loaded_skills,
+                    available_skills, frontmatter_tokens
+             FROM context_audits ORDER BY updated_at DESC",
+        )?;
+        let rows = q.query_map([], |r| {
+            let raw_skills: String = r.get(11)?;
+            let loaded_skills = serde_json::from_str::<Vec<String>>(&raw_skills).unwrap_or_default();
+            Ok(crate::stats::AuditRow {
+                thread: r.get(0)?,
+                project: r.get(1)?,
+                agent: r.get(2)?,
+                updated_at: r.get(3)?,
+                used_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                window_size: r.get::<_, i64>(5)?.max(0) as u64,
+                instructions_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                skills_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                tool_output_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                conversation_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+                system_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+                loaded_skills,
+                available_skills: r.get::<_, i64>(12)?.max(0) as usize,
+                frontmatter_tokens: r.get::<_, i64>(13)?.max(0) as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    Ok(History { turns, limits, titles, audits })
 }
 
 fn write_thread(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_at: i64) -> rusqlite::Result<()> {
+    write_thread_meta(tx, project, t, saved_at)?;
+    if let Some(blocks) = &t.blocks {
+        write_blocks(tx, t.id, blocks)?;
+    }
+    Ok(())
+}
+
+fn write_thread_meta(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_at: i64) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO threads (id, project, position, title, agent, state, unread, session, picks, worktrees,
                               plan, usage, cost, turn_began, created_at, active_at, saved_at)
@@ -962,50 +1152,57 @@ fn write_thread(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_
         t.id, project, t.position, t.title, t.agent, t.state, t.unread, t.session, t.picks, t.worktrees,
         t.plan, t.usage, t.cost, t.turn_began, t.created_at, t.active_at, saved_at
     ])?;
-    let Some(blocks) = &t.blocks else { return Ok(()) };
+    Ok(())
+}
+
+fn write_blocks(tx: &rusqlite::Transaction, thread_id: i64, blocks: &BlockChanges) -> rusqlite::Result<()> {
     for block in &blocks.writes {
         tx.prepare_cached("INSERT OR REPLACE INTO blocks (thread, seq, body) VALUES (?1, ?2, ?3)")?
-            .execute(params![t.id, block.seq, block.body])?;
-        let row = text_row(t.id, block.seq);
+            .execute(params![thread_id, block.seq, block.body])?;
+        if !blocks.defer_fts {
+            let row = text_row(thread_id, block.seq);
+            tx.prepare_cached("DELETE FROM block_text WHERE rowid = ?1")?.execute([row])?;
+            if let Some(text) = &block.text {
+                tx.prepare_cached("INSERT INTO block_text (rowid, text) VALUES (?1, ?2)")?.execute(params![row, text])?;
+            }
+        }
+    }
+    for (seq, text) in &blocks.fts_flush {
+        let row = text_row(thread_id, *seq);
         tx.prepare_cached("DELETE FROM block_text WHERE rowid = ?1")?.execute([row])?;
-        if let Some(text) = &block.text {
+        if let Some(text) = text {
             tx.prepare_cached("INSERT INTO block_text (rowid, text) VALUES (?1, ?2)")?.execute(params![row, text])?;
         }
     }
-    tx.prepare_cached("DELETE FROM blocks WHERE thread = ?1 AND seq >= ?2")?.execute([t.id, blocks.len])?;
-    tx.prepare_cached("DELETE FROM block_text WHERE rowid BETWEEN ?1 AND ?2")?
-        .execute([text_row(t.id, blocks.len), text_row(t.id + 1, 0) - 1])?;
+    if blocks.truncated {
+        tx.prepare_cached("DELETE FROM blocks WHERE thread = ?1 AND seq >= ?2")?.execute([thread_id, blocks.len])?;
+        tx.prepare_cached("DELETE FROM block_text WHERE rowid BETWEEN ?1 AND ?2")?
+            .execute([text_row(thread_id, blocks.len), text_row(thread_id + 1, 0) - 1])?;
+    }
     Ok(())
 }
 
-/// The immutable policy snapshot was added after the original thread schema.
-/// It is deliberately separate from `write_thread`, which migration one calls
-/// while importing legacy JSON before this column exists.
-fn write_thread_skill_snapshot(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE threads SET disabled_skills = ?1 WHERE id = ?2",
-        params![t.disabled_skills, t.id],
-    )?;
-    Ok(())
-}
-
-/// Pin state was also added after the original thread schema, so it is written
-/// separately from `write_thread` to keep legacy JSON migration safe.
-fn write_thread_pinned(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE threads SET pinned_at = ?1 WHERE id = ?2",
-        params![t.pinned_at, t.id],
-    )?;
-    Ok(())
-}
-
-/// Work mode and per-turn revert/diff metadata added after the original schema.
-/// Kept separate from `write_thread` so legacy JSON migration remains safe.
-fn write_thread_opencode_state(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE threads SET work_mode = ?1, turn_checkpoints = ?2, turn_diffs = ?3, pending_fork_context = ?4 WHERE id = ?5",
-        params![t.work_mode, t.turn_checkpoints, t.turn_diffs, t.pending_fork_context, t.id],
-    )?;
+/// Columns added after migration one (skill snapshot, pin/archive state, and
+/// OpenCode work mode / revert / diff metadata), written in one UPDATE so
+/// legacy JSON import via `write_thread` remains safe before they exist.
+fn write_thread_extras(tx: &rusqlite::Transaction, t: &ThreadPlan) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads
+         SET disabled_skills = ?1, pinned_at = ?2, archived_at = ?3,
+             work_mode = ?4, turn_checkpoints = ?5, turn_diffs = ?6,
+             pending_fork_context = ?7
+         WHERE id = ?8",
+    )?
+    .execute(params![
+        t.disabled_skills,
+        t.pinned_at,
+        t.archived_at,
+        t.work_mode,
+        t.turn_checkpoints,
+        t.turn_diffs,
+        t.pending_fork_context,
+        t.id
+    ])?;
     Ok(())
 }
 
@@ -1161,13 +1358,22 @@ fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::Result<Vec<P
                 created_at: s.created_at,
                 active_at: s.active_at,
                 pinned_at: None,
+                archived_at: None,
                 disabled_skills: "[]".into(),
                 work_mode: "build",
                 turn_checkpoints: "[]".into(),
                 turn_diffs: "[]".into(),
                 pending_fork_context: None,
+                meta_changed: true,
+                is_busy: false,
                 trim_turns: None,
-                blocks: Some(BlockChanges { len: s.blocks.len() as i64, writes }),
+                blocks: Some(BlockChanges {
+                    len: s.blocks.len() as i64,
+                    truncated: false,
+                    defer_fts: false,
+                    writes,
+                    fts_flush: Vec::new(),
+                }),
                 turns: Vec::new(),
                 audit: None,
             };
@@ -1418,10 +1624,10 @@ mod tests {
             Block::User(Message { text: "one".into(), at: Some(1_000) }),
             tool("r", Kind::Read, Vec::new()),
             tool("e", Kind::Edit, vec![FileDiff { path: "a.rs".into(), old: Some("a\n".into()), new: "a\nb\nc\n".into() }]),
-            Block::Permission(Permission { id: 1, title: "Edit".into(), answers: answers.clone(), chosen: Some("Allow".into()), tool: String::new() }),
+            Block::Permission(Permission { id: 1, title: "Edit".into(), answers: answers.clone(), chosen: Some("Allow".into()), tool: String::new(), requested_at: None, answered_at: None, completed_at: None, keep_inline: false }),
             Block::TurnEnded { at: 31_000, worked_ms: 30_000 },
             Block::User(Message { text: "two".into(), at: Some(100_000) }),
-            Block::Permission(Permission { id: 2, title: "Run".into(), answers, chosen: Some("Reject".into()), tool: String::new() }),
+            Block::Permission(Permission { id: 2, title: "Run".into(), answers, chosen: Some("Reject".into()), tool: String::new(), requested_at: None, answered_at: None, completed_at: None, keep_inline: false }),
             Block::TurnEnded { at: 190_000, worked_ms: 90_000 },
             // Counted live already: left be.
             Block::User(Message { text: "three".into(), at: Some(500_000) }),
@@ -1710,6 +1916,7 @@ mod tests {
             path: None,
             folders: Vec::new(),
             emoji: String::new(),
+            icon: None,
             threads: loaded,
         }];
         save(&mut reloaded_store, &mut projects_after, &agents);
@@ -1729,6 +1936,71 @@ mod tests {
         assert_eq!(final_threads[0].turn_history.len(), 1);
         assert_eq!(final_threads[0].turn_history[0].started_at, 1_000);
         assert_eq!(history(final_store.path()).unwrap().turns.len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn skips_unchanged_metadata_and_defers_fts_while_streaming() {
+        let dir = temp("write-amp");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut thread = Thread::new(1, 0);
+        thread.blocks.push(Block::User(Message::now("hello")));
+        let mut project = Project::chats();
+        project.threads.push(thread);
+        let mut projects = [project];
+
+        // First save writes metadata and indexes the idle thread.
+        let plan = store.plan(&mut projects, &agents);
+        assert!(plan.projects[0].threads[0].meta_changed);
+        write(&store.writer(), &plan).unwrap();
+
+        // Saving again with no changes skips metadata writes completely.
+        let plan = store.plan(&mut projects, &agents);
+        assert!(!plan.projects[0].threads[0].meta_changed);
+        assert!(plan.projects[0].threads[0].blocks.as_ref().unwrap().writes.is_empty());
+
+        // While streaming (Running), block bodies save to `blocks` but FTS5 is deferred.
+        projects[0].threads[0].state = ThreadState::Running;
+        projects[0].threads[0].apply(Event::Text("streaming-canary".into()));
+        let plan = store.plan(&mut projects, &agents);
+        let blocks = plan.projects[0].threads[0].blocks.as_ref().unwrap();
+        assert!(blocks.defer_fts);
+        assert_eq!(blocks.writes.len(), 1);
+        write(&store.writer(), &plan).unwrap();
+        assert!(search(store.path(), "", "streaming-canary").unwrap().is_empty());
+
+        // Additional streamed chunks update `blocks` without touching FTS5.
+        projects[0].threads[0].apply(Event::Text(" more-canary".into()));
+        let plan = store.plan(&mut projects, &agents);
+        let blocks = plan.projects[0].threads[0].blocks.as_ref().unwrap();
+        assert!(blocks.defer_fts);
+        assert_eq!(blocks.writes.len(), 1);
+        assert!(blocks.fts_flush.is_empty());
+        write(&store.writer(), &plan).unwrap();
+        assert!(search(store.path(), "", "more-canary").unwrap().is_empty());
+
+        // When the turn finishes, deferred blocks are flushed into FTS5 without rewriting `blocks`.
+        projects[0].threads[0].state = ThreadState::Done;
+        let plan = store.plan(&mut projects, &agents);
+        let blocks = plan.projects[0].threads[0].blocks.as_ref().unwrap();
+        assert!(!blocks.defer_fts);
+        assert!(blocks.writes.is_empty());
+        assert_eq!(blocks.fts_flush.len(), 1);
+        write(&store.writer(), &plan).unwrap();
+        assert_eq!(search(store.path(), "", "streaming-canary").unwrap().len(), 1);
+        assert_eq!(search(store.path(), "", "more-canary").unwrap().len(), 1);
+
+        // Usage events must not reset `dirty_block_from` back to 0.
+        let t = &mut projects[0].threads[0];
+        t.dirty_block_from.set(None);
+        t.apply(Event::Text("!".into()));
+        let expected_dirty = Some(t.blocks.len() - 1);
+        assert_eq!(t.dirty_block_from.get(), expected_dirty);
+        t.apply(Event::Usage { used: 100, size: 1_000, cost: None });
+        t.apply(Event::TurnUsage(crate::agent::TurnUsage::default()));
+        assert_eq!(t.dirty_block_from.get(), expected_dirty);
 
         let _ = std::fs::remove_dir_all(dir);
     }
