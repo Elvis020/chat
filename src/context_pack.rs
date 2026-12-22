@@ -1201,6 +1201,13 @@ pub fn surgical_preflight(
         }
     }
 
+    if !matched_files.is_empty() {
+        let covering = crate::codebase_index::covering_test_files_for(root, &matched_files, 2);
+        if !covering.is_empty() {
+            sections.push(format!("Covering tests: {}", covering.join(", ")));
+        }
+    }
+
     let lsp_lines = collect_lsp_lines(root, &matched_files, lsp_diags);
     if !lsp_lines.is_empty() {
         sections.push(format!("LSP diagnostics:\n{}", lsp_lines.join("\n")));
@@ -1208,6 +1215,13 @@ pub fn surgical_preflight(
 
     if let Some(crash) = dev_crash.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!("Dev server crash:\n{crash}"));
+    }
+
+    if let Some(volatile) = crate::codebase_index::volatile_session_suffix_for_project(root) {
+        let trimmed = volatile.trim();
+        if !trimmed.is_empty() {
+            sections.push(trimmed.to_owned());
+        }
     }
 
     if sections.is_empty() {

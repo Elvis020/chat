@@ -405,6 +405,19 @@ fn ast_context_for_failures(
     None
 }
 
+fn touched_relative_paths(root: &Path, touched_files: &[PathBuf]) -> Vec<String> {
+    touched_files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .unwrap_or(p.as_path())
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn build_failure_result(
     root: &Path,
     check_name: String,
@@ -448,13 +461,22 @@ fn build_failure_result(
         };
     }
 
+    let touched_rel = touched_relative_paths(root, touched_files);
+    let covering_tests = crate::codebase_index::covering_test_files_for(root, &touched_rel, 3);
+
     let error_count = failing_lines.len();
-    let summary = format!(
+    let mut summary = format!(
         "{check_name} failed ({error_count} error line{})",
         if error_count == 1 { "" } else { "s" }
     );
+    if !covering_tests.is_empty() {
+        summary.push_str(&format!(" · Covering tests: {}", covering_tests.join(", ")));
+    }
 
     let mut prompt = format!("Fix {check_name} failures:\n{}", failing_lines.join("\n"));
+    if !covering_tests.is_empty() {
+        prompt.push_str(&format!("\nCovering tests: {}", covering_tests.join(", ")));
+    }
     if let Some(ctx) = ast_context_for_failures(root, &failing_lines, touched_files) {
         prompt.push_str("\n\n");
         prompt.push_str(&ctx);
@@ -497,7 +519,7 @@ pub fn verify_project_sync(
     };
 
     let duration_ms = start.elapsed().as_millis() as u64;
-    build_failure_result(
+    let result = build_failure_result(
         root,
         check_name,
         duration_ms,
@@ -507,7 +529,30 @@ pub fn verify_project_sync(
         touched_files,
         lsp_errors,
         dev_crash,
-    )
+    );
+
+    if let ShadowVerifyStatus::Failed {
+        ref repair_prompt, ..
+    } = result.status
+    {
+        let first_err = repair_prompt
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("Covering tests:"))
+            .unwrap_or("verification failed");
+        let raw_note = format!("Shadow verify failed ({}): {first_err}", result.check_name);
+        let note_text = crate::context_pack::truncate_utf8(&raw_note, 180);
+        let touched_rel = touched_relative_paths(root, touched_files);
+        let _ = crate::codebase_index::append_dead_end_note(
+            root,
+            "dead_end",
+            note_text,
+            &touched_rel,
+        );
+    }
+
+    result
 }
 
 #[cfg(test)]

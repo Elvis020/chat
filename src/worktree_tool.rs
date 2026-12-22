@@ -334,6 +334,11 @@ fn describe_query_codebase() -> Value {
                 "max_files": {
                     "type": "integer",
                     "description": "Optional maximum number of ranked files to include (default 6, clamped to 1..=12)."
+                },
+                "lens": {
+                    "type": "string",
+                    "enum": ["debug", "refactor", "review"],
+                    "description": "Optional task lens to tune file ranking ('debug', 'refactor', or 'review'). If omitted, inferred automatically from the query."
                 }
             },
             "required": ["query"]
@@ -363,8 +368,28 @@ fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, St
         .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
         .unwrap_or(6)
         .clamp(1, 12);
+    let lens = match args
+        .get("lens")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if raw.eq_ignore_ascii_case("debug") => crate::codebase_index::TaskLens::Debug,
+        Some(raw) if raw.eq_ignore_ascii_case("refactor") => {
+            crate::codebase_index::TaskLens::Refactor
+        }
+        Some(raw) if raw.eq_ignore_ascii_case("review") => crate::codebase_index::TaskLens::Review,
+        Some(_) => crate::codebase_index::TaskLens::Default,
+        None => crate::codebase_index::infer_task_lens(query),
+    };
 
-    let packed = crate::codebase_index::pack_context(root, query, token_budget, max_files);
+    let packed = crate::codebase_index::pack_context_with_lens(
+        root,
+        query,
+        token_budget,
+        max_files,
+        lens,
+    );
     if packed.trim().is_empty() {
         Ok(format!(
             "No ranked matches found in {} for {query:?}. Try broader symbol or file identifiers.",
@@ -412,7 +437,10 @@ fn describe_read_spill() -> Value {
     })
 }
 
-fn resolve_file_in_roots(raw_path: &str, folders: &[PathBuf]) -> Result<(String, String), String> {
+fn resolve_file_in_roots(
+    raw_path: &str,
+    folders: &[PathBuf],
+) -> Result<(PathBuf, String, String), String> {
     if folders.is_empty() {
         return Err("No project folder is open for this thread.".to_owned());
     }
@@ -457,7 +485,7 @@ fn resolve_file_in_roots(raw_path: &str, folders: &[PathBuf]) -> Result<(String,
             .unwrap_or(&canon_target)
             .to_string_lossy()
             .into_owned();
-        return Ok((rel, text));
+        return Ok((root.to_path_buf(), rel, text));
     }
 
     Err(format!(
@@ -517,7 +545,7 @@ fn handle_ast_slice(args: &Value, folders: &[PathBuf]) -> Result<String, String>
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "`path` is required.".to_owned())?;
-    let (rel_path, content) = resolve_file_in_roots(raw_path, folders)?;
+    let (resolved_root, rel_path, content) = resolve_file_in_roots(raw_path, folders)?;
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
@@ -534,6 +562,14 @@ fn handle_ast_slice(args: &Value, folders: &[PathBuf]) -> Result<String, String>
         .get("end_line")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
+
+    crate::codebase_index::record_telemetry_access(
+        &resolved_root,
+        &rel_path,
+        "read",
+        symbol,
+        None,
+    );
 
     if let Some(sym) = symbol {
         let Some((start, end, numbered)) =

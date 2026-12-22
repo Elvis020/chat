@@ -64,6 +64,17 @@ const MAX_INDEX_MANIFEST_BYTES: usize = 1000;
 const MAX_L0_SKELETON_BYTES: usize = 2400;
 const MAX_SESSION_NOTES: usize = 5;
 const MAX_NOTES_BYTES: usize = 900;
+const MIN_NOTE_LEN: usize = 12;
+const TELEMETRY_HALF_LIFE_DAYS: f64 = 14.0;
+
+/// Task-specific ranking lens for [`pack_context_with_lens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskLens {
+    Default,
+    Debug,
+    Refactor,
+    Review,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 struct TacticalNote {
@@ -214,6 +225,26 @@ fn changed_files_for_note_sha(root: &Path, since_sha: Option<&str>) -> HashSet<S
 }
 
 fn active_notes_section(root: &Path) -> Option<String> {
+    format_notes_section(
+        root,
+        None,
+        "Tactical notes (verified against current tree):",
+    )
+}
+
+fn is_anti_context_kind(kind: &str) -> bool {
+    matches!(kind.trim(), "dead_end" | "avoid")
+}
+
+fn normalize_note_text(text: &str) -> String {
+    collapse_whitespace(text).to_ascii_lowercase()
+}
+
+fn format_notes_section(
+    root: &Path,
+    anti_context_filter: Option<bool>,
+    header: &str,
+) -> Option<String> {
     let repo_notes = read_notes_file(&resolve_store_base(root).join("notes.jsonl"));
     let global_notes = indexer_home_from_env()
         .map(|h| read_notes_file(&h.join("global-notes.jsonl")))
@@ -225,6 +256,11 @@ fn active_notes_section(root: &Path) -> Option<String> {
     let mut diff_cache: HashMap<String, HashSet<String>> = HashMap::new();
     let mut lines = Vec::new();
     for note in repo_notes.into_iter().chain(global_notes.into_iter()).rev() {
+        if let Some(want_anti) = anti_context_filter
+            && is_anti_context_kind(&note.kind) != want_anti
+        {
+            continue;
+        }
         let is_global = note.scope == "global";
         if !is_global && !note.files.is_empty() {
             let sha_key = note.commit_sha.clone().unwrap_or_default();
@@ -235,7 +271,11 @@ fn active_notes_section(root: &Path) -> Option<String> {
                 continue;
             }
         }
-        let kind = if note.kind.trim().is_empty() { "note" } else { note.kind.trim() };
+        let kind = if note.kind.trim().is_empty() {
+            "note"
+        } else {
+            note.kind.trim()
+        };
         let scope_tag = if is_global { "global/" } else { "" };
         lines.push(format!("- [{scope_tag}{kind}] {}", note.text.trim()));
         if lines.len() >= MAX_SESSION_NOTES {
@@ -245,11 +285,237 @@ fn active_notes_section(root: &Path) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    let body = format!(
-        "Tactical notes (verified against current tree):\n{}",
-        lines.join("\n")
-    );
+    let body = format!("{header}\n{}", lines.join("\n"));
     Some(truncate_utf8(&body, MAX_NOTES_BYTES).to_string())
+}
+
+/// Append a `dead_end` or `avoid` anti-context note to the repo's `notes.jsonl` store
+/// (matching `codebase-indexer/scripts/memory.py`'s JSONL schema).
+///
+/// Returns `Ok(true)` if written, `Ok(false)` if deduplicated against an existing note.
+pub fn append_dead_end_note(
+    root: &Path,
+    kind: &str,
+    text: &str,
+    files: &[String],
+) -> Result<bool, String> {
+    let home = indexer_home_from_env();
+    append_dead_end_note_with_home(root, kind, text, files, home.as_deref())
+}
+
+fn append_dead_end_note_with_home(
+    root: &Path,
+    kind: &str,
+    text: &str,
+    files: &[String],
+    indexer_home: Option<&Path>,
+) -> Result<bool, String> {
+    let trimmed = text.trim();
+    if trimmed.len() < MIN_NOTE_LEN {
+        return Err(format!(
+            "Note too short ({} chars; minimum {MIN_NOTE_LEN})",
+            trimmed.len()
+        ));
+    }
+    let cleaned = collapse_whitespace(trimmed);
+    if cleaned.len() < MIN_NOTE_LEN {
+        return Err(format!(
+            "Note too short ({} chars; minimum {MIN_NOTE_LEN})",
+            cleaned.len()
+        ));
+    }
+
+    let resolved_kind = if kind.trim().eq_ignore_ascii_case("avoid") {
+        "avoid"
+    } else {
+        "dead_end"
+    };
+
+    let notes_path = resolve_store_base_with_home(root, indexer_home).join("notes.jsonl");
+    let norm = normalize_note_text(&cleaned);
+    let existing = read_notes_file(&notes_path);
+    if existing
+        .iter()
+        .any(|item| normalize_note_text(&item.text) == norm)
+    {
+        return Ok(false);
+    }
+
+    let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{timestamp}:{norm}").as_bytes());
+    let id = hex::encode(hasher.finalize())[..10].to_string();
+    let commit_sha = read_head_sha(root);
+    let clean_files: Vec<String> = files
+        .iter()
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    let entry = serde_json::json!({
+        "id": id,
+        "timestamp": timestamp,
+        "kind": resolved_kind,
+        "scope": "repo",
+        "text": cleaned,
+        "files": clean_files,
+        "commit_sha": commit_sha,
+    });
+    let line = serde_json::to_string(&entry).map_err(|e| format!("serialize note: {e}"))?;
+
+    if let Some(parent) = notes_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create notes dir: {e}"))?;
+    }
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&notes_path)
+        .map_err(|e| format!("open notes.jsonl: {e}"))?;
+    writeln!(file, "{line}").map_err(|e| format!("write notes.jsonl: {e}"))?;
+    Ok(true)
+}
+
+/// Return a concise bullet section of active (non-stale) `dead_end` and `avoid` anti-context notes.
+pub fn active_anti_context_section(root: &Path) -> Option<String> {
+    format_notes_section(
+        root,
+        Some(true),
+        "Anti-context (dead ends & approaches to avoid):",
+    )
+}
+
+/// Resolve the shared SQLite `index.db` path: `<root>/.codebase-indexer/index.db` when the
+/// local `.codebase-indexer` directory exists, otherwise `<home>/repos/<slug>/index.db`.
+pub fn resolve_index_db(root: &Path) -> PathBuf {
+    let home = indexer_home_from_env();
+    resolve_index_db_with_home(root, home.as_deref())
+}
+
+fn resolve_index_db_with_home(root: &Path, indexer_home: Option<&Path>) -> PathBuf {
+    let local_dir = root.join(".codebase-indexer");
+    if local_dir.is_dir() {
+        return local_dir.join("index.db");
+    }
+    if let Some(home) = indexer_home {
+        return home.join("repos").join(repo_slug(root)).join("index.db");
+    }
+    local_dir.join("index.db")
+}
+
+/// Record a file/symbol access telemetry event into `index.db`'s `access_log` table.
+///
+/// Silently ignores IO or SQLite lock errors so telemetry never blocks or crashes Chat.
+pub fn record_telemetry_access(
+    root: &Path,
+    file_path: &str,
+    action: &str,
+    symbol_name: Option<&str>,
+    query: Option<&str>,
+) {
+    let db_path = resolve_index_db(root);
+    let _ = record_telemetry_access_at(&db_path, file_path, action, symbol_name, query);
+}
+
+fn record_telemetry_access_at(
+    db_path: &Path,
+    file_path: &str,
+    action: &str,
+    symbol_name: Option<&str>,
+    query: Option<&str>,
+) -> Result<(), rusqlite::Error> {
+    if let Some(parent) = db_path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return Ok(());
+    }
+    let conn = rusqlite::Connection::open(db_path)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE IF NOT EXISTS access_log (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             file_path TEXT NOT NULL,
+             symbol_name TEXT,
+             action TEXT NOT NULL,
+             query TEXT,
+             ts REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_access_log_file ON access_log(file_path);",
+    );
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    conn.execute(
+        "INSERT INTO access_log(file_path, symbol_name, action, query, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![file_path, symbol_name, action, query, ts],
+    )?;
+    Ok(())
+}
+
+/// Read time-decayed telemetry reinforcement boosts from `index.db`'s `access_log` table,
+/// bounded via `tanh` to `[-0.5, 2.0]` (matching `symbol_index.py`).
+pub fn read_telemetry_boosts(root: &Path) -> HashMap<String, f64> {
+    let db_path = resolve_index_db(root);
+    read_telemetry_boosts_at(&db_path)
+}
+
+fn read_telemetry_boosts_at(db_path: &Path) -> HashMap<String, f64> {
+    if !db_path.is_file() {
+        return HashMap::new();
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+        return HashMap::new();
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    let Ok(mut stmt) = conn.prepare("SELECT file_path, action, ts FROM access_log") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
+    }) else {
+        return HashMap::new();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let mut raw_scores: HashMap<String, f64> = HashMap::new();
+    for row in rows.flatten() {
+        let (file_path, action, ts) = row;
+        let weight = match action.as_str() {
+            "edit" => 2.0,
+            "read" => 0.8,
+            "search_hit" => 0.1,
+            "ignored" => -0.5,
+            _ => continue,
+        };
+        let age_days = ((now - ts) / 86_400.0).max(0.0);
+        let decay = 0.5_f64.powf(age_days / TELEMETRY_HALF_LIFE_DAYS);
+        *raw_scores.entry(file_path).or_insert(0.0) += weight * decay;
+    }
+
+    let mut boosts = HashMap::with_capacity(raw_scores.len());
+    for (file_path, raw) in raw_scores {
+        let bounded = if raw > 0.0 {
+            2.0 * (raw / 3.0).tanh()
+        } else if raw < 0.0 {
+            -0.5 * (raw.abs() / 1.0).tanh()
+        } else {
+            0.0
+        };
+        let clamped = bounded.clamp(-0.5, 2.0);
+        let rounded = (clamped * 10_000.0).round() / 10_000.0;
+        boosts.insert(file_path, rounded);
+    }
+    boosts
 }
 
 /// Zero-token source scan metrics for a project root.
@@ -389,6 +655,88 @@ pub fn session_guidance_for_project(root: &Path) -> Option<String> {
         }
         // At 100% drift (`Stale`), pause index guidance until re-indexed to prevent stale-doc hallucinations.
         IndexVerdict::Stale { .. } | IndexVerdict::Eligible { .. } | IndexVerdict::Skip => None,
+    }
+}
+
+/// Return immutable, prompt-cache-safe repo guidance (doc directory, doc filenames, and native
+/// tool hints) without volatile drift percentages, changed-file lists, or tactical notes.
+pub fn frozen_session_guidance_for_project(root: &Path) -> Option<String> {
+    let docs_dir = resolved_docs_dir_if_present(root)?;
+    let present: Vec<&str> = DOC_FILES
+        .iter()
+        .copied()
+        .filter(|name| docs_dir.join(name).is_file())
+        .collect();
+    if present.is_empty() {
+        return None;
+    }
+    let label = format_docs_dir_label(root, &docs_dir);
+    let doc_list = present
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Codebase index docs exist in `{label}` ({doc_list}). \
+         Read relevant doc files first and prefer native `query_codebase` / `ast_slice` tools \
+         before running broad globs or greps. Never generate HTML or savings reports."
+    ))
+}
+
+/// Return compact per-turn volatile session state (drift percentage + changed-file sample,
+/// active tactical notes, and active `dead_end`/`avoid` anti-context notes) intended for
+/// injection outside the frozen prompt-cache prefix.
+pub fn volatile_session_suffix_for_project(root: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    let report = cached_evaluate_project_sync(root);
+    match report.verdict {
+        IndexVerdict::Fresh { .. } if report.changed_files > 0 => {
+            let sample = report.changed_sample.join(", ");
+            let more = report
+                .changed_files
+                .saturating_sub(report.changed_sample.len());
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "Index drift is {}% ({} source file{} changed since indexing: {sample}{suffix}). Always read those changed files directly from disk instead of trusting cached index descriptions for them.",
+                report.drift_pct,
+                report.changed_files,
+                if report.changed_files == 1 { "" } else { "s" },
+            ));
+        }
+        IndexVerdict::Stale { changed_files, .. } => {
+            let sample = report.changed_sample.join(", ");
+            let more = changed_files.saturating_sub(report.changed_sample.len());
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "Index docs are stale (100% drift, {changed_files} source files changed: {sample}{suffix}). Verify source files directly on disk until re-indexed."
+            ));
+        }
+        _ => {}
+    }
+
+    if let Some(notes) = format_notes_section(
+        root,
+        Some(false),
+        "Tactical notes (verified against current tree):",
+    ) {
+        parts.push(notes);
+    }
+    if let Some(anti) = active_anti_context_section(root) {
+        parts.push(anti);
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
     }
 }
 
@@ -1261,8 +1609,246 @@ pub fn warm_l0_index(root: &Path) -> usize {
     indexed
 }
 
+/// Infer a [`TaskLens`] from a natural-language user prompt using lightweight keyword heuristics.
+pub fn infer_task_lens(prompt: &str) -> TaskLens {
+    const DEBUG_WORDS: &[&str] = &[
+        "debug",
+        "bug",
+        "error",
+        "errors",
+        "crash",
+        "crashes",
+        "fail",
+        "fails",
+        "failing",
+        "failure",
+        "fix",
+        "fixing",
+        "panic",
+        "exception",
+        "broken",
+        "stacktrace",
+        "traceback",
+    ];
+    const REFACTOR_WORDS: &[&str] = &[
+        "refactor",
+        "refactoring",
+        "rename",
+        "renaming",
+        "extract",
+        "cleanup",
+        "migrate",
+        "migration",
+        "restructure",
+        "reorganize",
+    ];
+    const REVIEW_WORDS: &[&str] = &["review", "reviewing", "pr", "diff", "audit", "auditing"];
+
+    let mut debug_hits = 0usize;
+    let mut refactor_hits = 0usize;
+    let mut review_hits = 0usize;
+
+    let mut word = String::new();
+    let flush = |w: &mut String, d: &mut usize, rf: &mut usize, rv: &mut usize| {
+        if w.is_empty() {
+            return;
+        }
+        if DEBUG_WORDS.contains(&w.as_str()) {
+            *d += 1;
+        }
+        if REFACTOR_WORDS.contains(&w.as_str()) {
+            *rf += 1;
+        }
+        if REVIEW_WORDS.contains(&w.as_str()) {
+            *rv += 1;
+        }
+        w.clear();
+    };
+
+    for ch in prompt.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch.to_ascii_lowercase());
+        } else {
+            flush(&mut word, &mut debug_hits, &mut refactor_hits, &mut review_hits);
+        }
+    }
+    flush(&mut word, &mut debug_hits, &mut refactor_hits, &mut review_hits);
+
+    let max_hits = debug_hits.max(refactor_hits).max(review_hits);
+    if max_hits == 0 {
+        return TaskLens::Default;
+    }
+    if debug_hits == max_hits {
+        TaskLens::Debug
+    } else if refactor_hits == max_hits {
+        TaskLens::Refactor
+    } else {
+        TaskLens::Review
+    }
+}
+
+/// Find test files in `root` that likely cover `source_files` via naming conventions
+/// (`foo_test.*`, `foo.test.*`, `foo.spec.*`, `test_foo.*`, `tests/*foo*`) and lightweight
+/// import/reference scanning.
+pub fn covering_test_files_for(root: &Path, source_files: &[String], limit: usize) -> Vec<String> {
+    if source_files.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let mut source_set: HashSet<String> = HashSet::new();
+    let mut stems: Vec<String> = Vec::new();
+    let mut stem_seen: HashSet<String> = HashSet::new();
+
+    for raw in source_files {
+        let norm = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if norm.is_empty() {
+            continue;
+        }
+        source_set.insert(norm.clone());
+        let path = Path::new(&norm);
+        let raw_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let chosen = if matches!(raw_stem.as_str(), "mod" | "index" | "__init__" | "lib" | "main") {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or(raw_stem)
+        } else {
+            raw_stem
+        };
+        if chosen.len() >= 2 && stem_seen.insert(chosen.clone()) {
+            stems.push(chosen);
+        }
+    }
+
+    if stems.is_empty() {
+        return Vec::new();
+    }
+
+    let walked = walk_source_files(root);
+    let mut scored: Vec<(f64, String)> = Vec::new();
+
+    for wf in &walked {
+        if source_set.contains(&wf.rel_path) {
+            continue;
+        }
+        if !is_test_file_path(&wf.rel_path) {
+            continue;
+        }
+
+        let rel_lower = wf.rel_path.to_ascii_lowercase();
+        let file_name = Path::new(&rel_lower)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let stripped_stem = strip_test_affixes(file_name);
+        let in_tests_dir = is_in_test_dir(&rel_lower);
+
+        let mut score = 0.0_f64;
+        for stem in &stems {
+            if stripped_stem == *stem {
+                score += 10.0;
+            } else if in_tests_dir && file_name.contains(stem.as_str()) {
+                score += 6.0;
+            } else if file_name.contains(stem.as_str()) {
+                score += 4.0;
+            }
+        }
+
+        if let Some((code, l0, _)) = load_or_cache_source(wf, false) {
+            for stem in &stems {
+                if contains_ascii_ci(&l0, stem) {
+                    score += 3.0;
+                } else if contains_ascii_ci(&code, stem) {
+                    score += 1.5;
+                }
+            }
+        }
+
+        if score > 0.0 {
+            scored.push((score, wf.rel_path.clone()));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, p)| p).collect()
+}
+
+fn is_in_test_dir(rel_lower: &str) -> bool {
+    rel_lower.starts_with("tests/")
+        || rel_lower.starts_with("test/")
+        || rel_lower.starts_with("__tests__/")
+        || rel_lower.starts_with("spec/")
+        || rel_lower.contains("/tests/")
+        || rel_lower.contains("/test/")
+        || rel_lower.contains("/__tests__/")
+        || rel_lower.contains("/spec/")
+}
+
+fn is_test_file_path(rel_path: &str) -> bool {
+    let rel_lower = rel_path.to_ascii_lowercase();
+    if is_in_test_dir(&rel_lower) {
+        return true;
+    }
+    let file_name = Path::new(&rel_lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+}
+
+fn strip_test_affixes(file_name_lower: &str) -> String {
+    let mut stem = Path::new(file_name_lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    for suffix in [".test", ".spec", "_test", "_spec", "_tests"] {
+        if let Some(s) = stem.strip_suffix(suffix) {
+            stem = s.to_string();
+            break;
+        }
+    }
+    for prefix in ["test_", "spec_"] {
+        if let Some(s) = stem.strip_prefix(prefix) {
+            stem = s.to_string();
+            break;
+        }
+    }
+    stem
+}
+
 /// Lexically rank gitignored source files against `query` and pack top entries within `token_budget`.
 pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: usize) -> String {
+    pack_context_with_lens(root, query, token_budget, max_files, TaskLens::Default)
+}
+
+/// Rank gitignored source files against `query` using lexical matching, shared SQLite
+/// telemetry boosts, and a task-specific [`TaskLens`], packing top entries within `token_budget`.
+pub fn pack_context_with_lens(
+    root: &Path,
+    query: &str,
+    token_budget: usize,
+    max_files: usize,
+    lens: TaskLens,
+) -> String {
     if token_budget == 0 || max_files == 0 || query.trim().is_empty() {
         return String::new();
     }
@@ -1281,6 +1867,13 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
         raw_tokens: usize,
     }
 
+    let telemetry_boosts = read_telemetry_boosts(root);
+    let modified_files = if lens == TaskLens::Review {
+        changed_files_for_note_sha(root, None)
+    } else {
+        HashSet::new()
+    };
+
     let walked = walk_source_files(root);
     let mut scored = Vec::new();
 
@@ -1288,10 +1881,37 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
         let Some((code, l0, raw_tokens)) = load_or_cache_source(&wf, false) else {
             continue;
         };
-        let Some(score) = lexical_score(&q_lower, &terms, &wf.rel_path, &l0, &code, raw_tokens)
+        let Some(base_score) = lexical_score(&q_lower, &terms, &wf.rel_path, &l0, &code, raw_tokens)
         else {
             continue;
         };
+
+        let telemetry = telemetry_boosts.get(&wf.rel_path).copied().unwrap_or(0.0);
+        let telemetry_weight = if lens == TaskLens::Debug { 1.5 } else { 0.75 };
+        let lens_bonus = match lens {
+            TaskLens::Default => 0.0,
+            TaskLens::Debug => {
+                const DEBUG_KWS: &[&str] = &["error", "fail", "panic", "retry", "catch", "exception"];
+                let hits = DEBUG_KWS
+                    .iter()
+                    .filter(|kw| contains_ascii_ci(&code, kw))
+                    .count();
+                hits as f64 * 0.75
+            }
+            TaskLens::Refactor => {
+                let decl_count = l0.lines().skip(1).count();
+                ((decl_count as f64).ln_1p() * 1.2).min(3.0)
+            }
+            TaskLens::Review => {
+                if modified_files.contains(&wf.rel_path) {
+                    3.0
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let score = base_score + (telemetry * telemetry_weight) + lens_bonus;
         scored.push(ScoredCandidate {
             rel_path: wf.rel_path,
             code,
@@ -3543,5 +4163,147 @@ pub fn bar<'a, 'b>(
         assert_eq!((start, end), (6, 13));
         assert!(slice.contains("6: pub fn bar<'a, 'b>("));
         assert!(slice.contains("13: }"));
+    }
+
+    #[test]
+    fn dead_end_note_appends_deduplicates_and_reads_anti_context() {
+        let dir = TempDir::new("dead-end-notes");
+        init_git(dir.path());
+        dir.write("src/auth.rs", "pub fn login() {}\n");
+        run_git(dir.path(), &["add", "."]);
+        run_git(
+            dir.path(),
+            &["-c", "core.hooksPath=/dev/null", "commit", "--no-verify", "-m", "init"],
+        );
+        dir.write(".codebase-indexer/docs/architecture.md", "# Arch\n");
+
+        // Rejects notes shorter than 12 chars.
+        assert!(append_dead_end_note(dir.path(), "dead_end", "too short", &[]).is_err());
+
+        // First append writes and defaults unknown kind to `dead_end`.
+        let wrote = append_dead_end_note(
+            dir.path(),
+            "unknown_kind",
+            "Do not use mutex inside async paint callback",
+            &["src/auth.rs".to_string()],
+        )
+        .unwrap();
+        assert!(wrote);
+
+        // Deduplicates by normalized lowercase text.
+        let dup = append_dead_end_note(
+            dir.path(),
+            "dead_end",
+            "  do not use   MUTEX inside async paint callback ",
+            &["src/auth.rs".to_string()],
+        )
+        .unwrap();
+        assert!(!dup);
+
+        // Explicit `avoid` kind is preserved.
+        let wrote_avoid = append_dead_end_note(
+            dir.path(),
+            "avoid",
+            "Avoid spawning blocking git commands on UI thread",
+            &[],
+        )
+        .unwrap();
+        assert!(wrote_avoid);
+
+        let anti = active_anti_context_section(dir.path()).expect("anti-context should be present");
+        assert!(anti.contains("[dead_end] Do not use mutex inside async paint callback"));
+        assert!(anti.contains("[avoid] Avoid spawning blocking git commands on UI thread"));
+
+        // Modifying a referenced file marks the dead_end note stale while keeping the unpinned avoid note.
+        dir.write("src/auth.rs", "pub fn login() { /* changed */ }\n");
+        let anti_after =
+            active_anti_context_section(dir.path()).expect("unpinned avoid note should remain");
+        assert!(!anti_after.contains("Do not use mutex inside async paint callback"));
+        assert!(anti_after.contains("Avoid spawning blocking git commands on UI thread"));
+
+        // Prompt-cache split: frozen guidance omits volatile notes/drift; volatile suffix includes them.
+        let frozen = frozen_session_guidance_for_project(dir.path())
+            .expect("frozen guidance should exist");
+        assert!(frozen.contains("architecture.md"));
+        assert!(frozen.contains("query_codebase"));
+        assert!(!frozen.contains("Avoid spawning blocking git commands"));
+        assert!(!frozen.contains("Index drift"));
+
+        let volatile = volatile_session_suffix_for_project(dir.path())
+            .expect("volatile suffix should include anti-context");
+        assert!(volatile.contains("Avoid spawning blocking git commands"));
+    }
+
+    #[test]
+    fn infer_task_lens_classifies_prompts() {
+        assert_eq!(
+            infer_task_lens("Debug the crash and panic in auth error handling"),
+            TaskLens::Debug
+        );
+        assert_eq!(
+            infer_task_lens("Refactor and rename the legacy session module"),
+            TaskLens::Refactor
+        );
+        assert_eq!(
+            infer_task_lens("Please review this PR diff and audit security"),
+            TaskLens::Review
+        );
+        assert_eq!(
+            infer_task_lens("Explain how the context packer works"),
+            TaskLens::Default
+        );
+    }
+
+    #[test]
+    fn telemetry_records_and_reads_bounded_boosts() {
+        let dir = TempDir::new("telemetry-boosts");
+        fs::create_dir_all(dir.path().join(".codebase-indexer")).unwrap();
+        assert_eq!(
+            resolve_index_db(dir.path()),
+            dir.path().join(".codebase-indexer").join("index.db")
+        );
+
+        assert!(read_telemetry_boosts(dir.path()).is_empty());
+
+        record_telemetry_access(dir.path(), "src/hot.rs", "edit", Some("run"), Some("hot"));
+        record_telemetry_access(dir.path(), "src/hot.rs", "read", None, Some("hot"));
+        record_telemetry_access(dir.path(), "src/cold.rs", "ignored", None, Some("cold"));
+
+        let boosts = read_telemetry_boosts(dir.path());
+        let hot = *boosts.get("src/hot.rs").expect("hot file boost");
+        let cold = *boosts.get("src/cold.rs").expect("cold file boost");
+        assert!(hot > 0.0 && hot <= 2.0, "unexpected hot boost: {hot}");
+        assert!(cold < 0.0 && cold >= -0.5, "unexpected cold boost: {cold}");
+    }
+
+    #[test]
+    fn covering_test_files_for_matches_conventions_and_imports() {
+        let dir = TempDir::new("covering-tests");
+        dir.write("src/rate_limiter.rs", "pub struct TokenBucket {}\n");
+        dir.write("src/auth.rs", "pub fn verify() {}\n");
+        dir.write("tests/rate_limiter_test.rs", "use crate::rate_limiter::TokenBucket;\n");
+        dir.write("src/auth.test.ts", "import { verify } from './auth';\n");
+        dir.write("tests/integration_flow.rs", "fn check() { rate_limiter::allow(); }\n");
+        dir.write("tests/unrelated_test.rs", "fn other() {}\n");
+
+        let hits = covering_test_files_for(
+            dir.path(),
+            &["src/rate_limiter.rs".to_string(), "src/auth.rs".to_string()],
+            5,
+        );
+        assert!(hits.contains(&"tests/rate_limiter_test.rs".to_string()));
+        assert!(hits.contains(&"src/auth.test.ts".to_string()));
+        assert!(hits.contains(&"tests/integration_flow.rs".to_string()));
+        assert!(!hits.contains(&"tests/unrelated_test.rs".to_string()));
+        // Exact naming convention matches should outrank loose body references.
+        let exact_pos = hits
+            .iter()
+            .position(|p| p == "tests/rate_limiter_test.rs")
+            .unwrap();
+        let loose_pos = hits
+            .iter()
+            .position(|p| p == "tests/integration_flow.rs")
+            .unwrap();
+        assert!(exact_pos < loose_pos);
     }
 }
