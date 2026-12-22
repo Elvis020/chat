@@ -110,8 +110,15 @@ impl Launcher {
         });
         cx.subscribe(&input, |s, _, e: &gpui_component::input::InputEvent, cx| {
             if let gpui_component::input::InputEvent::Change = e {
-                s.launcher.selected = 0;
-                s.launcher.scroll.scroll_to_item(0);
+                let target = if s.launcher.mode == LauncherMode::Themes
+                    && s.launcher.input.read(cx).value().trim().is_empty()
+                {
+                    s.active_theme_index(cx)
+                } else {
+                    0
+                };
+                s.launcher.selected = target;
+                s.launcher.scroll.scroll_to_item(target);
                 cx.notify();
             }
         })
@@ -143,6 +150,8 @@ enum Target {
     /// Start a fresh thread to incrementally update `.codebase-indexer/docs/`.
     UpdateCodebaseIndex,
     UpdateCodebaseIndexInCurrentSession,
+    /// Open a new thread seeded with a 7-day workflow review digest.
+    WeeklyReview,
     /// A tab of the current project, by its id.
     Tab(usize),
     /// A thread by its project's index and its own id.
@@ -210,6 +219,7 @@ fn action_commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
             Glyph::FolderPlus.into(),
             Box::new(AddProject),
         ),
+        ("Show Monitor", Glyph::Monitor.into(), Box::new(ShowMonitor)),
         ("Show Context", Glyph::Gauge.into(), Box::new(ShowContext)),
         ("Purge Dead Context", Glyph::Gauge.into(), Box::new(PurgeDeadContext)),
         (
@@ -357,6 +367,13 @@ fn commands() -> Vec<Item> {
         section: "Commands",
     });
     items.push(Item {
+        icon: Glyph::Sparkle.into(),
+        name: "Weekly Workflow Review".into(),
+        detail: "Review 7-day workflow issues in a new thread".into(),
+        target: Target::WeeklyReview,
+        section: "Commands",
+    });
+    items.push(Item {
         icon: Glyph::RotateCcw.into(),
         name: "Update Codebase Index (Current Session)".into(),
         detail: "Incrementally update codebase index docs in the active thread".into(),
@@ -450,19 +467,30 @@ impl Workspace {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
-        let colors = palette(cx);
-        let items = self.theme_picker_items(colors);
-        let active = items
-            .iter()
-            .position(|item| match item.target {
-                Target::SetLightTheme(p) => !colors.dark && self.settings.light_theme_preset == p,
-                Target::SetDarkTheme(p) => colors.dark && self.settings.theme_preset == p,
-                _ => false,
-            })
-            .unwrap_or(0);
+        let active = self.active_theme_index(cx);
         self.launcher.selected = active;
         self.launcher.scroll.scroll_to_item(active);
         cx.notify();
+    }
+
+    fn active_theme_index(&self, cx: &App) -> usize {
+        let colors = palette(cx);
+        let (saved_dark, saved_light, saved_is_dark) = match self.launcher.theme_restore {
+            Some((_, dark, light, was_dark)) => (dark, light, was_dark),
+            None => (
+                self.settings.theme_preset,
+                self.settings.light_theme_preset,
+                colors.dark,
+            ),
+        };
+        self.theme_picker_items(colors)
+            .iter()
+            .position(|item| match item.target {
+                Target::SetLightTheme(p) => !saved_is_dark && saved_light == p,
+                Target::SetDarkTheme(p) => saved_is_dark && saved_dark == p,
+                _ => false,
+            })
+            .unwrap_or(0)
     }
 
     pub(super) fn close_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -507,8 +535,13 @@ impl Workspace {
             return;
         }
         self.launcher.theme_filter = filter;
-        self.launcher.selected = 0;
-        self.launcher.scroll.scroll_to_item(0);
+        let target = if self.launcher.input.read(cx).value().trim().is_empty() {
+            self.active_theme_index(cx)
+        } else {
+            0
+        };
+        self.launcher.selected = target;
+        self.launcher.scroll.scroll_to_item(target);
         cx.notify();
     }
 
@@ -908,6 +941,7 @@ impl Workspace {
             Target::UpdateCodebaseIndexInCurrentSession => {
                 self.update_codebase_index_in_current_session(window, cx);
             }
+            Target::WeeklyReview => self.start_weekly_review(window, cx),
             Target::Tab(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.active = i;

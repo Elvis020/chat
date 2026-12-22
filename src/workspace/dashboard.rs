@@ -4,7 +4,7 @@
 //! this only lays them out.
 use super::ui::*;
 use super::*;
-use crate::stats::{History, Range, Stats, Unit};
+use crate::stats::{History, Range, ReviewSeverity, Stats, Unit, WeeklyReview};
 use gpui_component::tooltip::Tooltip;
 use chrono::Datelike;
 use std::f32::consts::TAU;
@@ -22,6 +22,7 @@ pub(super) struct Dashboard {
     /// Everything kept, once read.
     history: Option<Rc<History>>,
     pub(super) stats: Option<Rc<Stats>>,
+    weekly: Option<Rc<WeeklyReview>>,
     failed: Option<String>,
     scroll: ScrollHandle,
     _load: Option<Task<()>>,
@@ -62,8 +63,10 @@ impl Workspace {
                     if let Some(d) = &mut s.dashboard {
                         match read {
                             Ok(history) => {
+                                let now = chrono::Local::now();
                                 let history = Rc::new(history);
-                                d.stats = Some(Rc::new(Stats::compute(&history, d.range, chrono::Local::now())));
+                                d.stats = Some(Rc::new(Stats::compute(&history, d.range, now)));
+                                d.weekly = Some(Rc::new(WeeklyReview::compute(&history, now)));
                                 d.history = Some(history);
                             }
                             Err(e) => d.failed = Some(format!("Couldn't read usage: {e}")),
@@ -78,6 +81,7 @@ impl Workspace {
             motion_action: pointer_opened.then(|| self.next_motion_action()),
             history: None,
             stats: None,
+            weekly: None,
             failed: self.store.is_none().then(|| "Usage isn't kept: the database couldn't be opened.".into()),
             scroll: ScrollHandle::new(),
             _load: load,
@@ -110,6 +114,36 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn start_weekly_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_now();
+        if let Some(d) = &self.dashboard {
+            if let (Some(history), Some(weekly)) = (&d.history, &d.weekly) {
+                let prompt = weekly.to_prompt(&history.titles);
+                self.dashboard = None;
+                self.seed_composer_prompt(prompt, true, window, cx);
+                return;
+            }
+        }
+        let Some(db) = self.store.as_ref().map(|s| s.path().to_path_buf()) else {
+            return;
+        };
+        let prompt = match crate::store::history(&db) {
+            Ok(history) => {
+                let weekly = WeeklyReview::compute(&history, chrono::Local::now());
+                weekly.to_prompt(&history.titles)
+            }
+            Err(e) => {
+                if let Some(d) = &mut self.dashboard {
+                    d.failed = Some(format!("Couldn't build weekly review: {e}"));
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        self.dashboard = None;
+        self.seed_composer_prompt(prompt, true, window, cx);
+    }
+
     pub(super) fn dashboard_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(d) = &self.dashboard else { return div().into_any_element() };
@@ -125,6 +159,7 @@ impl Workspace {
             (Some(s), None) => page
                 .child(self.dash_header(s, cx))
                 .child(figures(colors, s))
+                .child(self.weekly_review_section(colors, d, cx))
                 .child(heat_section(colors, s))
                 .child(
                     row()
@@ -490,6 +525,139 @@ impl Workspace {
 
     fn dashboard_days(&self) -> usize {
         self.dashboard.as_ref().and_then(|d| d.stats.as_ref()).map_or(30, |s| s.spend.days.max(2) as usize)
+    }
+
+    fn weekly_review_section(&self, colors: Palette, d: &Dashboard, cx: &mut Context<Self>) -> Div {
+        let Some(weekly) = &d.weekly else { return col() };
+        let range_label = format!(
+            "{} – {}",
+            weekly.period_start.format("%b %-d"),
+            weekly.period_end.format("%b %-d"),
+        );
+        let review_btn = div()
+            .id("dash-weekly-review-btn")
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(colors.border))
+            .bg(rgb(colors.panel))
+            .text_size(small(11.5))
+            .text_color(rgb(colors.text))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(colors.hover)))
+            .on_click(cx.listener(|s, _, window, cx| s.start_weekly_review(window, cx)))
+            .child("Review in new thread →");
+        let head = row()
+            .justify_between()
+            .items_center()
+            .mb(px(12.))
+            .child(
+                row()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(heading("Weekly workflow review"))
+                    .child(div().text_size(small(12.)).text_color(rgb(colors.muted)).child(range_label)),
+            )
+            .child(review_btn);
+        let body = if weekly.issues.is_empty() {
+            div()
+                .p(px(14.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(colors.border))
+                .bg(rgb(super::side::blend(colors.background, colors.panel, 0.45)))
+                .text_size(small(12.5))
+                .text_color(rgb(colors.muted))
+                .child("No automated friction signals triggered over the past 7 days.")
+                .into_any_element()
+        } else {
+            col()
+                .gap(px(8.))
+                .children(weekly.issues.iter().enumerate().map(|(i, issue)| {
+                    let sev_color = match issue.severity {
+                        ReviewSeverity::High => colors.red,
+                        ReviewSeverity::Medium => colors.amber,
+                        ReviewSeverity::Low => colors.blue,
+                    };
+                    let thread_link = issue.thread.and_then(|id| {
+                        self.find_stored(id).map(|_| {
+                            div()
+                                .id(("weekly-issue-thread", i))
+                                .text_size(small(11.))
+                                .text_color(rgb(colors.blue))
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .on_click(cx.listener(move |s, _, _, cx| s.open_stored(id, cx)))
+                                .child("Open thread →")
+                        })
+                    });
+                    col()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .bg(rgb(super::side::blend(colors.background, colors.panel, 0.45)))
+                        .gap(px(4.))
+                        .child(
+                            row()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(rgb(super::side::blend(colors.background, sev_color, 0.16)))
+                                                .text_size(small(10.5))
+                                                .text_color(rgb(sev_color))
+                                                .child(issue.severity.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(small(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(colors.text))
+                                                .child(issue.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(small(11.5))
+                                        .text_color(rgb(colors.muted))
+                                        .child(issue.metric.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(small(12.))
+                                .text_color(rgb(colors.muted))
+                                .child(issue.detail.clone()),
+                        )
+                        .child(
+                            row()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(small(11.5))
+                                        .text_color(rgb(colors.quiet))
+                                        .child(issue.suggestion.clone()),
+                                )
+                                .children(thread_link),
+                        )
+                }))
+                .into_any_element()
+        };
+        col().mt(px(36.)).child(head).child(body)
     }
 
     fn bests_section(&self, colors: Palette, s: &Stats, cx: &mut Context<Self>) -> Div {

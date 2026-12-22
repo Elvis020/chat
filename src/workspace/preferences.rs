@@ -8,7 +8,7 @@ use crate::{
     menu::{Entry as MenuEntry, Item},
     motion::{self, Surface},
     settings::{
-        AgentSpec, AppearanceMode, LightThemePreset, NotificationKind, NotificationSound,
+        AgentSpec, AppearanceMode, Confetti, LightThemePreset, NotificationKind, NotificationSound,
         ThemePreset,
     },
     theme::SYSTEM_UI,
@@ -349,6 +349,7 @@ impl Workspace {
         self.settings.appearance_mode = mode;
         let _ = self.settings.save();
         self.apply_theme(window, cx);
+        self.trigger_theme_wave();
         cx.notify();
     }
 
@@ -374,6 +375,7 @@ impl Workspace {
         }
         let _ = self.settings.save();
         self.apply_theme(window, cx);
+        self.trigger_theme_wave();
         cx.notify();
     }
 
@@ -390,6 +392,7 @@ impl Workspace {
         }
         let _ = self.settings.save();
         self.apply_theme(window, cx);
+        self.trigger_theme_wave();
         cx.notify();
     }
 
@@ -2162,6 +2165,76 @@ impl Workspace {
         }
     }
 
+    fn set_confetti(&mut self, confetti: Confetti, cx: &mut Context<Self>) {
+        self.settings.confetti = confetti;
+        let _ = self.settings.save();
+        if confetti != Confetti::Off {
+            self.throw_confetti(cx);
+        }
+        cx.notify();
+    }
+
+    fn confetti_picker(&self, cx: &mut Context<Self>) -> Div {
+        const CHOICES: [(Confetti, &str); 3] = [
+            (Confetti::Window, "Whole window"),
+            (Confetti::Button, "Push button"),
+            (Confetti::Off, "Off"),
+        ];
+        let colors = palette(cx);
+        let label = CHOICES
+            .iter()
+            .find(|(c, _)| *c == self.settings.confetti)
+            .map_or("", |(_, name)| name);
+        let dropdown = self.popover_trigger(
+            "pref-confetti",
+            picker(
+                colors,
+                "pref-confetti-button",
+                crate::theme::ui_font(),
+                label.into(),
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                CHOICES
+                    .iter()
+                    .map(|&(mode, name)| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(
+                            Item::new(name)
+                                .checked(s.settings.confetti == mode)
+                                .on_click(move |_, cx| {
+                                    let _ = weak.update(cx, |s, cx| s.set_confetti(mode, cx));
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+            cx,
+        );
+        row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                row()
+                    .id("pref-confetti-preview")
+                    .h(px(28.))
+                    .px(px(10.))
+                    .items_center()
+                    .rounded(px(colors.corner(6.)))
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .text_color(rgb(colors.muted))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .on_click(cx.listener(|s, _, _, cx| s.throw_confetti_preview(cx)))
+                    .child("Preview"),
+            )
+            .child(dropdown)
+    }
+
     fn set_tab_width(&mut self, width: usize, cx: &mut Context<Self>) {
         self.settings.tab_width = (width != syntax::DEFAULT_TAB_WIDTH).then_some(width);
         let _ = self.settings.save();
@@ -2862,6 +2935,13 @@ impl Workspace {
                 "Indent guides",
                 "Faint vertical lines at each indent level in open files and diffs.",
                 self.indent_guides_switch(cx).into_any_element(),
+            ),
+            row(
+                Editor,
+                "Git",
+                "Confetti on push",
+                "A celebration when a push lands: a shower across the whole window, or a burst from the push button.",
+                self.confetti_picker(cx).into_any_element(),
             ),
             row(
                 Chat,

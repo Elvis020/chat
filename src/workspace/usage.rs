@@ -253,6 +253,10 @@ impl Workspace {
     }
 
     pub(super) fn usage_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.usage_card(false, cx)
+    }
+
+    pub(super) fn usage_card(&self, embedded: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let colors = palette(cx);
         let antigravity = self.antigravity_snapshot();
         let is_antigravity = self.current_agent_is_antigravity();
@@ -399,10 +403,11 @@ impl Workspace {
                 .debug_selector(|| "usage-five-hour-clock".into())
                 // A divider, when the bar sits above.
                 .when(has_week, |s| s.border_t_1())
-                .border_color(rgb(colors.popover_border))
+                .border_color(rgb(if embedded { colors.row_border } else { colors.popover_border }))
                 .child(
                     div()
                         .relative()
+                        .when(embedded, |s| s.mx_auto())
                         .size(px(CLOCK))
                         .child(
                             canvas(|_, _, _| {}, move |b, _, window, _| {
@@ -441,29 +446,34 @@ impl Workspace {
                 )
             });
 
-        Some(
-            col()
-                .id("usage-popover")
-                .debug_selector(|| "usage-popover".into())
-                .occlude()
+        let card = col()
+            .id(if embedded { "monitor-usage-card" } else { "usage-popover" })
+            .debug_selector(move || {
+                if embedded { "monitor-usage-card".into() } else { "usage-popover".into() }
+            })
+            .text_size(px(crate::theme::scaled_ui(11.)))
+            .text_color(rgb(colors.text));
+        let card = if embedded {
+            card.w_full()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+        } else {
+            card.occlude()
                 .w(px(WIDTH))
                 .map(|s| colors.frosted(s, colors.popover_bg(), px(8.)))
                 .border_1()
                 .border_color(rgb(colors.popover_border))
                 .rounded(px(8.))
                 .shadow_lg()
-                .text_size(px(crate::theme::scaled_ui(11.)))
-                .text_color(rgb(colors.text))
                 .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                     if s.usage_open() {
                         s.dismissed = Some(("usage", Instant::now()));
                         s.close_usage(cx);
                     }
                 }))
-                .children(header)
-                .child(body)
-                .into_any_element(),
-        )
+        };
+        Some(card.children(header).child(body).into_any_element())
     }
 }
 

@@ -247,11 +247,12 @@ impl Workspace {
                 .border_1()
                 .border_color(rgb(colors.chrome))
                 .bg(rgb(if due { colors.red } else { colors.orange }));
-            if due && !crate::motion::reduced() {
-                dot.with_animation("mission-due", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)), |d, t| d.opacity(t))
-                    .into_any_element()
-            } else {
-                dot.into_any_element()
+            match (due && !crate::motion::reduced())
+                .then(|| self.pulse_beat())
+                .flatten()
+            {
+                Some(t) => dot.opacity(pulsating_between(0.35, 1.)(t)).into_any_element(),
+                None => dot.into_any_element(),
             }
         });
         let button = div()
