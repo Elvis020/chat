@@ -388,6 +388,10 @@ fn tab_toggles_work_mode_and_plan_blocks_edits(cx: &mut gpui::TestAppContext) {
             answers: answers(),
             chosen: None,
             tool: "edit-104".into(),
+            requested_at: None,
+            answered_at: None,
+            completed_at: None,
+            keep_inline: false,
         }));
         t.blocks.push(Block::Permission(crate::model::Permission {
             id: 105,
@@ -395,6 +399,10 @@ fn tab_toggles_work_mode_and_plan_blocks_edits(cx: &mut gpui::TestAppContext) {
             answers: answers(),
             chosen: None,
             tool: "read-105".into(),
+            requested_at: None,
+            answered_at: None,
+            completed_at: None,
+            keep_inline: false,
         }));
         s.allow_all_for_thread(cx);
     });

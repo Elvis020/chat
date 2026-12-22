@@ -1,5 +1,7 @@
 //! The window's state: which project and thread are showing, the open tabs and
 //! the panels around them. Views live in the submodules.
+mod about;
+pub use about::show_about;
 mod activity_cards;
 mod ask;
 mod chat;
@@ -7,6 +9,7 @@ mod commands;
 mod composer_keys;
 mod composer_motion;
 mod composer_view;
+mod confetti;
 mod context_meter;
 mod dashboard;
 mod dev_servers;
@@ -21,7 +24,9 @@ mod title_tabs;
 mod md;
 mod media;
 mod mentions;
+mod mermaid;
 mod missions;
+mod monitor_view;
 mod notifications;
 mod panes;
 mod particle_text;
@@ -99,6 +104,7 @@ actions!(
         MovePointDown,
         SelectComposerVisualUp,
         SelectComposerVisualDown,
+        ShowMonitor,
         ShowContext,
         ShowChanges,
         ShowFiles,
@@ -108,6 +114,7 @@ actions!(
         OpenTerminal,
         ToggleTerminal,
         OpenPreferences,
+        About,
         AddToChat,
         GoToDefinition,
         FindReferences,
@@ -199,8 +206,8 @@ pub enum TabKind {
     },
     /// A language server's log, by its name and root.
     ServerLog(String, PathBuf),
-    /// A project dev server's log, by its root folder.
-    DevServerLog(PathBuf),
+    /// A project dev server's log, by its root folder and optional script name.
+    DevServerLog(crate::dev_server::DevServerId),
     Prototype(PathBuf),
 }
 
@@ -220,6 +227,7 @@ impl Tab {
 /// The right panel's pages.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
+    Monitor,
     Context,
     Changes,
     Files,
@@ -228,7 +236,8 @@ pub enum Side {
     Companions,
 }
 impl Side {
-    pub const ALL: [Side; 6] = [
+    pub const ALL: [Side; 7] = [
+        Side::Monitor,
         Side::Context,
         Side::Changes,
         Side::Files,
@@ -238,6 +247,7 @@ impl Side {
     ];
     pub fn title(self) -> &'static str {
         match self {
+            Side::Monitor => "Monitor",
             Side::Context => "Context",
             Side::Changes => "Changes",
             Side::Files => "Files",
@@ -302,6 +312,16 @@ struct FileMention {
 struct ImageAttachment {
     path: PathBuf,
     label: String,
+}
+
+/// Active hold-to-approve gesture on a high-stakes permission card.
+#[derive(Clone, Debug)]
+pub(super) struct ApprovalHold {
+    pub permission_id: u64,
+    pub answer_id: String,
+    pub answer_name: String,
+    pub started_at: Instant,
+    pub duration: Duration,
 }
 
 /// A thread's live composer and its chip metadata. Keeping the input entity
@@ -388,6 +408,12 @@ pub struct Workspace {
     /// Whether the window has focus: a thread that finishes while it doesn't
     /// hasn't been seen, even if it's the one showing.
     window_active: bool,
+    /// Shared 30fps pulse clock so breathing dots pause when the window is inactive.
+    pulsing: Cell<bool>,
+    pulse_ticker: Option<Task<()>>,
+    pulse_epoch: Instant,
+    /// Confetti flying across the window after a push lands.
+    confetti: Option<confetti::Burst>,
     settings: Settings,
     projects: Vec<Project>,
     /// Folder projects hidden from the sidebar during this run. They stay in
@@ -423,6 +449,10 @@ pub struct Workspace {
     side_motion: Option<MotionAction>,
     threads_width: Pixels,
     side_width: Pixels,
+    /// Active drag-resize state for the left sidebar (`Some(start_x, start_width)`).
+    threads_drag: Option<(Pixels, Pixels)>,
+    /// Active drag-resize state for the right panel (`Some(start_x, start_width)`).
+    side_drag: Option<(Pixels, Pixels)>,
     /// Projects whose folder rows are expanded to show nested threads in the sidebar.
     expanded_projects: HashSet<u64>,
     /// Whether the sidebar's Pinned threads section is expanded.
@@ -621,6 +651,10 @@ pub struct Workspace {
     open_boards: HashSet<(usize, usize)>,
     /// Settled Ask cards expanded to show the full question & answer, by (thread, ask.id).
     open_asks: HashSet<(usize, u64)>,
+    /// Active hold-to-approve press on a high-stakes permission card.
+    approval_hold: Option<ApprovalHold>,
+    /// Timer task that confirms the active hold-to-approve press at 600 ms.
+    approval_hold_task: Option<Task<()>>,
     /// Handoff dividers opened to show what was sent, by (thread, block index).
     open_handoffs: HashSet<(usize, usize)>,
     /// The queued message being edited in place: its thread, its id, and the editor.
@@ -642,12 +676,16 @@ pub struct Workspace {
     pane_find: Option<find::PaneFindState>,
     dev_servers: crate::dev_server::DevServerManager,
     dev_detect_cache: RefCell<HashMap<PathBuf, Option<crate::dev_server::ProjectRunConfig>>>,
+    dev_extra_cache: RefCell<HashMap<PathBuf, Vec<crate::dev_server::ProjectRunConfig>>>,
     dev_servers_open: bool,
     dev_poll_running: bool,
-    dev_config_editing: Option<PathBuf>,
+    dev_config_editing: Option<crate::dev_server::DevServerId>,
+    dev_adding_script: bool,
+    dev_add_root: Option<PathBuf>,
+    dev_name_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
     dev_cmd_input: Entity<InputState>,
-    dev_log_scroll: HashMap<PathBuf, UniformListScrollHandle>,
+    dev_log_scroll: HashMap<crate::dev_server::DevServerId, UniformListScrollHandle>,
     /// Threads with a running agent, least recently shown first.
     live: Vec<usize>,
     /// Busy live threads whose project folders changed mid-turn and should
@@ -685,6 +723,12 @@ pub struct Workspace {
     stash_drop_armed: Option<usize>,
     /// The unused thread whose destructive sidebar action needs a second click.
     thread_delete_armed: Option<usize>,
+    /// True after a first click on Clear archived; a second click deletes them.
+    archived_clear_armed: bool,
+    /// Threads currently playing the Metal archive dissolve animation before committing.
+    archiving_threads: Vec<(usize, Instant)>,
+    /// Start time of the active Metal distortion wave transition on theme switches.
+    theme_wave: Option<Instant>,
     /// The repository the Changes page shows, when a project spans several folders.
     git_repo: Option<PathBuf>,
     /// Text selected in the transcript.
@@ -731,6 +775,8 @@ pub struct Workspace {
     ask_inputs: HashMap<(usize, u64, String), Entity<InputState>>,
     /// Why a set of questions couldn't be sent yet, by thread and question set.
     ask_errors: HashMap<(usize, u64), String>,
+    /// Current step page index for multi-question cards: `(thread_id, ask_id) -> page_idx`.
+    ask_page: HashMap<(usize, u64), usize>,
     /// The waiting question card takes keys through this.
     ask_focus: FocusHandle,
     /// Where the keys are in that card: thread, question set, question, choice.
@@ -785,6 +831,10 @@ pub struct Workspace {
     /// While a project is dragged in the sidebar: which one, and the gap it
     /// would drop into, counted as the index of the project below that gap.
     drop_slot: Option<(usize, usize)>,
+    /// While a thread is dragged in the sidebar: its scope (same project or
+    /// Pinned), dragged thread id, target row thread id, and whether the
+    /// insertion line sits below the target row.
+    thread_drop_slot: Option<sidebar::ThreadDropSlot>,
     /// The usage limits each agent (by index) last reported, by window. They
     /// belong to the account, so any of the agent's threads updates them.
     limits: HashMap<usize, HashMap<String, agent::RateLimit>>,
@@ -798,6 +848,13 @@ pub struct Workspace {
     mission_ui: missions::MissionUi,
     /// Phones paired to reach this Mac, and the ones connected.
     remote: remote::RemoteState,
+    /// Live system and agent process telemetry snapshot for the Monitor sidebar tab.
+    monitor: crate::monitor::MonitorSnapshot,
+    monitor_sort: crate::monitor::MonitorSort,
+    monitor_view_mode: crate::monitor::MonitorViewMode,
+    monitor_selected: Option<u32>,
+    monitor_expanded: HashSet<u32>,
+    _monitor_task: Option<Task<()>>,
     _quit: Option<Subscription>,
 }
 
@@ -888,6 +945,11 @@ impl Workspace {
             .detach();
         }
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        let dev_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. dev:both")
+                .validate(|v, _| !v.contains(['\r', '\n']))
+        });
         let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("none"));
         let dev_cmd_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -953,11 +1015,31 @@ impl Workspace {
             })
             .max()
             .unwrap_or(0);
-        let initial_project = projects.len().min(2) - 1;
+        let restored_active = settings.last_active_thread.and_then(|stored_id| {
+            projects.iter().enumerate().find_map(|(pi, p)| {
+                p.threads
+                    .iter()
+                    .position(|t| t.stored == Some(stored_id))
+                    .map(|ti| (pi, ti))
+            })
+        });
+        let initial_project = restored_active
+            .map(|(pi, _)| pi)
+            .or_else(|| {
+                settings.last_active_project.as_deref().and_then(|key| {
+                    projects
+                        .iter()
+                        .position(|p| Self::project_order_key(p) == key)
+                })
+            })
+            .unwrap_or_else(|| projects.len().min(2) - 1);
+        let initial_thread = restored_active.map(|(_, ti)| ti);
+        let initial_pinned_open = restored_active
+            .is_some_and(|(pi, ti)| projects[pi].threads[ti].is_pinned());
         let initial_project_id = projects[initial_project].id;
         let mut workspace = Self {
             focus: cx.focus_handle(),
-            // Open on the first real project when there is one.
+            // Reopen the last active project/thread, or fall back to the first real project.
             project: initial_project,
             settings,
             projects,
@@ -972,7 +1054,7 @@ impl Workspace {
             next_login_terminal: 0,
             split_tab: None,
             center_split_panels: cx.new(|_| ResizableState::default()),
-            side: Side::Context,
+            side: Side::Monitor,
             threads_open: true,
             threads_exiting: false,
             threads_exit_generation: 0,
@@ -983,8 +1065,10 @@ impl Workspace {
             side_motion: None,
             threads_width: px(268.),
             side_width: px(300.),
+            threads_drag: None,
+            side_drag: None,
             expanded_projects: HashSet::from([initial_project_id]),
-            pinned_open: false,
+            pinned_open: initial_pinned_open,
             sidebar_filter: sidebar::SidebarThreadFilter::All,
             projects_open: true,
             projects_motion: None,
@@ -1071,9 +1155,13 @@ impl Workspace {
             pane_find: None,
             dev_servers: crate::dev_server::DevServerManager::default(),
             dev_detect_cache: RefCell::new(HashMap::new()),
+            dev_extra_cache: RefCell::new(HashMap::new()),
             dev_servers_open: false,
             dev_poll_running: false,
             dev_config_editing: None,
+            dev_adding_script: false,
+            dev_add_root: None,
+            dev_name_input,
             dev_port_input,
             dev_cmd_input,
             dev_log_scroll: HashMap::new(),
@@ -1119,6 +1207,8 @@ impl Workspace {
             open_summaries: HashSet::new(),
             open_boards: HashSet::new(),
             open_asks: HashSet::new(),
+            approval_hold: None,
+            approval_hold_task: None,
             open_handoffs: HashSet::new(),
             queue_edit: None,
             summary_detail_motion: HashMap::new(),
@@ -1142,6 +1232,9 @@ impl Workspace {
             git_running: None,
             stash_drop_armed: None,
             thread_delete_armed: None,
+            archived_clear_armed: false,
+            archiving_threads: Vec::new(),
+            theme_wave: None,
             git_repo: None,
             selection: Rc::default(),
             line_selection: None,
@@ -1167,6 +1260,7 @@ impl Workspace {
             emoji_input,
             ask_inputs: HashMap::new(),
             ask_errors: HashMap::new(),
+            ask_page: HashMap::new(),
             ask_focus: cx.focus_handle(),
             ask_cursor: None,
             focus_ask: false,
@@ -1195,16 +1289,27 @@ impl Workspace {
             mention_dismissed: false,
             sideways: Rc::default(),
             drop_slot: None,
+            thread_drop_slot: None,
             limits: HashMap::new(),
             agent_auth: Vec::new(),
             commit_height_unsaved: false,
             window_active: window.is_window_active(),
+            pulsing: Cell::new(false),
+            pulse_ticker: None,
+            pulse_epoch: Instant::now(),
+            confetti: None,
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
             mission_ui: missions::MissionUi::new(cx),
             toasts: Vec::new(),
             next_toast_seq: 0,
             remote: remote::RemoteState::new(),
+            monitor: crate::monitor::MonitorSnapshot::default(),
+            monitor_sort: crate::monitor::MonitorSort::Cpu,
+            monitor_view_mode: crate::monitor::MonitorViewMode::Agents,
+            monitor_selected: None,
+            monitor_expanded: HashSet::new(),
+            _monitor_task: None,
             store,
             _quit: None,
         };
@@ -1233,11 +1338,17 @@ impl Workspace {
         })
         .detach();
         workspace.refresh_sidebar_stats(cx);
+        #[cfg(not(test))]
+        workspace.start_monitor_loop(cx);
+        if workspace.archive_limit_reached_threads() {
+            workspace.save_soon(cx);
+        }
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, _| {
             s.kill_all_running_shells();
             s.dev_servers.stop_all();
             s.save_now();
+            s.persist_active_thread();
             s.lsp_shutdown();
             async {}
         }));
@@ -1263,8 +1374,10 @@ impl Workspace {
         );
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(window, cx);
-        // Reopen where things were left: the project's latest thread.
-        if workspace.current_project().threads.is_empty() {
+        // Reopen where things were left: the last active thread, or the project's first listed thread.
+        if let Some(ti) = initial_thread.filter(|&ti| ti < workspace.current_project().threads.len()) {
+            workspace.select_thread(ti, cx);
+        } else if workspace.current_project().threads.is_empty() {
             workspace.start_thread(cx);
         } else {
             let first = workspace.first_listed();
@@ -1285,13 +1398,46 @@ impl Workspace {
             // Coming back to the window is seeing the thread on show.
             if s.window_active {
                 s.reconcile_visible_thread_seen(cx);
-                cx.notify();
             }
+            cx.notify();
         })
         .detach();
         workspace.observe_composer(cx);
         workspace.composer.update(cx, |s, cx| s.focus(window, cx));
         workspace
+    }
+
+    pub(super) fn pulse_phase(&self, period: Duration) -> Option<f32> {
+        if !self.window_active {
+            return None;
+        }
+        self.pulsing.set(true);
+        let beat = period.as_secs_f32();
+        Some(self.pulse_epoch.elapsed().as_secs_f32() % beat / beat)
+    }
+
+    pub(super) fn pulse_beat(&self) -> Option<f32> {
+        self.pulse_phase(Duration::from_millis(1600))
+    }
+
+    fn tick_pulses(&mut self, cx: &mut Context<Self>) {
+        if !self.pulsing.get() {
+            self.pulse_ticker = None;
+            return;
+        }
+        if self.pulse_ticker.is_some() {
+            return;
+        }
+        self.pulse_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn current_project(&self) -> &Project {
@@ -1643,6 +1789,70 @@ impl Workspace {
             .count()
     }
 
+    pub(super) fn thread_reached_context_limit(&self, thread: &Thread) -> bool {
+        let token_cap = self.settings.effective_auto_handoff_tokens();
+        thread
+            .context_handoff_limit(token_cap)
+            .is_some_and(|(used, _, limit)| used >= limit)
+            || thread.usage.is_some_and(|(used, window)| window > 0 && used >= window)
+    }
+
+    /// Surface a newly unpinned thread at the top of its project folder and
+    /// expand that folder so the thread stays immediately visible.
+    fn move_unpinned_thread_to_top(&mut self, proj_idx: usize, thread_idx: usize) {
+        let Some(project) = self.projects.get(proj_idx) else {
+            return;
+        };
+        if thread_idx >= project.threads.len() {
+            return;
+        }
+        let project_id = project.id;
+        let now_ms = crate::model::now_ms();
+        let manual = self.has_manual_thread_order(proj_idx);
+
+        let active_id = (self.project == proj_idx)
+            .then(|| self.projects[proj_idx].threads.get(self.thread).map(|t| t.id))
+            .flatten();
+        let renaming_id = self
+            .renaming_thread
+            .filter(|(p, _)| *p == proj_idx)
+            .and_then(|(_, ti)| self.projects[proj_idx].threads.get(ti).map(|t| t.id));
+
+        if let Some(thread) = self
+            .projects
+            .get_mut(proj_idx)
+            .and_then(|p| p.threads.get_mut(thread_idx))
+        {
+            thread.mark_active(now_ms);
+        }
+
+        if manual && thread_idx > 0 {
+            let moved = self.projects[proj_idx].threads.remove(thread_idx);
+            self.projects[proj_idx].threads.insert(0, moved);
+            if let Some(active_id) = active_id
+                && let Some(new_idx) = self.projects[proj_idx]
+                    .threads
+                    .iter()
+                    .position(|t| t.id == active_id)
+            {
+                self.thread = new_idx;
+            }
+            if let Some(renaming_id) = renaming_id
+                && let Some(new_idx) = self.projects[proj_idx]
+                    .threads
+                    .iter()
+                    .position(|t| t.id == renaming_id)
+            {
+                self.renaming_thread = Some((proj_idx, new_idx));
+            }
+        }
+
+        self.projects_closing = None;
+        self.projects_open = true;
+        self.closing_projects.remove(&project_id);
+        self.expanded_projects.insert(project_id);
+    }
+
     pub(super) fn toggle_pin_thread(&mut self, proj_idx: usize, thread_idx: usize, cx: &mut Context<Self>) {
         let already_pinned = self
             .projects
@@ -1652,13 +1862,87 @@ impl Workspace {
         if !already_pinned && self.pinned_thread_count() >= 5 {
             return;
         }
+        let blocked = self
+            .projects
+            .get(proj_idx)
+            .and_then(|p| p.threads.get(thread_idx))
+            .is_some_and(|t| t.is_archived() || self.thread_reached_context_limit(t));
         let Some(thread) = self.projects.get_mut(proj_idx).and_then(|p| p.threads.get_mut(thread_idx)) else {
             return;
         };
         if thread.pinned_at.is_some() {
             thread.pinned_at = None;
+            self.move_unpinned_thread_to_top(proj_idx, thread_idx);
+        } else if blocked {
+            return;
         } else {
-            thread.pinned_at = Some(crate::model::now_ms());
+            let next_pinned_at = self.next_pinned_timestamp();
+            if let Some(thread) = self.projects.get_mut(proj_idx).and_then(|p| p.threads.get_mut(thread_idx)) {
+                thread.pinned_at = Some(next_pinned_at);
+            }
+            self.pinned_open = true;
+        }
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    fn next_pinned_timestamp(&self) -> i64 {
+        let max_existing = self
+            .projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .filter_map(|t| t.pinned_at)
+            .max()
+            .unwrap_or(0);
+        crate::model::now_ms().max(max_existing.saturating_add(1))
+    }
+
+    pub(super) fn replace_pin_thread(
+        &mut self,
+        unpin_proj: usize,
+        unpin_thread: usize,
+        pin_proj: usize,
+        pin_thread: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let blocked = self
+            .projects
+            .get(pin_proj)
+            .and_then(|p| p.threads.get(pin_thread))
+            .is_none_or(|t| t.is_archived() || self.thread_reached_context_limit(t));
+        if blocked {
+            return;
+        }
+        let pin_thread_id = self
+            .projects
+            .get(pin_proj)
+            .and_then(|p| p.threads.get(pin_thread))
+            .map(|t| t.id);
+        if let Some(old) = self
+            .projects
+            .get_mut(unpin_proj)
+            .and_then(|p| p.threads.get_mut(unpin_thread))
+        {
+            old.pinned_at = None;
+        }
+        self.move_unpinned_thread_to_top(unpin_proj, unpin_thread);
+        let resolved_pin_idx = if unpin_proj == pin_proj {
+            pin_thread_id.and_then(|id| {
+                self.projects
+                    .get(pin_proj)
+                    .and_then(|p| p.threads.iter().position(|t| t.id == id))
+            })
+        } else {
+            Some(pin_thread)
+        };
+        let next_pinned_at = self.next_pinned_timestamp();
+        if let Some(pi) = resolved_pin_idx
+            && let Some(new) = self
+                .projects
+                .get_mut(pin_proj)
+                .and_then(|p| p.threads.get_mut(pi))
+        {
+            new.pinned_at = Some(next_pinned_at);
             self.pinned_open = true;
         }
         self.save_soon(cx);
@@ -1827,6 +2111,7 @@ impl Workspace {
                 self.live.push(id);
             }
         }
+        self.persist_active_thread();
         cx.notify();
     }
     /// Put a fresh thread at the top of the current project and connect its agent,
@@ -1969,10 +2254,42 @@ impl Workspace {
         } else {
             format!("{} tokens", fmt(used))
         };
-        thread.pinned_at = None;
+        thread.archive(crate::model::now_ms());
         thread.blocks.push(Block::Notice(format!(
             "Context limit reached ({detail}). Handed off to a fresh thread."
         )));
+    }
+
+    fn auto_pin_active_thread(&mut self, id: usize) {
+        if self.pinned_thread_count() >= 5 {
+            return;
+        }
+        let Some((proj_idx, thread_idx)) = self.projects.iter().enumerate().find_map(|(p, project)| {
+            project.threads.iter().position(|t| t.id == id).map(|i| (p, i))
+        }) else {
+            return;
+        };
+        let eligible = self
+            .projects
+            .get(proj_idx)
+            .and_then(|p| p.threads.get(thread_idx))
+            .is_some_and(|t| {
+                t.pinned_at.is_none()
+                    && !t.is_archived()
+                    && !self.thread_reached_context_limit(t)
+            });
+        if !eligible {
+            return;
+        }
+        let next_pinned_at = self.next_pinned_timestamp();
+        if let Some(thread) = self
+            .projects
+            .get_mut(proj_idx)
+            .and_then(|p| p.threads.get_mut(thread_idx))
+        {
+            thread.pinned_at = Some(next_pinned_at);
+            self.pinned_open = true;
+        }
     }
 
     fn maybe_auto_handoff(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -1980,48 +2297,106 @@ impl Workspace {
             return;
         }
         let token_cap = self.settings.effective_auto_handoff_tokens();
-        let Some((digest, used, window, agent, disabled_skills, picks)) =
-            self.current_thread().and_then(|thread| {
-                if thread.id != id
-                    || thread.state != ThreadState::Done
-                    || !thread.queued.is_empty()
-                    || thread.blocks.is_empty()
-                    || thread.unloaded
-                    || !thread.can_hand_off()
-                {
-                    return None;
-                }
-                let (used, window, limit) = thread.context_handoff_limit(token_cap)?;
-                (used >= limit).then(|| {
-                    (
+        let Some((project, index)) = self.projects.iter().enumerate().find_map(|(p, project)| {
+            project.threads.iter().position(|t| t.id == id).map(|i| (p, i))
+        }) else {
+            return;
+        };
+        let Some((digest, used, window, agent, disabled_skills, picks, ongoing, had_queued)) =
+            self.projects
+                .get(project)
+                .and_then(|p| p.threads.get(index))
+                .and_then(|thread| {
+                    if thread.switch.is_some()
+                        || !matches!(thread.state, ThreadState::Done | ThreadState::Failed)
+                        || thread.blocks.is_empty()
+                        || thread.unloaded
+                        || !thread.can_hand_off()
+                    {
+                        return None;
+                    }
+                    let (used, window, limit) = thread.context_handoff_limit(token_cap)?;
+                    if used < limit {
+                        return None;
+                    }
+                    let had_queued = !thread.queued.is_empty();
+                    let has_open_plan = thread
+                        .plan
+                        .iter()
+                        .any(|(step, _)| *step != crate::agent::Step::Done);
+                    let ongoing = had_queued || has_open_plan || thread.state == ThreadState::Failed;
+                    Some((
                         self.build_handoff_digest(thread),
                         used,
                         window,
                         thread.agent,
                         thread.disabled_skills.clone(),
                         thread.current_picks(),
-                    )
+                        ongoing,
+                        had_queued,
+                    ))
                 })
-            })
         else {
             return;
         };
-        if let Some(thread) = self.current_thread_mut() {
-            Self::record_context_limit_notice(thread, used, window);
-        }
+        let was_current = self.project == project && self.thread == index;
+        let mut queued = {
+            let source = &mut self.projects[project].threads[index];
+            Self::record_context_limit_notice(source, used, window);
+            source.archive(crate::model::now_ms());
+            std::mem::take(&mut source.queued)
+        };
         let fresh_index = self.prepare_fresh_thread(
-            self.project,
+            project,
             agent,
             disabled_skills,
             Some(picks),
-            true,
+            was_current,
             cx,
         );
-        self.select_thread(fresh_index, cx);
-        self.focus_draft = true;
-        if let Some(fresh_id) = self.current_thread().map(|t| t.id) {
-            self.pending_handoff_seed = Some((fresh_id, digest));
+        let fresh_id = self.projects[project].threads[fresh_index].id;
+        if was_current {
+            self.select_thread(fresh_index, cx);
+            self.focus_draft = true;
         }
+        if ongoing {
+            if let Some(first) = queued.front_mut() {
+                first.prepend_handoff(&digest);
+                let title = first.shown.lines().next().unwrap_or_default().to_string();
+                let fresh = &mut self.projects[project].threads[fresh_index];
+                if !title.is_empty() {
+                    fresh.title = title.into();
+                }
+                fresh.queued = queued;
+                fresh.notice("Continued ongoing task automatically from previous thread.");
+                fresh.submit_queued();
+            } else {
+                let fresh = &mut self.projects[project].threads[fresh_index];
+                fresh.notice("Continued ongoing task automatically from previous thread.");
+                fresh.submit(
+                    "Continue from previous thread",
+                    format!(
+                        "{digest}\n\nNext task:\nContinue the ongoing task from where the previous thread reached its context limit."
+                    ),
+                    false,
+                );
+            }
+            if self.projects[project].threads[fresh_index].session.is_none() {
+                self.connect(project, fresh_index, cx);
+            }
+            self.auto_pin_active_thread(fresh_id);
+        } else {
+            let fresh = &mut self.projects[project].threads[fresh_index];
+            fresh.pending_fork_context = Some(digest);
+            fresh.notice(
+                "Task finished in the previous thread (context limit reached). Ready for your next message.",
+            );
+            if had_queued {
+                fresh.queued = queued;
+            }
+        }
+        self.save_soon(cx);
+        cx.notify();
     }
 
     /// Start a fresh thread seeded with a compact digest of the current thread
@@ -2154,6 +2529,7 @@ impl Workspace {
             fresh.queued = queued;
             fresh.submit_queued();
         } else {
+            self.projects[project].threads[fresh_index].pending_fork_context = Some(brief.clone());
             self.pending_handoff_seed = Some((fresh_id, brief));
         }
 
@@ -2258,10 +2634,8 @@ impl Workspace {
         .detach();
     }
 
-    fn can_delete_unused_thread(&self, id: usize, cx: &App) -> bool {
-        let Some(thread) = self.current_project().threads.iter().find(|thread| thread.id == id) else {
-            return false;
-        };
+    pub(super) fn can_delete_unused_thread_ref(&self, thread: &Thread, cx: &App) -> bool {
+        let id = thread.id;
         thread.is_blank()
             && !thread.is_active()
             && thread.queued.is_empty()
@@ -2273,20 +2647,30 @@ impl Workspace {
                 || (self.composer.read(cx).value().trim().is_empty() && self.composer_images.is_empty()))
     }
 
-    fn delete_unused_thread(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_delete_unused_thread(id, cx) {
-            self.thread_delete_armed = None;
-            cx.notify();
+    fn can_delete_unused_thread(&self, id: usize, cx: &App) -> bool {
+        let Some(thread) = self.current_project().threads.iter().find(|thread| thread.id == id) else {
+            return false;
+        };
+        self.can_delete_unused_thread_ref(thread, cx)
+    }
+
+    fn remove_thread_state(
+        &mut self,
+        proj_idx: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .projects
+            .get(proj_idx)
+            .and_then(|p| p.threads.iter().position(|thread| thread.id == id))
+        else {
             return;
-        }
-        if self.thread_delete_armed != Some(id) {
-            self.thread_delete_armed = Some(id);
-            cx.notify();
-            return;
-        }
-        let Some(index) = self.current_project().threads.iter().position(|thread| thread.id == id) else { return };
-        let selected = self.current_thread().map(|thread| thread.id);
-        self.projects[self.project].threads.remove(index);
+        };
+        let active_project = self.project == proj_idx;
+        let selected = active_project.then(|| self.current_thread().map(|thread| thread.id)).flatten();
+        self.projects[proj_idx].threads.remove(index);
         self.drafts.remove(&id);
         self.live.retain(|live| *live != id);
         self.kill_thread_shells(id);
@@ -2328,22 +2712,165 @@ impl Workspace {
             self.pending_draft_owner = None;
             self.restore_draft = false;
         }
-        self.thread_delete_armed = None;
         self.clear_thread_attention(id);
-        if self.projects[self.project].threads.is_empty() {
-            self.thread = 0;
-            self.draft_owner = None;
-            self.pending_draft_owner = None;
-            // The removed composer can retain native focus until the next
-            // frame. Put it back on the workspace so Cmd-N reaches us.
-            self.focus.focus(window);
-        } else if selected == Some(id) {
-            self.select_thread(index.min(self.projects[self.project].threads.len() - 1), cx);
-        } else if let Some(selected) = selected
-            && let Some(index) = self.projects[self.project].threads.iter().position(|thread| thread.id == selected)
-        {
-            self.thread = index;
+        if active_project {
+            if self.projects[self.project].threads.is_empty() {
+                self.thread = 0;
+                self.draft_owner = None;
+                self.pending_draft_owner = None;
+                // The removed composer can retain native focus until the next
+                // frame. Put it back on the workspace so Cmd-N reaches us.
+                self.focus.focus(window);
+            } else if selected == Some(id) {
+                self.select_thread(index.min(self.projects[self.project].threads.len() - 1), cx);
+            } else if let Some(selected) = selected
+                && let Some(new_idx) = self.projects[self.project].threads.iter().position(|thread| thread.id == selected)
+            {
+                self.thread = new_idx;
+            }
         }
+    }
+
+    fn delete_unused_thread(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_delete_unused_thread(id, cx) {
+            self.thread_delete_armed = None;
+            cx.notify();
+            return;
+        }
+        if self.thread_delete_armed != Some(id) {
+            self.thread_delete_armed = Some(id);
+            cx.notify();
+            return;
+        }
+        self.remove_thread_state(self.project, id, window, cx);
+        self.thread_delete_armed = None;
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub(super) fn archive_limit_reached_threads(&mut self) -> bool {
+        let token_cap = self.settings.effective_auto_handoff_tokens();
+        let now = crate::model::now_ms();
+        let mut changed = false;
+        for project in &mut self.projects {
+            for thread in &mut project.threads {
+                let over_limit = thread
+                    .context_handoff_limit(token_cap)
+                    .is_some_and(|(used, _, limit)| used >= limit)
+                    || thread.usage.is_some_and(|(used, window)| window > 0 && used >= window);
+                if over_limit && (!thread.is_archived() || thread.is_pinned()) {
+                    thread.archive(now);
+                    changed = true;
+                }
+            }
+        }
+        if changed
+            && self.current_thread().is_some_and(|t| t.is_archived())
+            && let Some(idx) = self.projects[self.project].threads.iter().position(|t| !t.is_archived())
+        {
+            self.thread = idx;
+        }
+        changed
+    }
+
+    pub(super) fn trigger_theme_wave(&mut self) {
+        if !crate::motion::reduced() && !cfg!(test) {
+            self.theme_wave = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn toggle_archive_thread(&mut self, proj_idx: usize, thread_idx: usize, cx: &mut Context<Self>) {
+        let Some(thread) = self.projects.get_mut(proj_idx).and_then(|p| p.threads.get_mut(thread_idx)) else {
+            return;
+        };
+        if thread.is_archived() {
+            thread.archived_at = None;
+            self.archived_clear_armed = false;
+            self.save_soon(cx);
+            cx.notify();
+            return;
+        }
+        let thread_id = thread.id;
+        if crate::motion::reduced() || cfg!(test) {
+            thread.archive(crate::model::now_ms());
+            self.archived_clear_armed = false;
+            self.save_soon(cx);
+            cx.notify();
+            return;
+        }
+        if self.archiving_threads.iter().any(|(id, _)| *id == thread_id) {
+            return;
+        }
+        self.archiving_threads.push((thread_id, Instant::now()));
+        self.archived_clear_armed = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(330)).await;
+            let _ = this.update(cx, |s, cx| {
+                s.archiving_threads.retain(|(id, _)| *id != thread_id);
+                if let Some(t) = s
+                    .projects
+                    .get_mut(proj_idx)
+                    .and_then(|p| p.threads.iter_mut().find(|t| t.id == thread_id))
+                {
+                    if !t.is_archived() {
+                        t.archive(crate::model::now_ms());
+                    }
+                }
+                s.save_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn delete_archived_thread(
+        &mut self,
+        proj_idx: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_archived = self
+            .projects
+            .get(proj_idx)
+            .and_then(|p| p.threads.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.is_archived());
+        if !is_archived {
+            return;
+        }
+        self.remove_thread_state(proj_idx, id, window, cx);
+        self.archived_clear_armed = false;
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_archived_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<(usize, usize)> = self
+            .projects
+            .iter()
+            .enumerate()
+            .flat_map(|(pi, p)| {
+                p.threads
+                    .iter()
+                    .filter(|t| t.is_archived())
+                    .map(move |t| (pi, t.id))
+            })
+            .collect();
+        if targets.is_empty() {
+            self.archived_clear_armed = false;
+            cx.notify();
+            return;
+        }
+        if !self.archived_clear_armed {
+            self.archived_clear_armed = true;
+            cx.notify();
+            return;
+        }
+        for (pi, id) in targets {
+            self.remove_thread_state(pi, id, window, cx);
+        }
+        self.archived_clear_armed = false;
         self.save_soon(cx);
         cx.notify();
     }
@@ -2395,6 +2922,7 @@ impl Workspace {
                         name: None,
                         folders: Vec::new(),
                         emoji: None,
+                        icon: None,
                     });
                 let mut project = Project::open(entry);
                 // A folder added after a restart reloads its history from the
@@ -2796,6 +3324,168 @@ impl Workspace {
         self.save_projects_logged();
         cx.notify();
     }
+
+    fn project_order_key(project: &Project) -> String {
+        project
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn persist_active_thread(&mut self) {
+        let project_key = Some(Self::project_order_key(self.current_project()));
+        let stored_thread = self.current_thread().and_then(|t| t.stored);
+        if self.settings.last_active_project != project_key
+            || self.settings.last_active_thread != stored_thread
+        {
+            self.settings.last_active_project = project_key;
+            self.settings.last_active_thread = stored_thread;
+            let _ = self.settings.save();
+        }
+    }
+
+    pub(super) fn has_manual_thread_order(&self, proj_idx: usize) -> bool {
+        self.projects
+            .get(proj_idx)
+            .is_some_and(|p| self.settings.manual_thread_order_projects.contains(&Self::project_order_key(p)))
+    }
+
+    pub(super) fn ordered_thread_indices(
+        &self,
+        proj_idx: usize,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Vec<usize> {
+        let Some(project) = self.projects.get(proj_idx) else {
+            return Vec::new();
+        };
+        if self.has_manual_thread_order(proj_idx) {
+            (0..project.threads.len()).collect()
+        } else {
+            sidebar::thread_order(&project.threads, self.settings.thread_sort, now)
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect()
+        }
+    }
+
+    /// Reorder a thread within its own project folder (never across folders).
+    pub(super) fn reorder_project_thread(
+        &mut self,
+        project_id: u64,
+        dragged_id: usize,
+        target_id: usize,
+        below: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(proj_idx) = self.projects.iter().position(|p| p.id == project_id) else {
+            return;
+        };
+        let active_id = (self.project == proj_idx)
+            .then(|| self.projects[proj_idx].threads.get(self.thread).map(|t| t.id))
+            .flatten();
+        let renaming_id = self
+            .renaming_thread
+            .filter(|(p, _)| *p == proj_idx)
+            .and_then(|(_, ti)| self.projects[proj_idx].threads.get(ti).map(|t| t.id));
+
+        if !self.has_manual_thread_order(proj_idx) {
+            let order = self.ordered_thread_indices(proj_idx, chrono::Local::now());
+            let mut old: Vec<Option<Thread>> = self.projects[proj_idx]
+                .threads
+                .drain(..)
+                .map(Some)
+                .collect();
+            self.projects[proj_idx].threads = order
+                .into_iter()
+                .filter_map(|i| old.get_mut(i).and_then(Option::take))
+                .collect();
+            let key = Self::project_order_key(&self.projects[proj_idx]);
+            self.settings.manual_thread_order_projects.insert(key);
+        }
+
+        let threads = &mut self.projects[proj_idx].threads;
+        let Some(from_idx) = threads.iter().position(|t| t.id == dragged_id) else {
+            return;
+        };
+        let Some(target_idx) = threads.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+        let insert_at = if below { target_idx + 1 } else { target_idx };
+        let to_idx = if insert_at > from_idx { insert_at - 1 } else { insert_at };
+        if to_idx == from_idx {
+            return;
+        }
+        let moved = threads.remove(from_idx);
+        threads.insert(to_idx, moved);
+
+        if let Some(active_id) = active_id
+            && let Some(new_idx) = self.projects[proj_idx].threads.iter().position(|t| t.id == active_id)
+        {
+            self.thread = new_idx;
+        }
+        if let Some(renaming_id) = renaming_id
+            && let Some(new_idx) = self.projects[proj_idx].threads.iter().position(|t| t.id == renaming_id)
+        {
+            self.renaming_thread = Some((proj_idx, new_idx));
+        }
+
+        let _ = self.settings.save();
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// Reorder a thread within the Pinned section.
+    pub(super) fn reorder_pinned_thread(
+        &mut self,
+        dragged_id: usize,
+        target_id: usize,
+        below: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged_id == target_id {
+            return;
+        }
+        let mut pinned: Vec<(i64, usize, usize, usize)> = Vec::new();
+        for (pi, p) in self.projects.iter().enumerate() {
+            for (ti, t) in p.threads.iter().enumerate() {
+                if !t.is_archived()
+                    && let Some(pinned_at) = t.pinned_at
+                {
+                    pinned.push((pinned_at, pi, ti, t.id));
+                }
+            }
+        }
+        pinned.sort_by(|a, b| b.0.cmp(&a.0));
+        let Some(from_idx) = pinned.iter().position(|(_, _, _, id)| *id == dragged_id) else {
+            return;
+        };
+        let Some(target_idx) = pinned.iter().position(|(_, _, _, id)| *id == target_id) else {
+            return;
+        };
+        let insert_at = if below { target_idx + 1 } else { target_idx };
+        let to_idx = if insert_at > from_idx { insert_at - 1 } else { insert_at };
+        if to_idx == from_idx {
+            return;
+        }
+        let moved = pinned.remove(from_idx);
+        pinned.insert(to_idx, moved);
+
+        let base = pinned
+            .iter()
+            .map(|(ts, ..)| *ts)
+            .max()
+            .unwrap_or(0)
+            .max(crate::model::now_ms());
+        for (idx, (_, pi, ti, _)) in pinned.into_iter().enumerate() {
+            self.projects[pi].threads[ti].pinned_at = Some(base - idx as i64);
+        }
+        self.save_soon(cx);
+        cx.notify();
+    }
     /// Show the rename field over the project, at `position`.
     fn start_rename(&mut self, project: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.projects.get(project).filter(|p| p.path.is_some()).map(|p| p.name.clone()) else {
@@ -3000,16 +3690,22 @@ impl Workspace {
         );
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
-            const COALESCE_WINDOW: Duration = Duration::from_millis(16);
+            const COALESCE_WINDOW: Duration = Duration::from_millis(33);
             let mut pending: Option<Event> = None;
+            let mut flush_at: Option<std::time::Instant> = None;
 
             loop {
-                let next = if pending.is_some() {
-                    let timer = std::pin::pin!(cx.background_executor().timer(COALESCE_WINDOW));
-                    let recv = std::pin::pin!(events.next());
-                    match futures::future::select(recv, timer).await {
-                        futures::future::Either::Left((ev, _)) => Some(ev),
-                        futures::future::Either::Right(_) => None,
+                let next = if let Some(deadline) = flush_at.filter(|_| pending.is_some()) {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        None
+                    } else {
+                        let timer = std::pin::pin!(cx.background_executor().timer(remaining));
+                        let recv = std::pin::pin!(events.next());
+                        match futures::future::select(recv, timer).await {
+                            futures::future::Either::Left((ev, _)) => Some(ev),
+                            futures::future::Either::Right(_) => None,
+                        }
                     }
                 } else {
                     Some(events.next().await)
@@ -3017,6 +3713,7 @@ impl Workspace {
 
                 match next {
                     None => {
+                        flush_at = None;
                         if let Some(ev) = pending.take()
                             && this.update(cx, |s, cx| s.on_event(id, generation, ev, cx)).is_err()
                         {
@@ -3037,8 +3734,10 @@ impl Workspace {
                                 (Some(Event::Thought(buf)), Event::Thought(more)) => buf.push_str(&more),
                                 (None, ev @ (Event::Text(_) | Event::Thought(_))) => {
                                     pending = Some(ev);
+                                    flush_at = Some(std::time::Instant::now() + COALESCE_WINDOW);
                                 }
                                 (_, ev) => {
+                                    flush_at = None;
                                     if let Some(flushed) = pending.take()
                                         && this
                                             .update(cx, |s, cx| s.on_event(id, generation, flushed, cx))
@@ -3048,6 +3747,7 @@ impl Workspace {
                                     }
                                     if matches!(ev, Event::Text(_) | Event::Thought(_)) {
                                         pending = Some(ev);
+                                        flush_at = Some(std::time::Instant::now() + COALESCE_WINDOW);
                                     } else if this
                                         .update(cx, |s, cx| s.on_event(id, generation, ev, cx))
                                         .is_err()
@@ -3232,18 +3932,22 @@ impl Workspace {
             }) else {
                 return;
             };
-            cx.background_executor()
+            let wrote_audits = plan.has_audits();
+            let updated_summary = cx
+                .background_executor()
                 .spawn(async move {
                     if let Err(e) = store::write(&writer, &plan) {
                         eprintln!("chat: couldn't save threads: {e}");
+                        return None;
                     }
+                    wrote_audits.then(|| store::audit_summary_on(&writer))
                 })
                 .await;
-            let _ = this.update(cx, |s, _| {
-                if let Some(store) = &s.store {
-                    s.audit_history = store.audit_summary();
-                }
-            });
+            if let Some(summary) = updated_summary {
+                let _ = this.update(cx, |s, _| {
+                    s.audit_history = summary;
+                });
+            }
         })
         .detach();
     }
@@ -3257,19 +3961,21 @@ impl Workspace {
             let inst = self.instructions.entry(root.clone()).or_insert_with(|| instruction_files(root.as_deref()));
             let skills = self.skills.entry(root.clone()).or_insert_with(|| discover_skills(root.as_deref()));
             for t in &mut project.threads {
-                if t.unloaded || t.is_blank() {
+                if t.unloaded || t.is_blank() || t.state.busy() || !t.audit_dirty {
                     continue;
                 }
                 if t.usage.is_some() || !t.turn_history.is_empty() || !t.blocks.is_empty() {
                     let agent_name = self.settings.agents.get(t.agent).map_or("", |a| a.name.as_str());
                     let ztk_active = ztk_active_in(&self.settings, &self.ztk_status, t.agent);
                     t.latest_audit = Some(t.context_audit(agent_name, inst, skills, ztk_active).snapshot());
+                    t.audit_dirty = false;
                 }
             }
         }
         let store = self.store.as_mut()?;
         let plan = store.plan(&mut self.projects, &self.settings.agents);
         let writer = store.writer();
+        self.persist_active_thread();
         self.unload_put_away(&plan.untouched());
         Some((writer, plan))
     }
@@ -3325,6 +4031,26 @@ impl Workspace {
             return;
         }
         let agent_index = thread.agent;
+        let bg_ui_event = matches!(
+            &event,
+            Event::Ready { .. }
+                | Event::Closed(_)
+                | Event::TurnEnded(_)
+                | Event::Permission { .. }
+                | Event::Ask { .. }
+                | Event::RateLimit(_)
+                | Event::Title(_)
+        );
+        let prev_bg_vis = (!current).then(|| {
+            (
+                thread.state,
+                thread.unread,
+                thread.title.clone(),
+                thread.problem.is_some(),
+                thread.is_archived(),
+                thread.is_pinned(),
+            )
+        });
         match &event {
             Event::Ready { .. } => {
                 if let Some(slot) = self.agent_auth.get_mut(agent_index) {
@@ -3400,6 +4126,10 @@ impl Workspace {
                     answers: answers.clone(),
                     chosen: Some(deny_name),
                     tool: tool.clone(),
+                    requested_at: None,
+                    answered_at: None,
+                    completed_at: None,
+                    keep_inline: false,
                 }));
                 thread.blocks.push(Block::Notice(
                     "Blocked mutating tool in Plan mode (press Tab for Build).".into(),
@@ -3421,6 +4151,10 @@ impl Workspace {
                         answers: answers.clone(),
                         chosen: Some(allow_name),
                         tool: tool.clone(),
+                        requested_at: None,
+                        answered_at: None,
+                        completed_at: None,
+                        keep_inline: false,
                     }));
                     thread.invalidate_transcript();
                     thread.send(Command::Answer { id: perm_id, answer: Some(allow_id) });
@@ -3468,11 +4202,14 @@ impl Workspace {
                 .active_turn_start()
                 .filter(|next_tb| *next_tb != finished_tb)
         });
+        // A turn that starts running auto-pins its thread (respecting the pin cap).
+        let started_busy = !was_busy && thread.state.busy();
         // A turn that finishes out of sight waits to be read.
         let ended = was_busy && matches!(thread.state, ThreadState::Done | ThreadState::Failed);
         if ended && !seen {
             thread.unread = true;
         }
+        let thread_state_after = thread.state;
         // A finished/failed turn or a question/permission for the user triggers its channel.
         let note = asking
             .or_else(|| {
@@ -3495,6 +4232,9 @@ impl Workspace {
             self.dispatch_notification(id, kind, title, &project_name, body, seen, cx);
         }
         // A mission waiting on turns counts this one; an empty mailbox may get one.
+        if started_busy {
+            self.auto_pin_active_thread(id);
+        }
         if ended {
             self.mission_turn_ended(cx);
         }
@@ -3613,12 +4353,12 @@ impl Workspace {
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
         };
-        if thread.is_pinned()
-            && thread
-                .context_handoff_limit(token_cap)
-                .is_some_and(|(used, _, limit)| used >= limit)
+        if thread
+            .context_handoff_limit(token_cap)
+            .is_some_and(|(used, _, limit)| used >= limit)
+            || thread.usage.is_some_and(|(used, window)| window > 0 && used >= window)
         {
-            thread.pinned_at = None;
+            thread.archive(crate::model::now_ms());
         }
         if failed_to_open && let Some(problem) = &mut thread.problem {
             let name = self.settings.agents.get(thread.agent).map_or("the agent", |a| a.name.as_str());
@@ -3637,7 +4377,7 @@ impl Workspace {
             })
         {
             self.advance_switch(project, index, cx);
-        } else if ended && current {
+        } else if ended {
             self.maybe_auto_handoff(id, cx);
         }
         if self.pending_roots_reconnect.contains(&id)
@@ -3661,7 +4401,25 @@ impl Workspace {
             self.transcript.scroll_to_bottom();
         }
         self.save_soon(cx);
-        cx.notify();
+        let bg_vis_changed = prev_bg_vis.is_some_and(|prev| {
+            self.projects
+                .iter()
+                .flat_map(|p| &p.threads)
+                .find(|t| t.id == id)
+                .is_none_or(|t| {
+                    (
+                        t.state,
+                        t.unread,
+                        t.title.clone(),
+                        t.problem.is_some(),
+                        t.is_archived(),
+                        t.is_pinned(),
+                    ) != prev
+                })
+        });
+        if current || bg_ui_event || bg_vis_changed {
+            cx.notify();
+        }
     }
     pub(super) fn refresh_agent_auth(&mut self) {
         self.agent_auth = self.settings.agents.iter().map(crate::settings::AgentSpec::auth_status).collect();
@@ -3999,15 +4757,111 @@ impl Workspace {
         self.save_soon(cx);
         cx.notify();
     }
+    /// Begin a 600 ms hold-to-approve gesture for a high-stakes permission card.
+    pub(super) fn start_approval_hold(
+        &mut self,
+        permission_id: u64,
+        answer_id: String,
+        answer_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        const HOLD_MS: u64 = 600;
+        let started_at = Instant::now();
+        let duration = Duration::from_millis(HOLD_MS);
+        self.approval_hold = Some(ApprovalHold {
+            permission_id,
+            answer_id,
+            answer_name,
+            started_at,
+            duration,
+        });
+        self.approval_hold_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(hold) = s.approval_hold.as_ref()
+                    && hold.permission_id == permission_id
+                    && hold.started_at == started_at
+                {
+                    let hold = s.approval_hold.take().unwrap();
+                    s.approval_hold_task = None;
+                    s.answer_with_inline(
+                        hold.permission_id,
+                        Some((hold.answer_id, hold.answer_name)),
+                        true,
+                        cx,
+                    );
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Cancel an in-progress hold-to-approve gesture before it completes.
+    pub(super) fn cancel_approval_hold(&mut self, cx: &mut Context<Self>) {
+        if self.approval_hold.take().is_some() {
+            self.approval_hold_task = None;
+            cx.notify();
+        }
+    }
+
     fn answer(&mut self, id: u64, answer: Option<(String, String)>, cx: &mut Context<Self>) {
+        self.answer_with_inline(id, answer, false, cx);
+    }
+
+    fn answer_with_inline(
+        &mut self,
+        id: u64,
+        answer: Option<(String, String)>,
+        force_inline: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .approval_hold
+            .as_ref()
+            .is_some_and(|h| h.permission_id == id)
+        {
+            self.approval_hold = None;
+            self.approval_hold_task = None;
+        }
+        let roots = self
+            .projects
+            .get(self.project)
+            .map(Project::roots)
+            .unwrap_or_default();
         let Some(thread) = self.current_thread_mut() else {
             return;
         };
+        let now = crate::model::now_ms();
+        let linked_tool_snapshot = thread
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Permission(p) if p.id == id => Some(p.tool.clone()),
+                _ => None,
+            })
+            .filter(|tool_id| !tool_id.is_empty())
+            .and_then(|tool_id| {
+                thread.blocks.iter().rev().find_map(|b| match b {
+                    Block::Tool(t) if t.id == tool_id => Some(t.clone()),
+                    _ => None,
+                })
+            });
         for block in &mut thread.blocks {
             if let Block::Permission(p) = block
                 && p.id == id
             {
                 p.chosen = Some(answer.as_ref().map_or("Dismissed".into(), |(_, name)| name.clone()));
+                p.answered_at = Some(now);
+                let allowed = p.allowed() == Some(true);
+                if force_inline || (allowed && p.is_high_stakes(linked_tool_snapshot.as_ref(), &roots)) {
+                    p.keep_inline = true;
+                }
+                if linked_tool_snapshot
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.status, crate::agent::Status::Done | crate::agent::Status::Failed))
+                {
+                    p.completed_at = Some(now);
+                }
             }
         }
         thread.invalidate_transcript();
@@ -4188,6 +5042,7 @@ impl Workspace {
             self.clear_thread_attention(id);
         }
         self.ask_errors.remove(&(id, ask));
+        self.ask_page.remove(&(id, ask));
         self.ask_inputs.retain(|(t, a, _), _| !(*t == id && *a == ask));
         self.save_soon(cx);
         cx.notify();
@@ -4262,15 +5117,28 @@ impl Workspace {
         let to = if down { (at + 1).min(places.len() - 1) } else { at.saturating_sub(1) };
         let (question, choice) = places[to];
         let field = ask.questions[question].field.clone();
+        if let Some(page_idx) = ask::ask_question_pages(&ask.questions)
+            .iter()
+            .position(|p| p.contains(&question))
+        {
+            self.ask_page.insert((thread, id), page_idx);
+        }
         self.ask_cursor = Some((thread, id, question, choice));
         self.focus_ask_cursor(&field, window, cx);
     }
     /// Tab: the next or previous question.
     fn ask_jump(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((thread, id, question, _)) = self.ask_position() else { return };
-        let count = self.waiting_ask().map_or(0, |(_, a)| a.questions.len());
+        let Some((_, ask)) = self.waiting_ask() else { return };
+        let count = ask.questions.len();
         let question = self.ask_input_focused(window, cx).unwrap_or(question);
         let next = if forward { (question + 1) % count } else { (question + count - 1) % count };
+        if let Some(page_idx) = ask::ask_question_pages(&ask.questions)
+            .iter()
+            .position(|p| p.contains(&next))
+        {
+            self.ask_page.insert((thread, id), page_idx);
+        }
         self.ask_cursor = Some((thread, id, next, 0));
         self.ask_cursor_start(window, cx);
     }
@@ -4639,6 +5507,23 @@ impl Workspace {
                     .map(|(_, sha)| sha.clone())
             });
         let root = self.active_roots().into_iter().next();
+        let reverted_files: Vec<String> = {
+            let mut out = Vec::new();
+            for diff in t.turn_diffs.iter().filter(|d| d.turn_block >= turn_block) {
+                for f in &diff.files {
+                    let rel = root
+                        .as_deref()
+                        .and_then(|r| f.path.strip_prefix(r).ok())
+                        .unwrap_or(f.path.as_path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !rel.is_empty() && !out.contains(&rel) {
+                        out.push(rel);
+                    }
+                }
+            }
+            out
+        };
 
         let shell_ids_to_kill: Vec<u64> = self
             .running_shells
@@ -4671,9 +5556,43 @@ impl Workspace {
         take_matching_handoff_seed(&mut self.pending_handoff_seed, thread_id);
 
         self.composer.update(cx, |input, cx| {
-            input.set_value(prompt_text, window, cx);
+            input.set_value(prompt_text.clone(), window, cx);
             input.focus(window, cx);
         });
+
+        if let Some(note_root) = root.clone() {
+            let trimmed_prompt = prompt_text.trim();
+            let note_raw = if !trimmed_prompt.is_empty() && !reverted_files.is_empty() {
+                format!(
+                    "Reverted turn ({}): {trimmed_prompt}",
+                    reverted_files
+                        .iter()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else if !trimmed_prompt.is_empty() {
+                format!("Reverted turn: {trimmed_prompt}")
+            } else if !reverted_files.is_empty() {
+                format!("Reverted turn touching {}", reverted_files.join(", "))
+            } else {
+                String::new()
+            };
+            if !note_raw.is_empty() {
+                let note_text = crate::context_pack::truncate_utf8(&note_raw, 180).to_string();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = crate::codebase_index::append_dead_end_note(
+                            &note_root,
+                            "dead_end",
+                            &note_text,
+                            &reverted_files,
+                        );
+                    })
+                    .detach();
+            }
+        }
 
         if let (Some(pre_sha), Some(root)) = (pre_sha, root) {
             self.next_revert_id = self.next_revert_id.wrapping_add(1);
@@ -5075,6 +5994,13 @@ impl Workspace {
                     take_matching_handoff_seed(&mut self.pending_handoff_seed, current_id)
                 && !digest.trim().is_empty()
             {
+                if let Some(t) = self.projects[project].threads.get_mut(index)
+                    && t.pending_fork_context
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("<handoff>"))
+                {
+                    t.pending_fork_context = None;
+                }
                 (project, index, format!("{digest}\n\nNext task:\n{text}"))
             } else {
                 (project, index, text)
@@ -5089,8 +6015,7 @@ impl Workspace {
                     let lsp_diags = self.servers.error_diagnostics_for_root(&root);
                     let dev_crash = self
                         .dev_servers
-                        .live_crashes
-                        .get(&root)
+                        .latest_crash_for_root(&root)
                         .map(|c| c.trace_excerpt.as_str());
                     crate::context_pack::surgical_preflight(
                         &root,
@@ -5246,8 +6171,7 @@ impl Workspace {
         let lsp_errors = self.servers.error_lines_for_root(&root);
         let dev_crash = self
             .dev_servers
-            .live_crashes
-            .get(&root)
+            .latest_crash_for_root(&root)
             .map(|c| c.trace_excerpt.clone());
         let generation = {
             let entry = self.shadow_gen.entry(thread_id).or_insert(0);
@@ -5258,6 +6182,18 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    for path in &touched_files {
+                        let rel = path
+                            .strip_prefix(&root)
+                            .unwrap_or(path.as_path())
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if !rel.is_empty() {
+                            crate::codebase_index::record_telemetry_access(
+                                &root, &rel, "edit", None, None,
+                            );
+                        }
+                    }
                     crate::shadow_verifier::verify_project_sync(
                         &root,
                         &touched_files,
@@ -6254,7 +7190,7 @@ impl Workspace {
             let weak = cx.weak_entity();
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
-                    .timer(crate::motion::Surface::LeftPanel.duration(open) + Duration::from_millis(16))
+                    .timer(Duration::from_millis(550))
                     .await;
                 let _ = weak.update(cx, |s, cx| {
                     if s.threads_exit_generation == generation {
@@ -6295,7 +7231,7 @@ impl Workspace {
             let weak = cx.weak_entity();
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
-                    .timer(crate::motion::Surface::RightPanel.duration(open) + Duration::from_millis(16))
+                    .timer(Duration::from_millis(550))
                     .await;
                 let _ = weak.update(cx, |s, cx| {
                     if s.side_exit_generation == generation {
@@ -6620,14 +7556,22 @@ fn instruction_files(root: Option<&Path>) -> Vec<InstructionDoc> {
     });
     let global = home.into_iter().flat_map(|h| {
         [
+            // Scan shared `.agents/GLOBAL.md` first so symlinks from
+            // `.claude/`, `.codex/`, or `.gemini/` deduplicate under the shared scope.
+            (h.join(".agents/GLOBAL.md"), "global · Agents"),
             (h.join(".claude/CLAUDE.md"), "global · Claude"),
             (h.join(".codex/AGENTS.md"), "global · Codex"),
             (h.join(".gemini/GEMINI.md"), "global · Gemini"),
         ]
     });
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     project
         .chain(global)
         .filter(|(path, _)| path.is_file())
+        .filter(|(path, _)| {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            seen.insert(canonical)
+        })
         .map(|(path, scope)| {
             let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
             InstructionDoc {
@@ -6945,13 +7889,16 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_component::resizable::{h_resizable, resizable_panel};
+        crate::theme::set_window_font_scale(f32::from(window.viewport_size().width), cx);
+
         // Seed the footer once per configured Gemini agent. The request installs
         // its cache entry synchronously, so redraws share the same lookup.
         if self.current_agent_is_antigravity() && self.antigravity_snapshot().is_none() {
             self.refresh_antigravity_usage(cx);
         }
 
+        // Reset pulse flag before any side panel or child draws a pulsing dot.
+        self.pulsing.set(false);
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
             self.focus.focus(window);
@@ -6992,18 +7939,20 @@ impl Render for Workspace {
                 self.commit_message.update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
-        // Instruction files and skills are looked for once per project.
-        let root = self.current_project().path.clone();
-        if !self.instructions.contains_key(&root) {
+        // Instruction files and skills are looked for once per project (borrow first to avoid per-frame PathBuf clones).
+        if !self.instructions.contains_key(&self.current_project().path) {
+            let root = self.current_project().path.clone();
             self.instructions.insert(root.clone(), instruction_files(root.as_deref()));
         }
-        if !self.skills.contains_key(&root) {
+        if !self.skills.contains_key(&self.current_project().path) {
+            let root = self.current_project().path.clone();
             self.skills.insert(root.clone(), discover_skills(root.as_deref()));
         }
         // The Files page lists the project root as soon as it is first shown.
-        if let Some(root) = self.current_project().path.clone()
-            && !self.listings.contains_key(&root)
+        if let Some(root_ref) = self.current_project().path.as_ref()
+            && !self.listings.contains_key(root_ref)
         {
+            let root = root_ref.clone();
             self.listings.insert(root.clone(), list(&root, false));
         }
         let colors = palette(cx);
@@ -7053,95 +8002,155 @@ impl Render for Workspace {
             .bg(colors.pane_bg())
             .overflow_hidden()
             .when(show_tabs, |s| s.child(self.tabs_view(window, cx)))
-            .child(div().flex_1().min_h_0().child(main_pane));
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(main_pane),
+            );
         self.observe_prototype_visibility(cx);
-        let body = if self.side_motion.is_some() && !crate::motion::reduced() {
-            ui::row()
-                .size_full()
-                .min_w_0()
-                .child(div().flex_1().min_w_0().h_full().child(center))
-                .child(
-                    crate::motion::slide_width(
-                        "workspace-side-panel",
-                        self.side_open,
-                        crate::motion::PanelEdge::Right,
-                        self.side_width,
-                        crate::motion::Surface::RightPanel,
-                        self.side_view(cx),
-                    )
-                    .started_at(
-                        self.side_motion
-                            .map_or_else(Instant::now, MotionAction::started_at),
-                    ),
-                )
-                .into_any_element()
-        } else if self.side_open {
-            h_resizable("side-panels")
-                .with_state(&self.side_panels)
-                .child(resizable_panel().size_range(px(420.)..Pixels::MAX).child(center))
-                .child(
-                    resizable_panel()
-                        .size(self.side_width)
-                        .size_range(px(240.)..px(480.))
-                        .child(self.side_view(cx)),
-                )
-                .into_any_element()
+        // Keep a single stable row container for body and main so toggling either
+        // sidebar never swaps parent element types or remounts the opposite pane.
+        let side_inner = if self.side_open || self.side_motion.is_some() {
+            self.side_view(cx).into_any_element()
         } else {
-            center.into_any_element()
+            div().into_any_element()
         };
+        let mut side_reveal = crate::motion::slide_width(
+            "workspace-side-panel",
+            self.side_open,
+            crate::motion::PanelEdge::Right,
+            self.side_width,
+            crate::motion::Surface::RightPanel,
+            side_inner,
+        );
+        if let Some(action) = self.side_motion {
+            side_reveal = side_reveal.started_at(action.started_at());
+        }
+        let side_handle = self.side_open.then(|| {
+            div()
+                .id("side-resize-handle")
+                .w(px(4.))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .hover(move |s| s.bg(Hsla::from(rgb(colors.blue)).opacity(0.35)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, ev: &MouseDownEvent, _, _| {
+                        s.side_drag = Some((ev.position.x, s.side_width));
+                    }),
+                )
+        });
+        let body = ui::row()
+            .id("workspace-body-row")
+            .size_full()
+            .min_w_0()
+            .child(div().id("workspace-center-slot").flex_1().min_w_0().h_full().child(center))
+            .children(side_handle)
+            .child(side_reveal)
+            .into_any_element();
         let content = if self.dashboard_open() {
             self.dashboard_view(cx).into_any_element()
         } else {
             body
         };
-        let main = if self.threads_motion.is_some() && !crate::motion::reduced() {
-            let expanded_view = self.threads_view(cx);
-            let collapsed_view = self.rail(cx);
-            ui::row()
-                .size_full()
-                .min_w_0()
-                .child(
-                    crate::motion::sidebar_reveal(
-                        "workspace-thread-panel",
-                        self.threads_open,
-                        self.threads_width,
-                        px(ui::RAIL),
-                        crate::motion::Surface::LeftPanel,
-                        expanded_view,
-                        collapsed_view,
-                    )
-                    .started_at(
-                        self.threads_motion
-                            .map_or_else(Instant::now, MotionAction::started_at),
-                    ),
-                )
-                .child(div().flex_1().min_w_0().h_full().child(content))
-                .into_any_element()
-        } else if self.threads_open {
-            h_resizable("thread-panels")
-                .with_state(&self.thread_panels)
-                .child(
-                    resizable_panel()
-                        .size(self.threads_width)
-                        .size_range(px(220.)..px(420.))
-                        .child(self.threads_view(cx)),
-                )
-                .child(
-                    resizable_panel()
-                        .size_range(px(480.)..Pixels::MAX)
-                        .child(content),
-                )
-                .into_any_element()
+        let expanded_view = if self.threads_open || self.threads_motion.is_some() {
+            self.threads_view(cx).into_any_element()
         } else {
-            ui::row()
-                .size_full()
-                .min_w_0()
-                .child(self.rail(cx))
-                .child(div().flex_1().min_w_0().h_full().child(content))
-                .into_any_element()
+            div().into_any_element()
         };
+        let collapsed_view = if !self.threads_open || self.threads_motion.is_some() {
+            self.rail(cx).into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let mut thread_reveal = crate::motion::sidebar_reveal(
+            "workspace-thread-panel",
+            self.threads_open,
+            self.threads_width,
+            px(ui::RAIL),
+            crate::motion::Surface::LeftPanel,
+            expanded_view,
+            collapsed_view,
+        );
+        if let Some(action) = self.threads_motion {
+            thread_reveal = thread_reveal.started_at(action.started_at());
+        }
+        let threads_handle = self.threads_open.then(|| {
+            div()
+                .id("threads-resize-handle")
+                .w(px(4.))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .hover(move |s| s.bg(Hsla::from(rgb(colors.blue)).opacity(0.35)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, ev: &MouseDownEvent, _, _| {
+                        s.threads_drag = Some((ev.position.x, s.threads_width));
+                    }),
+                )
+        });
+        let main = ui::row()
+            .id("workspace-main-row")
+            .size_full()
+            .min_w_0()
+            .on_mouse_move(cx.listener(|s, ev: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_w)) = s.threads_drag {
+                    let next = (start_w + (ev.position.x - start_x)).clamp(px(220.), px(420.));
+                    if (next - s.threads_width).abs() > px(0.5) {
+                        s.threads_width = next;
+                        cx.notify();
+                    }
+                }
+                if let Some((start_x, start_w)) = s.side_drag {
+                    let next = (start_w - (ev.position.x - start_x)).clamp(px(240.), px(480.));
+                    if (next - s.side_width).abs() > px(0.5) {
+                        s.side_width = next;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| {
+                    s.threads_drag = None;
+                    s.side_drag = None;
+                }),
+            )
+            .child(thread_reveal)
+            .children(threads_handle)
+            .child(div().id("workspace-content-slot").flex_1().min_w_0().h_full().child(content))
+            .into_any_element();
         let rebuilding = self.is_rebuilding();
-        ui::col()
+        let theme_wave = self.theme_wave.filter(|started| started.elapsed() < Duration::from_millis(480));
+        if self.theme_wave.is_some() && theme_wave.is_none() {
+            self.theme_wave = None;
+        }
+        let wave_overlay = theme_wave.map(|started| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let progress = (started.elapsed().as_secs_f32() / 0.46).clamp(0.01, 1.0);
+                    if progress < 1.0 {
+                        window.request_animation_frame();
+                        window.paint_quad(quad(
+                            bounds,
+                            px(0.),
+                            Hsla::transparent_black(),
+                            px(0.),
+                            Palette::distortion_wave_marker(progress),
+                            BorderStyle::default(),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
+        let root = ui::col()
             .relative()
             .size_full()
             .bg(colors.window_bg())
@@ -7201,6 +8210,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close(s.active, cx)))
             .on_action(cx.listener(|s, _: &NextTab, _, cx| s.cycle(1, cx)))
             .on_action(cx.listener(|s, _: &PreviousTab, _, cx| s.cycle(-1, cx)))
+            .on_action(cx.listener(|s, _: &ShowMonitor, _, cx| s.show_side(Side::Monitor, cx)))
             .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Context, cx)))
             .on_action(cx.listener(|s, _: &ShowChanges, _, cx| s.show_side(Side::Changes, cx)))
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
@@ -7412,6 +8422,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(main)),
             )
             .child(self.status(window, cx))
+            .children(wave_overlay)
             .when(self.launcher.open, |root| {
                 root.child(deferred(self.launcher_view(window, cx)).with_priority(4))
             })
@@ -7581,6 +8592,7 @@ impl Render for Workspace {
             .when_some(self.lsp_overlay(cx), |root, overlay| root.child(overlay))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_stack_view(cx), |root, stack| root.child(stack))
+            .when_some(self.confetti_overlay(), |root, burst| root.child(burst))
             .when_some(self.popup.clone(), |root, menu| {
                 let motion_id = self.popup_motion;
                 let surface =
@@ -7615,7 +8627,9 @@ impl Render for Workspace {
             })
             .when(rebuilding, |root| {
                 root.child(deferred(self.rebuild_overlay(cx)).with_priority(10))
-            })
+            });
+        self.tick_pulses(cx);
+        root
     }
 }
 

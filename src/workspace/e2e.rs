@@ -4168,6 +4168,26 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
         !old_still_pinned,
         "thread reaching its context limit is auto-removed from pinned threads"
     );
+    let old_archived = d.read(|s| {
+        s.current_project()
+            .threads
+            .iter()
+            .find(|t| t.id == old_id)
+            .is_some_and(|t| t.is_archived())
+    });
+    assert!(
+        old_archived,
+        "thread reaching its context limit is auto-archived"
+    );
+    d.act(|s, cx| {
+        let proj = s.project;
+        let idx = s.current_project().threads.iter().position(|t| t.id == old_id).unwrap();
+        s.toggle_pin_thread(proj, idx, cx);
+        assert!(
+            !s.current_project().threads[idx].is_pinned(),
+            "thread that reached context limit cannot be pinned"
+        );
+    });
     let ws = d.ws.clone();
     let seeded = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert!(
@@ -4270,6 +4290,194 @@ fn cmd_l_toggles_right_side_panel(cx: &mut TestAppContext) {
     assert!(!d.read(|s| s.side_open), "⌘L closes the right side panel");
     d.keys("cmd-l");
     assert!(d.read(|s| s.side_open), "⌘L reopens the right side panel");
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn thread_reordering_stays_within_folder_and_works_in_pinned_section(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    // Seed 3 saved threads in the folder project and 1 in Chats.
+    d.act(|s, cx| {
+        let proj_idx = s.project;
+        s.projects[proj_idx].threads.clear();
+        for (offset, name) in [(1_000, "Alpha"), (2_000, "Beta"), (3_000, "Gamma")] {
+            s.next_thread += 1;
+            let mut t = crate::model::Thread::new(s.next_thread, 0);
+            t.title = name.into();
+            t.created_at = Some(offset);
+            t.active_at = Some(offset);
+            t.blocks.push(crate::model::Block::User(crate::model::Message::now(name)));
+            s.projects[proj_idx].threads.push(t);
+        }
+        s.next_thread += 1;
+        let mut chat = crate::model::Thread::new(s.next_thread, 0);
+        chat.title = "Chat Only".into();
+        chat.created_at = Some(4_000);
+        chat.active_at = Some(4_000);
+        chat.blocks.push(crate::model::Block::User(crate::model::Message::now("Chat Only")));
+        s.projects[0].threads.push(chat);
+        s.select_thread(1, cx); // Beta
+        s.save_now();
+    });
+    d.settle();
+
+    // Default sort (LastActive desc) is [Gamma, Beta, Alpha].
+    // Drag Alpha above Gamma inside the folder project -> [Alpha, Gamma, Beta].
+    d.act(|s, cx| {
+        let proj_idx = s.project;
+        let project_id = s.projects[proj_idx].id;
+        let alpha_id = s.projects[proj_idx].threads.iter().find(|t| t.title == "Alpha").unwrap().id;
+        let gamma_id = s.projects[proj_idx].threads.iter().find(|t| t.title == "Gamma").unwrap().id;
+        let chat_id = s.projects[0].threads.iter().find(|t| t.title == "Chat Only").unwrap().id;
+
+        s.reorder_project_thread(project_id, alpha_id, gamma_id, false, cx);
+        // Attempting to reorder a thread from Chats into this folder project must be a no-op.
+        s.reorder_project_thread(project_id, chat_id, gamma_id, false, cx);
+    });
+    d.settle();
+
+    let titles: Vec<String> = d.read(|s| {
+        let now = chrono::Local::now();
+        s.ordered_thread_indices(s.project, now)
+            .into_iter()
+            .map(|ti| s.projects[s.project].threads[ti].title.to_string())
+            .collect()
+    });
+    assert_eq!(titles, vec!["Alpha", "Gamma", "Beta"]);
+    assert_eq!(
+        d.read(|s| s.current_thread().unwrap().title.to_string()),
+        "Beta",
+        "reordering keeps the active thread selected"
+    );
+    assert_eq!(
+        d.read(|s| s.projects[0].threads.iter().filter(|t| t.title == "Chat Only").count()),
+        1,
+        "thread from another folder stays in its original folder"
+    );
+
+    // Pin Alpha and Beta, then reorder Alpha above Beta in the Pinned section.
+    d.act(|s, cx| {
+        let proj_idx = s.project;
+        let alpha_idx = s.projects[proj_idx].threads.iter().position(|t| t.title == "Alpha").unwrap();
+        let beta_idx = s.projects[proj_idx].threads.iter().position(|t| t.title == "Beta").unwrap();
+        s.toggle_pin_thread(proj_idx, alpha_idx, cx);
+        s.toggle_pin_thread(proj_idx, beta_idx, cx);
+    });
+    d.settle();
+
+    let pinned_before: Vec<String> = d.read(|s| {
+        let mut p: Vec<_> = s
+            .projects
+            .iter()
+            .flat_map(|proj| proj.threads.iter())
+            .filter_map(|t| t.pinned_at.map(|ts| (ts, t.title.to_string())))
+            .collect();
+        p.sort_by(|a, b| b.0.cmp(&a.0));
+        p.into_iter().map(|(_, title)| title).collect()
+    });
+    assert_eq!(pinned_before, vec!["Beta", "Alpha"]);
+
+    d.act(|s, cx| {
+        let proj_idx = s.project;
+        let alpha_id = s.projects[proj_idx].threads.iter().find(|t| t.title == "Alpha").unwrap().id;
+        let beta_id = s.projects[proj_idx].threads.iter().find(|t| t.title == "Beta").unwrap().id;
+        s.reorder_pinned_thread(alpha_id, beta_id, false, cx);
+        s.save_now();
+    });
+    d.settle();
+
+    // Restart and verify both folder manual order and pinned order persisted.
+    drop(d);
+    let mut d2 = boot(cx, &config);
+    d2.settle();
+
+    let titles_after: Vec<String> = d2.read(|s| {
+        let now = chrono::Local::now();
+        s.ordered_thread_indices(s.project, now)
+            .into_iter()
+            .map(|ti| s.projects[s.project].threads[ti].title.to_string())
+            .collect()
+    });
+    assert_eq!(titles_after, vec!["Alpha", "Gamma", "Beta"]);
+
+    let pinned_after: Vec<String> = d2.read(|s| {
+        let mut p: Vec<_> = s
+            .projects
+            .iter()
+            .flat_map(|proj| proj.threads.iter())
+            .filter_map(|t| t.pinned_at.map(|ts| (ts, t.title.to_string())))
+            .collect();
+        p.sort_by(|a, b| b.0.cmp(&a.0));
+        p.into_iter().map(|(_, title)| title).collect()
+    });
+    assert_eq!(pinned_after, vec!["Alpha", "Beta"]);
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn app_restart_reopens_last_active_thread(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    d.act(|s, cx| {
+        let proj_idx = s.project;
+        s.projects[proj_idx].threads.clear();
+        for (offset, name) in [(1_000, "First"), (2_000, "Second"), (3_000, "Third")] {
+            s.next_thread += 1;
+            let mut t = crate::model::Thread::new(s.next_thread, 0);
+            t.title = name.into();
+            t.created_at = Some(offset);
+            t.active_at = Some(offset);
+            t.blocks.push(crate::model::Block::User(crate::model::Message::now(name)));
+            s.projects[proj_idx].threads.push(t);
+        }
+        // Save first so threads get stored IDs, then select Second (not the newest).
+        s.save_now();
+        let second_idx = s.projects[proj_idx].threads.iter().position(|t| t.title == "Second").unwrap();
+        s.select_thread(second_idx, cx);
+        s.save_now();
+    });
+    d.settle();
+
+    drop(d);
+    let mut d2 = boot(cx, &config);
+    d2.settle();
+    assert_eq!(
+        d2.read(|s| s.current_thread().unwrap().title.to_string()),
+        "Second",
+        "restarting reopens the thread active before restart"
+    );
+
+    // Pin First, select it, restart, and verify it reopens with Pinned expanded.
+    d2.act(|s, cx| {
+        let proj_idx = s.project;
+        let first_idx = s.projects[proj_idx].threads.iter().position(|t| t.title == "First").unwrap();
+        s.toggle_pin_thread(proj_idx, first_idx, cx);
+        s.select_thread(first_idx, cx);
+        s.save_now();
+    });
+    d2.settle();
+
+    drop(d2);
+    let mut d3 = boot(cx, &config);
+    d3.settle();
+    assert_eq!(
+        d3.read(|s| s.current_thread().unwrap().title.to_string()),
+        "First",
+        "restarting reopens the active pinned thread"
+    );
+    assert!(
+        d3.read(|s| s.pinned_open),
+        "restarting onto a pinned thread opens the Pinned section"
+    );
 
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }

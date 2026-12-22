@@ -63,8 +63,20 @@ fn theme_picker_chord_previews_and_applies_light_and_dark_themes(cx: &mut TestAp
     driver.keys("cmd-k cmd-t");
     assert!(driver.read(|s| s.launcher.open && s.launcher.mode == super::super::launcher::LauncherMode::Themes));
     let light_count = LightThemePreset::ALL.len();
-    let dark_count = ThemePreset::ALL.len();
-    assert_eq!(driver.read(|s| s.launcher.selected), light_count.min(light_count + dark_count - 1).min(driver.read(|s| s.launcher.selected)));
+    let initial_is_dark = driver.cx.update(|_, cx| cx.global::<crate::theme::Palette>().dark);
+    let expected_initial = if initial_is_dark {
+        light_count
+            + ThemePreset::ALL
+                .iter()
+                .position(|&p| p == initial_dark)
+                .expect("initial dark preset")
+    } else {
+        LightThemePreset::ALL
+            .iter()
+            .position(|&p| p == initial_light)
+            .expect("initial light preset")
+    };
+    assert_eq!(driver.read(|s| s.launcher.selected), expected_initial);
 
     // Navigating down previews the next theme, and Escape reverts it.
     driver.keys("down");
@@ -104,8 +116,26 @@ fn theme_picker_chord_previews_and_applies_light_and_dark_themes(cx: &mut TestAp
     assert!(driver.cx.update(|_, cx| cx.global::<crate::theme::Palette>().dark));
     assert_eq!(driver.read(|s| s.settings.theme_preset), ThemePreset::ALL[1]);
 
-    // Theme filter segregates Light and Dark themes.
-    driver.keys("cmd-k cmd-t");
+    // Theme filter segregates Light and Dark themes, and opening via launcher
+    // search still lands on and scrolls to the currently active theme.
+    driver.keys("cmd-k");
+    let input = driver.read(|s| s.launcher.input.clone());
+    driver.cx.update(|window, cx| {
+        input.update(cx, |s, cx| s.set_value("Color Theme", window, cx));
+    });
+    driver.settle();
+    driver.keys("enter");
+    driver.settle();
+    assert!(driver.read(|s| s.launcher.open && s.launcher.mode == super::super::launcher::LauncherMode::Themes));
+    assert_eq!(
+        driver.read(|s| s.launcher.selected),
+        light_count + 1,
+        "opening theme picker from launcher search selects the active dark theme"
+    );
+    assert!(
+        f32::from(driver.read(|s| s.launcher.scroll.offset().y)) < 0.,
+        "opening theme picker scrolls to the active dark theme"
+    );
     assert_eq!(
         driver.read(|s| s.launcher.theme_filter),
         super::super::launcher::ThemeFilter::All
@@ -115,11 +145,13 @@ fn theme_picker_chord_previews_and_applies_light_and_dark_themes(cx: &mut TestAp
         driver.read(|s| s.launcher.theme_filter),
         super::super::launcher::ThemeFilter::Light
     );
+    assert_eq!(driver.read(|s| s.launcher.selected), 0);
     driver.act(|s, cx| s.set_theme_filter(super::super::launcher::ThemeFilter::Dark, cx));
     assert_eq!(
         driver.read(|s| s.launcher.theme_filter),
         super::super::launcher::ThemeFilter::Dark
     );
+    assert_eq!(driver.read(|s| s.launcher.selected), 1);
     driver.keys("escape");
 
     let _ = std::fs::remove_dir_all(project.parent().expect("fixture parent"));
