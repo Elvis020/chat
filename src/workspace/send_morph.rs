@@ -17,14 +17,14 @@ use gpui_component::IconName;
 use std::time::{Duration, Instant};
 
 const HEIGHT: f32 = 26.;
-/// The same soft corner square or pill: it widens, it never turns round.
-const RADIUS: f32 = 7.;
-/// The collapsed square, and the glyph's slot inside the pill.
+/// True capsule pill: 26px circle when collapsed, full pill when expanded.
+const RADIUS: f32 = HEIGHT / 2.;
+/// The collapsed circle, and the glyph's slot inside the pill.
 const SQUARE: f32 = 26.;
-const GLYPH: f32 = 14.;
-const LABEL_GAP: f32 = 6.;
+const GLYPH: f32 = 13.5;
+const LABEL_GAP: f32 = 5.;
 const LABEL_SIZE: f32 = 12.;
-const PAD_RIGHT: f32 = 10.;
+const PAD_RIGHT: f32 = 11.;
 const MORPH: Duration = Duration::from_millis(320);
 const ROLL: Duration = Duration::from_millis(240);
 
@@ -162,17 +162,25 @@ impl Morph {
     }
 }
 
-/// The fill and its ink.
-fn palette(face: Face, colors: Palette) -> (Hsla, Hsla) {
+/// The fill, ink, and hairline border for the pill.
+fn palette(face: Face, colors: Palette) -> (Hsla, Hsla, Hsla) {
     let c = |v: u32| Hsla::from(rgb(v));
     if !face.enabled {
-        return (c(colors.hover), c(colors.quiet));
+        return (
+            c(colors.panel).opacity(if colors.dark { 0.55 } else { 0.85 }),
+            c(colors.quiet),
+            c(colors.row_border),
+        );
     }
     match face.action {
-        Action::Run => (c(colors.green), c(colors.primary_text)),
-        // The inverse of the surface, so the stop reads as its own control.
-        Action::Stop => (c(colors.text), c(colors.background)),
-        _ => (c(colors.blue), c(colors.primary_text)),
+        Action::Run => (c(colors.green_tint), c(colors.green), c(colors.green).opacity(0.42)),
+        Action::Stop => (c(colors.red_tint), c(colors.red), c(colors.red).opacity(0.45)),
+        // Crisp monochrome capsule that syncs with the glass pill toolbar across all themes.
+        _ => (
+            c(colors.text).opacity(if colors.dark { 0.92 } else { 0.94 }),
+            c(colors.background),
+            c(colors.text).opacity(if colors.dark { 0.2 } else { 0.14 }),
+        ),
     }
 }
 
@@ -190,20 +198,19 @@ fn white(a: f32) -> Hsla {
     gpui::white().opacity(a)
 }
 
-/// The raised surface: a ring just outside, a contact shadow and soft drop,
-/// a fill lighter at the top, a bright top rim and a hairline edge.
-/// Disabled, it stays flat with only a faint ring.
-fn surface(fill: Hsla, enabled: bool, open: f32, light: bool, radius: f32) -> impl IntoElement {
+/// Understated capsule surface with a subtle elevation shadow and hairline edge.
+fn surface(
+    fill: Hsla,
+    border: Hsla,
+    enabled: bool,
+    open: f32,
+    light: bool,
+    radius: f32,
+) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let corners = Corners::all(px(radius));
-            let inner = |by: f32| -> Bounds<Pixels> {
-                Bounds::new(
-                    bounds.origin + point(px(by), px(by)),
-                    size(bounds.size.width - px(by * 2.), bounds.size.height - px(by * 2.)),
-                )
-            };
             let shadow = |y: f32, blur: f32, spread: f32, color: Hsla| BoxShadow {
                 color,
                 offset: point(px(0.), px(y)),
@@ -215,24 +222,13 @@ fn surface(fill: Hsla, enabled: bool, open: f32, light: bool, radius: f32) -> im
                     bounds,
                     corners,
                     &[
-                        shadow(1., 1., 0., black(if light { 0.1 } else { 0.22 })),
-                        shadow(2., 4., -1., black(if light { 0.05 } else { 0.12 })),
-                        shadow(2., 8., -2., fill.opacity(0.18 * open)),
+                        shadow(1., 2., 0., black(if light { 0.08 } else { 0.24 })),
+                        shadow(2., 6., -1., black(if light { 0.05 } else { 0.14 * (0.5 + 0.5 * open) })),
                     ],
                 );
             }
-            let ring = match (light, enabled) {
-                (true, true) => black(0.14),
-                (true, false) => black(0.06),
-                (false, true) => white(0.22),
-                (false, false) => white(0.06),
-            };
-            window.paint_quad(gpui::fill(inner(-1.), ring).corner_radii(Corners::all(px(radius + 1.))));
-            // White has nothing lighter, so its base settles a step below
-            // white and the top keeps the white.
             let (top, bottom) = if enabled {
-                let base = shade(fill, -(fill.l - 0.9).max(0.));
-                (shade(base, 0.1), base)
+                (shade(fill, if light { 0.03 } else { 0.04 }), shade(fill, if light { -0.02 } else { -0.03 }))
             } else {
                 (fill, fill)
             };
@@ -247,18 +243,20 @@ fn surface(fill: Hsla, enabled: bool, open: f32, light: bool, radius: f32) -> im
                 )
                 .corner_radii(corners),
             );
+            window.paint_quad(
+                gpui::fill(bounds, gpui::transparent_black())
+                    .corner_radii(corners)
+                    .border_widths(Edges::all(px(1.)))
+                    .border_color(border),
+            );
             if enabled {
-                let edge = |widths: Edges<Pixels>, color: Hsla| {
-                    gpui::fill(inner(0.), gpui::transparent_black())
-                        .corner_radii(corners)
-                        .border_widths(widths)
-                        .border_color(color)
-                };
                 let rim = Edges { top: px(1.), right: px(0.), bottom: px(0.), left: px(0.) };
-                let base = Edges { top: px(0.), right: px(0.), bottom: px(1.), left: px(0.) };
-                window.paint_quad(edge(rim, white(0.55)));
-                window.paint_quad(edge(base, black(0.12)));
-                window.paint_quad(edge(Edges::all(px(1.)), black(0.1)));
+                window.paint_quad(
+                    gpui::fill(bounds, gpui::transparent_black())
+                        .corner_radii(corners)
+                        .border_widths(rim)
+                        .border_color(white(if light { 0.18 } else { 0.14 })),
+                );
             }
         },
     )
@@ -308,13 +306,13 @@ fn line(face: Face, ink: Hsla, open: f32) -> gpui::Div {
 
 /// The button for `face` at `frame`. The caller adds its click and tooltip.
 pub(crate) fn button(id: &'static str, face: Face, frame: &Frame, colors: Palette) -> gpui::Stateful<gpui::Div> {
-    let (fill, ink) = palette(face, colors);
+    let (fill, ink, border) = palette(face, colors);
     let open = frame.open;
     let radius = colors.corner(RADIUS);
     let lines: Vec<AnyElement> = match frame.roll {
         // The new action rises in as the old one leaves, or drops back.
         Some((old, dir, p)) => {
-            let (_, old_ink) = palette(old, colors);
+            let (_, old_ink, _) = palette(old, colors);
             vec![
                 line(old, old_ink, open)
                     .absolute()
@@ -341,7 +339,7 @@ pub(crate) fn button(id: &'static str, face: Face, frame: &Frame, colors: Palett
         .w(px(frame.width))
         .h(px(HEIGHT))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .child(surface(fill, face.enabled, open, !colors.dark, radius))
+        .child(surface(fill, border, face.enabled, open, !colors.dark, radius))
         .child(
             div()
                 .absolute()

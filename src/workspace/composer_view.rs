@@ -6,7 +6,7 @@ use crate::{
     icons::Glyph,
     menu::{Entry, Item},
 };
-use gpui_component::{Icon, IconName, input::Input, tooltip::Tooltip};
+use gpui_component::{IconName, input::Input, tooltip::Tooltip};
 
 /// A queued message being dragged to a new place in the queue.
 #[derive(Clone)]
@@ -45,24 +45,6 @@ fn dropped_paths(paths: &[PathBuf], root: Option<&Path>, mentions: &mut Vec<File
         text.push(' ');
     }
     text
-}
-
-fn option(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str) -> Stateful<Div> {
-    row()
-        .id(id)
-        .h(px(26.))
-        .max_w(px(200.))
-        .px(px(8.))
-        .gap(px(5.))
-        .rounded(px(7.))
-        .text_size(px(crate::theme::scaled_ui(12.)))
-        .text_color(rgb(colors.muted))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-        .active(|s| s.pt(px(1.)).opacity(0.85))
-        .child(icon(glyph).size(px(13.)))
-        .child(div().truncate().child(text.into()))
-        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
 }
 
 /// Maximum width or height (in pixels) for stored chat image attachments.
@@ -835,20 +817,26 @@ impl Workspace {
         self.open_popover(true, "queued-menu", position, Corner::BottomRight, 210., None, build, window, cx);
     }
 
+    fn active_pending_handoff_digest(&self) -> Option<&str> {
+        let thread = self.current_thread()?;
+        if let Some((target_id, digest)) = self.pending_handoff_seed.as_ref()
+            && thread.id == *target_id
+            && !digest.trim().is_empty()
+        {
+            return Some(digest.as_str());
+        }
+        thread
+            .pending_fork_context
+            .as_deref()
+            .filter(|c| c.starts_with("<handoff>") && !c.trim().is_empty())
+    }
+
     fn has_pending_handoff(&self) -> bool {
-        self.pending_handoff_seed
-            .as_ref()
-            .zip(self.current_thread())
-            .is_some_and(|((target_id, digest), thread)| {
-                thread.id == *target_id && !digest.trim().is_empty()
-            })
+        self.active_pending_handoff_digest().is_some()
     }
 
     fn composer_handoff_strip(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let (target_id, digest) = self.pending_handoff_seed.as_ref()?;
-        if !self.current_thread().is_some_and(|t| t.id == *target_id) || digest.trim().is_empty() {
-            return None;
-        }
+        let digest = self.active_pending_handoff_digest()?;
         let is_note = digest.contains("\n## Note from ");
         let preview = digest
             .lines()
@@ -910,6 +898,14 @@ impl Workspace {
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     cx.stop_propagation();
                                     s.pending_handoff_seed = None;
+                                    if let Some(t) = s.current_thread_mut()
+                                        && t.pending_fork_context
+                                            .as_deref()
+                                            .is_some_and(|c| c.starts_with("<handoff>"))
+                                    {
+                                        t.pending_fork_context = None;
+                                        s.save_soon(cx);
+                                    }
                                     cx.notify();
                                 })),
                         ),
@@ -1133,16 +1129,33 @@ impl Workspace {
             },
             cx,
         );
+        let capsule_bg = Hsla::from(rgb(colors.chrome)).opacity(if colors.glass() { 0.72 } else { 0.96 });
+        let capsule_border = Hsla::from(rgb(colors.border)).opacity(if colors.glass() { 0.65 } else { 0.85 });
+        let capsule_divider = || {
+            div()
+                .w(px(1.))
+                .h(px(12.))
+                .mx(px(2.))
+                .flex_shrink_0()
+                .bg(Hsla::from(rgb(colors.row_border)).opacity(0.95))
+        };
         let mode = thread.settings.iter().find(|s| s.role == Role::Mode).map(|setting| {
             self.popover_trigger(
                 "mode",
-                option(
-                    colors,
-                    "mode-button",
-                    Glyph::ShieldCheck,
-                    setting.current_name().to_string(),
-                    "How much the agent may do before asking",
-                ),
+                row()
+                    .id("mode-button")
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded_full()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .text_color(rgb(colors.muted))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .active(|s| s.pt(px(1.)).opacity(0.85))
+                    .child(icon(Glyph::ShieldCheck).size(px(12.)))
+                    .child(div().truncate().child(setting.current_name().to_string()))
+                    .tooltip(|w, cx| Tooltip::new("How much the agent may do before asking").build(w, cx)),
                 Corner::BottomLeft,
                 300.,
                 None,
@@ -1161,11 +1174,12 @@ impl Workspace {
                 "model",
                 row()
                     .id("model-button")
-                    .h(px(24.))
+                    .h(px(22.))
                     .max_w(px(168.))
-                    .px(px(7.))
+                    .px(px(8.))
                     .rounded_full()
                     .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(colors.text))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)))
@@ -1192,18 +1206,16 @@ impl Workspace {
                 row()
                     .id("effort-button")
                     .h(px(22.))
-                    .px(px(7.))
+                    .px(px(8.))
                     .gap(px(4.))
                     .rounded_full()
-                    .bg(rgb(if self.effort_open { colors.hover } else { colors.panel }))
-                    .border_1()
-                    .border_color(rgb(colors.row_border))
-                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .when(self.effort_open, |s| s.bg(rgb(colors.hover)))
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
                     .text_color(rgb(if self.effort_open { colors.text } else { colors.muted }))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .active(|s| s.pt(px(1.)).opacity(0.85))
-                    .child(icon(Glyph::Gauge).size(px(11.)))
+                    .child(icon(Glyph::Gauge).size(px(11.5)))
                     .child(div().truncate().child(setting.current_name().to_string()))
                     .tooltip(|w, cx| Tooltip::new("Reasoning effort").build(w, cx))
                     .on_mouse_down(
@@ -1228,10 +1240,12 @@ impl Workspace {
             .flex_shrink_0()
             .justify_center()
             .rounded_full()
-            .bg(rgb(colors.hover))
+            .bg(capsule_bg)
+            .border_1()
+            .border_color(capsule_border)
             .text_color(rgb(colors.muted))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
+            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
             .active(|s| s.pt(px(1.)).opacity(0.85))
             .child(icon(IconName::Plus).size(px(13.)))
             .tooltip(|w, cx| Tooltip::new("Attach files or folders").build(w, cx))
@@ -1306,7 +1320,7 @@ impl Workspace {
                     .w(px(18.))
                     .flex_shrink_0()
                     .justify_center()
-                    .rounded(px(colors.corner(7.)))
+                    .rounded(px(colors.corner(13.)))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .text_color(rgb(if empty { colors.quiet } else { colors.muted }))
                     .when(!empty, |s| {
@@ -1377,37 +1391,28 @@ impl Workspace {
         } else {
             primary_send.ml_1().into_any_element()
         };
-        let has_effort = effort.is_some();
         let mut model_group = row()
             .h(px(28.))
             .px(px(3.))
-            .gap(px(2.))
             .items_center()
-            .rounded(px(colors.corner(14.)))
-            .bg(rgb(colors.chrome))
+            .rounded_full()
+            .bg(capsule_bg)
             .border_1()
-            .border_color(rgb(colors.row_border))
+            .border_color(capsule_border)
             .child(agent);
         if let Some(model_el) = model {
             model_group = model_group
-                .child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("·"))
+                .child(capsule_divider())
                 .child(model_el);
         }
         if let Some(effort_el) = effort {
-            if has_effort && !has_model {
-                model_group = model_group.child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("·"));
-            } else if has_effort {
-                model_group = model_group.child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("·"));
-            }
-            model_group = model_group.child(effort_el);
+            model_group = model_group
+                .child(capsule_divider())
+                .child(effort_el);
         }
         let work_mode_badge = {
             let is_plan = work_mode == crate::model::WorkMode::Plan;
-            let (fg, bg) = if is_plan {
-                (colors.amber, colors.amber_tint)
-            } else {
-                (colors.blue, colors.blue_tint)
-            };
+            let fg = if is_plan { colors.amber } else { colors.blue };
             let label_text = if is_plan { "Plan" } else { "Build" };
             let tip = if is_plan {
                 "Plan mode (read-only) · Press Tab to switch to Build"
@@ -1418,22 +1423,21 @@ impl Workspace {
                 .id("composer-work-mode-badge")
                 .debug_selector(|| "composer-work-mode-badge".into())
                 .h(px(22.))
-                .px(px(7.))
-                .gap(px(4.))
+                .px(px(8.))
+                .gap(px(5.))
                 .items_center()
                 .flex_shrink_0()
-                .rounded(px(colors.corner(6.)))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(Hsla::from(rgb(fg)).opacity(0.4))
-                .font_family(mono())
-                .text_size(px(crate::theme::scaled_mono(11.)))
+                .rounded_full()
+                .bg(Hsla::from(rgb(fg)).opacity(0.14))
+                .text_size(px(crate::theme::scaled_ui(11.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
                 .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
+                .hover(|s| s.bg(Hsla::from(rgb(fg)).opacity(0.22)))
+                .active(|s| s.pt(px(1.)).opacity(0.85))
                 .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
                 .on_click(cx.listener(|s, _, _, cx| s.toggle_work_mode(cx)))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(fg)))
                 .child(label_text)
         };
         let shell_badge = shell_mode.then(|| {
@@ -1441,16 +1445,13 @@ impl Workspace {
                 .id("composer-shell-badge")
                 .debug_selector(|| "composer-shell-badge".into())
                 .h(px(22.))
-                .px(px(7.))
+                .px(px(8.))
                 .gap(px(4.))
                 .items_center()
                 .flex_shrink_0()
-                .rounded(px(colors.corner(6.)))
-                .bg(rgb(colors.green_tint))
-                .border_1()
-                .border_color(Hsla::from(rgb(colors.green)).opacity(0.4))
-                .font_family(mono())
-                .text_size(px(crate::theme::scaled_mono(11.)))
+                .rounded_full()
+                .bg(Hsla::from(rgb(colors.green)).opacity(0.14))
+                .text_size(px(crate::theme::scaled_ui(11.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(colors.green))
                 .tooltip(|w, cx| {
@@ -1459,6 +1460,48 @@ impl Workspace {
                 })
                 .child("! Shell")
         });
+        let mut mode_capsule = row()
+            .h(px(28.))
+            .px(px(3.))
+            .items_center()
+            .rounded_full()
+            .bg(capsule_bg)
+            .border_1()
+            .border_color(capsule_border)
+            .child(work_mode_badge);
+        if let Some(shell_el) = shell_badge {
+            mode_capsule = mode_capsule.child(capsule_divider()).child(shell_el);
+        }
+        if thread.allow_all_permissions {
+            mode_capsule = mode_capsule.child(capsule_divider()).child(
+                row()
+                    .id("composer-allow-all")
+                    .debug_selector(|| "composer-allow-all".into())
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded_full()
+                    .bg(Hsla::from(rgb(colors.green)).opacity(0.14))
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.green))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Hsla::from(rgb(colors.green)).opacity(0.22)))
+                    .active(|s| s.pt(px(1.)).opacity(0.85))
+                    .tooltip(|w, cx| {
+                        Tooltip::new("Auto-approving all permissions in this thread · Click to turn off")
+                            .build(w, cx)
+                    })
+                    .child(icon(Glyph::ShieldCheck).size(px(11.5)))
+                    .child("Allow all")
+                    .child(icon(IconName::Close).size(px(10.)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.disable_allow_all_for_thread(cx);
+                    })),
+            );
+        } else if let Some(mode_el) = mode {
+            mode_capsule = mode_capsule.child(capsule_divider()).child(mode_el);
+        }
         // Composer card centered beneath the transcript.
         let composer_anchors = self.anchors.clone();
         let composer = col()
@@ -1541,44 +1584,13 @@ impl Workspace {
                     .pb(px(8.))
                     .gap(px(10.))
                     .items_center()
-                    // Cluster 1: Attach + WorkMode/Shell + Mode + Allow all
+                    // Cluster 1: Attach + Mode/Permissions glass capsule
                     .child(
                         row()
-                            .gap(px(5.))
+                            .gap(px(6.))
                             .items_center()
                             .child(attach)
-                            .child(work_mode_badge)
-                            .children(shell_badge)
-                            .children(mode)
-                            .when(thread.allow_all_permissions, |s| {
-                                s.child(
-                                    row()
-                                        .id("composer-allow-all")
-                                        .debug_selector(|| "composer-allow-all".into())
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .gap(px(4.))
-                                        .rounded_full()
-                                        .bg(rgb(colors.green_tint))
-                                        .border_1()
-                                        .border_color(Hsla::from(rgb(colors.green)).opacity(0.45))
-                                        .text_size(px(crate::theme::scaled_ui(11.)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(colors.green))
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.85))
-                                        .tooltip(|w, cx| {
-                                            Tooltip::new("Auto-approving all permissions in this thread · Click to turn off")
-                                                .build(w, cx)
-                                        })
-                                        .child(icon(Glyph::ShieldCheck).size(px(11.)))
-                                        .child("Allow all")
-                                        .child(icon(IconName::Close).size(px(10.)))
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            s.disable_allow_all_for_thread(cx);
-                                        })),
-                                )
-                            })
+                            .child(mode_capsule)
                             .when(thread.session.is_some() && !thread.ready, |s| {
                                 s.child(
                                     row()
@@ -1591,7 +1603,7 @@ impl Workspace {
                                 )
                             }),
                     )
-                    // Cluster 2: Unified Agent · Model · Effort pill
+                    // Cluster 2: Unified Agent | Model | Effort glass capsule
                     .child(model_group)
                     .child(div().flex_1())
                     // Cluster 3: Stop + Queue / Steer split button

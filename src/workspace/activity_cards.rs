@@ -754,46 +754,8 @@ impl Workspace {
         )
     }
 
-    pub(super) fn working_header(&self, colors: Palette, ready: bool, worked_ms: Option<u64>) -> Stateful<Div> {
-        let label = if !ready {
-            "Starting…".to_string()
-        } else if let Some(elapsed) = worked_ms {
-            if elapsed >= 1000 {
-                format!("Running · {}", duration(elapsed))
-            } else {
-                "Running…".to_string()
-            }
-        } else {
-            "Running…".to_string()
-        };
-        row()
-            .id("working-header")
-            .h(px(24.))
-            .pl(px(4.))
-            .gap(px(6.))
-            .font_family(mono())
-            .text_size(px(crate::theme::scaled_mono(11.5)))
-            .text_color(rgb(colors.quiet))
-            .child(pulsating_dot(("working-header-dot", 0usize), colors.amber))
-            .child(label)
-    }
-
-    fn short_tool_pill_label(&self, tool: &ToolCall) -> String {
-        if let Some(diff) = tool.diffs.first() {
-            return diff
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| self.compact_title(&tool.title, 26));
-        }
-        if tool.kind == Kind::Read
-            && let Some(path) = tool.locations.first()
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        {
-            return name.to_string();
-        }
-        self.compact_title(&tool.title, 28)
+    pub(super) fn working_header(&self, _colors: Palette, _ready: bool, _worked_ms: Option<u64>) -> Stateful<Div> {
+        div().id("working-header")
     }
 
     /// One compact, clickable file chip: kind icon, name, and line counts.
@@ -868,64 +830,6 @@ impl Workspace {
                 s.set_side_open(true, true, cx);
             }))
             .child(label)
-    }
-
-    fn kanban_column(
-        colors: Palette,
-        title: &'static str,
-        dot_color: u32,
-        count: usize,
-        cards: Vec<AnyElement>,
-    ) -> Div {
-        col()
-            .flex_1()
-            .min_w(px(170.))
-            .rounded(px(colors.corner(10.)))
-            .bg(Hsla::from(rgb(colors.chrome)).opacity(0.58))
-            .border_1()
-            .border_color(rgb(colors.row_border))
-            .p(px(8.))
-            .gap(px(6.))
-            .child(
-                row()
-                    .w_full()
-                    .h(px(18.))
-                    .gap(px(6.))
-                    .items_center()
-                    .child(div().size(px(7.)).rounded_full().bg(rgb(dot_color)))
-                    .child(
-                        div()
-                            .text_size(px(crate::theme::scaled_ui(11.5)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.text))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono())
-                            .text_size(px(crate::theme::scaled_mono(10.5)))
-                            .text_color(rgb(colors.quiet))
-                            .child(count.to_string()),
-                    ),
-            )
-            .children(cards)
-    }
-
-    fn kanban_card(colors: Palette, id: SharedString) -> Stateful<Div> {
-        row()
-            .id(id)
-            .w_full()
-            .px(px(8.))
-            .py(px(6.))
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(colors.corner(7.)))
-            .bg(rgb(colors.panel))
-            .border_1()
-            .border_color(rgb(colors.row_border))
-            .cursor_pointer()
-            .hover(|s| s.border_color(rgb(colors.border)))
-            .active(|s| s.opacity(0.8))
     }
 
     /// The agent's plan as a calm checklist card: a muted check for done
@@ -1017,186 +921,193 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The Board: work grouped by what it did. Empty columns are left out so
-    /// the rest fill the width, and columns wrap in narrow panes. While live,
-    /// columns keep the newest cards so running tools stay in view. `None`
-    /// when the run has no tool calls to show.
-    fn activity_kanban_board(
+    /// Borderless indented list of activity steps: inline file edit lines
+    /// (`Edited <icon> file.rs +28 -65`), clickable tool rows, and quiet
+    /// thought notes. While live, caps to the newest steps so the running step
+    /// stays in view; clicking "+N more" reveals the full run.
+    fn activity_timeline_feed(
         &self,
+        window: &Window,
         colors: Palette,
         thread: &Thread,
         start: usize,
         end: usize,
         live: bool,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Div {
         let thread_id = thread.id;
         let slice = &thread.blocks[start..end];
         let board_key = (thread_id, start);
-        let cap = if self.open_boards.contains(&board_key) { usize::MAX } else { 6 };
-
-        // Collect matching tool indices first, then keep the first or the
-        // newest `cap` of them.
-        let mut explore_ix = Vec::new();
-        let mut run_ix = Vec::new();
-        for (offset, block) in slice.iter().enumerate() {
-            let Block::Tool(tool) = block else { continue };
-            if !tool.diffs.is_empty() {
-                continue;
-            }
-            if matches!(tool.kind, Kind::Read | Kind::Search | Kind::Fetch) {
-                explore_ix.push(start + offset);
-            } else {
-                run_ix.push(start + offset);
-            }
-        }
-        let window_of = |all: &[usize]| -> Vec<usize> {
-            if all.len() <= cap {
-                all.to_vec()
-            } else if live {
-                all[all.len() - cap..].to_vec()
-            } else {
-                all[..cap].to_vec()
-            }
+        let cap = if self.open_boards.contains(&board_key) {
+            usize::MAX
+        } else {
+            24
         };
 
-        let mut explored: Vec<AnyElement> = Vec::new();
-        for index in window_of(&explore_ix) {
-            let Some(Block::Tool(tool)) = thread.blocks.get(index) else { continue };
-            let key = (thread_id, index);
-            let verb = match tool.kind {
-                Kind::Read => "Read",
-                Kind::Search => "Search",
-                _ => "Fetch",
+        let mut indices: Vec<usize> = Vec::new();
+        for (offset, block) in slice.iter().enumerate() {
+            match block {
+                Block::Tool(_) => indices.push(start + offset),
+                Block::Thought(text) if !text.trim().is_empty() => indices.push(start + offset),
+                _ => {}
+            }
+        }
+
+        let total = indices.len();
+        let hidden = total.saturating_sub(cap);
+        let visible_indices: Vec<usize> = if hidden > 0 {
+            if live {
+                indices[total - cap..].to_vec()
+            } else {
+                indices[..cap].to_vec()
+            }
+        } else {
+            indices
+        };
+
+        let mut feed = col()
+            .w_full()
+            .ml(px(7.))
+            .pl(px(12.))
+            .border_l_1()
+            .border_color(Hsla::from(rgb(colors.border)).opacity(0.65))
+            .gap(px(2.));
+        if hidden > 0 && live {
+            feed = feed.child(Self::overflow_note(colors, board_key, hidden, cx));
+        }
+
+        let live_motion = live && !crate::motion::reduced();
+        for index in visible_indices {
+            let Some(block) = thread.blocks.get(index) else {
+                continue;
             };
-            let tip = middle_truncate(&tool.title, 180);
-            explored.push(
-                Self::kanban_card(colors, SharedString::from(format!("kanban-explore-{thread_id}-{index}")))
-                    .when(self.open_tools.contains(&key), |s| s.border_color(rgb(colors.border)))
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        if !s.open_tools.remove(&key) {
-                            s.open_tools.insert(key);
-                        }
-                        cx.notify();
-                    }))
-                    .when(tool.status == Status::Running, |s| s.child(Self::tool_status_glyph(colors, tool.status)))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(mono())
-                            .text_size(px(crate::theme::scaled_mono(10.5)))
-                            .text_color(rgb(colors.blue))
-                            .child(verb),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono())
-                            .text_size(px(crate::theme::scaled_mono(11.)))
-                            .text_color(rgb(colors.text))
-                            .child(self.short_tool_pill_label(tool)),
-                    )
-                    .into_any_element(),
-            );
+            match block {
+                Block::Tool(tool) if !tool.diffs.is_empty() => {
+                    for (diff_idx, diff) in tool.diffs.iter().enumerate() {
+                        let (adds, dels) =
+                            crate::model::count(diff.old.as_deref().unwrap_or(""), &diff.new);
+                        let verb = if diff.old.is_none() { "Created" } else { "Edited" };
+                        let (kind_icon, kind_tint) = super::file_kind::file_kind(&diff.path);
+                        let name = diff
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| super::tilde(&diff.path));
+                        let tip = super::tilde(&diff.path);
+                        let open_path = diff.path.clone();
+                        feed = feed.child(
+                            row()
+                                .id(SharedString::from(format!(
+                                    "tl-edit-{thread_id}-{index}-{diff_idx}"
+                                )))
+                                .h(px(24.))
+                                .px(px(4.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(colors.corner(4.)))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
+                                .active(|s| s.opacity(0.8))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.open(TabKind::Diff(open_path.clone()), cx)
+                                }))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(crate::theme::scaled_ui(12.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .child(verb),
+                                )
+                                .child(
+                                    Icon::empty()
+                                        .path(kind_icon)
+                                        .size(px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(kind_tint.color(colors))),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(crate::theme::scaled_ui(12.5)))
+                                        .text_color(rgb(colors.text))
+                                        .child(name),
+                                )
+                                .when(adds > 0 || dels > 0, |s| {
+                                    s.child(stat(colors, adds as u32, dels as u32))
+                                })
+                                .when(tool.status == Status::Failed, |s| {
+                                    s.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(rgb(colors.red_tint))
+                                            .font_family(mono())
+                                            .text_size(px(crate::theme::scaled_mono(10.)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.red))
+                                            .child("failed"),
+                                    )
+                                }),
+                        );
+                    }
+                }
+                Block::Tool(tool) => {
+                    let step = self.tool_timeline_step(window, colors, thread_id, index, tool, cx);
+                    feed = feed.child(if live_motion {
+                        crate::motion::entrance(
+                            SharedString::from(format!("tl-tool-enter-{thread_id}-{index}")),
+                            true,
+                            crate::motion::Surface::Accordion,
+                            step,
+                        )
+                        .into_any_element()
+                    } else {
+                        step.into_any_element()
+                    });
+                }
+                Block::Thought(text) => {
+                    let lines = thought_lines(text);
+                    let latest = lines.last().map(|s| s.as_ref()).unwrap_or("");
+                    let step = row()
+                        .h(px(22.))
+                        .px(px(4.))
+                        .gap(px(6.))
+                        .items_center()
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .text_color(rgb(colors.quiet))
+                        .child(div().flex_1().min_w_0().truncate().child(latest.to_string()));
+                    feed = feed.child(if live_motion {
+                        crate::motion::entrance(
+                            SharedString::from(format!("tl-thought-enter-{thread_id}-{index}")),
+                            true,
+                            crate::motion::Surface::Fade,
+                            step,
+                        )
+                        .into_any_element()
+                    } else {
+                        step.into_any_element()
+                    });
+                }
+                _ => {}
+            }
         }
 
-        let mut runs: Vec<AnyElement> = Vec::new();
-        for index in window_of(&run_ix) {
-            let Some(Block::Tool(tool)) = thread.blocks.get(index) else { continue };
-            let key = (thread_id, index);
-            let failed = tool.status == Status::Failed;
-            let tip = middle_truncate(&tool.title, 180);
-            runs.push(
-                Self::kanban_card(colors, SharedString::from(format!("kanban-run-{thread_id}-{index}")))
-                    .when(failed, |s| s.border_color(Hsla::from(rgb(colors.red)).opacity(0.6)))
-                    .when(self.open_tools.contains(&key) && !failed, |s| s.border_color(rgb(colors.border)))
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        if !s.open_tools.remove(&key) {
-                            s.open_tools.insert(key);
-                        }
-                        cx.notify();
-                    }))
-                    .child(Self::tool_status_glyph(colors, tool.status))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono())
-                            .text_size(px(crate::theme::scaled_mono(11.)))
-                            .text_color(rgb(if failed { colors.red } else { colors.text }))
-                            .child(self.compact_title(&tool.title, 40)),
-                    )
-                    .into_any_element(),
-            );
+        if hidden > 0 && !live {
+            feed = feed.child(Self::overflow_note(colors, board_key, hidden, cx));
         }
 
-        let edits = run_edits(slice);
-        let edit_cap = cap.min(6);
-        let mut edited: Vec<AnyElement> = edits
-            .iter()
-            .take(edit_cap)
-            .enumerate()
-            .map(|(i, (path, adds, dels))| {
-                self.edit_chip(
-                    colors,
-                    SharedString::from(format!("kanban-edit-{thread_id}-{start}-{i}")),
-                    path,
-                    *adds,
-                    *dels,
-                    true,
-                    cx,
-                )
-                .w_full()
-                .h(px(28.))
-                .rounded(px(colors.corner(7.)))
-                .into_any_element()
-            })
-            .collect();
-        if edits.len() > edit_cap {
-            edited.push(
-                Self::more_changes_link(
-                    colors,
-                    SharedString::from(format!("kanban-edit-more-{thread_id}-{start}")),
-                    format!("+{} more in Changes", edits.len() - edit_cap),
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-        if explore_ix.len() > explored.len() {
-            let more = explore_ix.len() - explored.len();
-            explored.push(Self::overflow_note(colors, board_key, more, cx));
-        }
-        if run_ix.len() > runs.len() {
-            let more = run_ix.len() - runs.len();
-            runs.push(Self::overflow_note(colors, board_key, more, cx));
-        }
-
-        if explore_ix.is_empty() && edits.is_empty() && run_ix.is_empty() {
-            return None;
-        }
-        let mut out = row().w_full().flex_wrap().gap(px(8.)).items_start();
-        if !explore_ix.is_empty() {
-            out = out.child(Self::kanban_column(colors, "Explored", colors.blue, explore_ix.len(), explored));
-        }
-        if !edits.is_empty() {
-            out = out.child(Self::kanban_column(colors, "Edited", colors.green, edits.len(), edited));
-        }
-        if !run_ix.is_empty() {
-            out = out.child(Self::kanban_column(colors, "Run & checks", colors.amber, run_ix.len(), runs));
-        }
-        Some(out)
+        feed
     }
 
-    /// One row per stretch of agent work: reads, thoughts, commands and file
-    /// edits together. Collapsed, it is a single summary line plus the files
-    /// it changed. Expanded or live, it opens the Board. The plan checklist
-    /// lives in the strip above the composer only, so it never shows twice.
+    /// One borderless disclosure row per stretch of agent work: reads,
+    /// thoughts, commands and file edits together. Collapsed, it is a single
+    /// quiet line (plus edited file chips on finished runs). Expanded, clean
+    /// indented step lines open right underneath without a heavy box border.
     pub(super) fn action_timeline_card(
         &self,
         window: &Window,
@@ -1211,48 +1122,167 @@ impl Workspace {
     ) -> Div {
         let thread_id = thread.id;
         let slice = &thread.blocks[start..end];
-        let elapsed_ms = turn_duration_for_run(&thread.blocks, end, live, thread.active_turn_worked_ms());
+        let elapsed_ms =
+            turn_duration_for_run(&thread.blocks, end, live, thread.active_turn_worked_ms());
         let edits = run_edits(slice);
         let (adds, dels) = edits.iter().fold((0, 0), |(a, d), e| (a + e.1, d + e.2));
-        let summary = action_card_summary(slice, live, elapsed_ms);
         let heavy_tok = heavy_tool_spike_tokens(slice);
+        let failed_count = slice
+            .iter()
+            .filter(|b| matches!(b, Block::Tool(t) if t.status == Status::Failed))
+            .count();
+        let turn_start = thread
+            .blocks
+            .iter()
+            .rposition(|b| matches!(b, Block::User(_)))
+            .map_or(0, |i| i + 1);
+        let show_turn_plan = !live
+            && !thread.plan.is_empty()
+            && start >= turn_start
+            && !thread.blocks[end..]
+                .iter()
+                .any(|b| matches!(b, Block::Thought(_) | Block::Tool(_)));
+        let plan_counts = ((show_turn_plan || live) && !thread.plan.is_empty()).then(|| {
+            let total = thread.plan.len();
+            let done = thread
+                .plan
+                .iter()
+                .filter(|(s, _)| *s == crate::agent::Step::Done)
+                .count();
+            (done, total)
+        });
+
+        let header_label = if live {
+            let (focus, _) = super::chat::live_turn_focus(
+                thread.ready,
+                thread.awaiting_user(),
+                slice,
+                &thread.plan,
+                |title, max| self.compact_title(title, max),
+            );
+            focus
+        } else {
+            action_card_summary(slice, false, None)
+        };
+        let duration_label = elapsed_ms.filter(|&ms| ms >= 1000).map(duration);
 
         let mut header = row()
             .id(SharedString::from(format!("summary-{thread_id}-{start}")))
-            .h(px(24.))
-            .px(px(6.))
-            .gap(px(6.))
+            .w_full()
+            .h(px(26.))
+            .px(px(4.))
+            .gap(px(8.))
             .items_center()
-            .rounded(px(colors.corner(4.)))
-            .font_family(mono())
-            .text_size(px(crate::theme::scaled_mono(11.5)))
-            .text_color(rgb(if expanded && collapsible { colors.text } else { colors.muted }))
-            .map(|s| {
-                if live {
-                    s.child(pulsating_dot(("work-live-dot", thread_id * 100_000 + start), colors.amber))
-                } else if collapsible {
-                    s.child(
-                        icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                            .size(px(11.5))
-                            .text_color(rgb(colors.quiet)),
-                    )
-                } else {
-                    s
-                }
+            .rounded(px(colors.corner(5.)))
+            .text_size(px(crate::theme::scaled_ui(12.5)))
+            .text_color(rgb(if live || expanded { colors.muted } else { colors.quiet }))
+            .when(live, |s| {
+                s.child(pulsating_dot(
+                    ("activity-live-dot", thread_id),
+                    colors.amber,
+                ))
             })
-            .child(div().min_w_0().truncate().child(summary))
-            .when(!live && !edits.is_empty(), |s| s.child(stat(colors, adds as u32, dels as u32)))
+            .child(div().min_w_0().truncate().child(header_label))
+            .when_some(plan_counts, |s, (done, total)| {
+                let label = if done == total {
+                    format!("{done}/{total} done")
+                } else {
+                    format!("{done}/{total}")
+                };
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(11.)))
+                        .text_color(rgb(if done == total {
+                            colors.green
+                        } else {
+                            colors.quiet
+                        }))
+                        .child(label),
+                )
+            })
+            .when_some(duration_label, |s, dur| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .text_color(rgb(colors.quiet))
+                        .child(dur),
+                )
+            })
+            .when(collapsible, |s| {
+                s.child(
+                    icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(px(11.5))
+                    .text_color(rgb(colors.quiet))
+                    .flex_shrink_0(),
+                )
+            })
+            .when(!live && !edits.is_empty(), |s| {
+                s.child(stat(colors, adds as u32, dels as u32))
+            })
+            .when(failed_count > 0, |s| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(rgb(colors.red_tint))
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.red))
+                        .child(format!("{failed_count} failed")),
+                )
+            })
             .when_some(heavy_tok, |s, tok| {
-                s.child(div().text_color(rgb(colors.quiet)).child("·")).child(heavy_tool_pill(
+                s.child(heavy_tool_pill(
                     colors,
                     SharedString::from(format!("heavy-tool-summary-{thread_id}-{start}")),
                     tok,
                 ))
+            })
+            .when(live, |s| {
+                s.child(div().flex_1())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("activity-esc-{thread_id}-{start}")))
+                            .flex_shrink_0()
+                            .h(px(20.))
+                            .px(px(5.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(colors.corner(5.)))
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(10.5)))
+                            .text_color(rgb(colors.quiet))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.text_color(rgb(colors.red))
+                                    .bg(Hsla::from(rgb(colors.red_tint)).opacity(0.6))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.stop(cx);
+                            }))
+                            .child("esc to interrupt"),
+                    )
             });
+
         if collapsible {
             header = header
                 .cursor_pointer()
-                .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.5)).text_color(rgb(colors.text)))
+                .hover(|s| {
+                    s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45))
+                        .text_color(rgb(colors.text))
+                })
                 .active(|s| s.opacity(0.8))
                 .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                     let key = (thread_id, start);
@@ -1271,11 +1301,11 @@ impl Workspace {
                 }));
         }
 
-        if !live && !expanded {
-            // Collapsed: the outcome stays visible as file chips under the line.
+        if !expanded {
+            // Collapsed: on finished runs, keep edited file chips visible right under the line.
             const CHIPS: usize = 5;
-            let chips = (!edits.is_empty()).then(|| {
-                let mut chips_row = row().pl(px(23.)).pt(px(2.)).gap(px(5.)).flex_wrap();
+            let chips = (!live && !edits.is_empty()).then(|| {
+                let mut chips_row = row().pl(px(14.)).pt(px(2.)).gap(px(5.)).flex_wrap();
                 for (i, (path, a, d)) in edits.iter().take(CHIPS).enumerate() {
                     chips_row = chips_row.child(self.edit_chip(
                         colors,
@@ -1300,46 +1330,31 @@ impl Workspace {
             return col().my(px(2.)).child(header).children(chips);
         }
 
-        let body = match self.activity_kanban_board(colors, thread, start, end, live, cx) {
-            Some(board) => {
-                let mut panel = col().w_full().gap(px(6.)).child(board);
-                // Tool output opened from a card shows under the board.
-                for (offset, block) in slice.iter().enumerate() {
-                    let index = start + offset;
-                    if let Block::Tool(tool) = block
-                        && tool.diffs.is_empty()
-                        && self.open_tools.contains(&(thread_id, index))
-                    {
-                        panel = panel.child(self.tool_timeline_step(window, colors, thread_id, index, tool, cx));
-                    }
-                }
-                panel
-            }
-            // Thinking only, no tool calls yet: show the thought lines.
-            None => {
-                let mut thoughts = col().pl(px(10.)).gap(px(2.));
-                for (offset, block) in slice.iter().enumerate() {
-                    if let Block::Thought(text) = block {
-                        thoughts = thoughts.child(self.thought_block(colors, thread_id, start + offset, text, cx));
-                    }
-                }
-                thoughts
-            }
-        };
+        let feed = self.activity_timeline_feed(window, colors, thread, start, end, live, cx);
 
         // While the turn runs, only the live group is bounded and follows its
-        // newest step. When the turn ends it falls back to the normal card.
+        // newest step. When the turn ends it falls back to the normal list.
         let body = if live {
             self.live_activity.window(
                 (thread_id, start),
-                body.into_any_element(),
+                feed.into_any_element(),
                 super::live_activity::max_height(window.viewport_size().height),
                 super::live_activity::fade_color(&colors),
                 crate::motion::reduced(),
             )
         } else {
-            body.into_any_element()
+            feed.into_any_element()
         };
+
+        let checklist = show_turn_plan.then(|| {
+            Self::plan_checklist(
+                colors,
+                thread_id,
+                "activity-plan-step",
+                &thread.plan,
+                false,
+            )
+        });
 
         let summary_key = (thread_id, start);
         let motion_id = self.summary_detail_motion.get(&summary_key).copied();
@@ -1352,15 +1367,20 @@ impl Workspace {
             crate::motion::Surface::Instant
         };
 
-        col().my(px(4.)).gap(px(6.)).child(header).child(crate::motion::entrance(
-            SharedString::from(format!(
-                "timeline-body-{thread_id}-{start}-{}",
-                motion_id.map_or(0, super::MotionAction::id)
-            )),
-            true,
-            surface,
-            body,
-        ))
+        col()
+            .my(px(3.))
+            .gap(px(4.))
+            .children(checklist)
+            .child(header)
+            .child(crate::motion::entrance(
+                SharedString::from(format!(
+                    "timeline-body-{thread_id}-{start}-{}",
+                    motion_id.map_or(0, super::MotionAction::id)
+                )),
+                true,
+                surface,
+                body,
+            ))
     }
 
     fn tool_timeline_step(
@@ -1394,16 +1414,24 @@ impl Workspace {
         let read_path = (tool.kind == Kind::Read)
             .then(|| tool.locations.first())
             .flatten();
-        let verb = match tool.kind {
-            Kind::Think => "Think",
-            Kind::Read => "Read",
-            Kind::Search => "Search",
-            Kind::Execute => "Run",
-            Kind::Edit => "Edit",
-            Kind::Delete => "Delete",
-            Kind::Move => "Move",
-            Kind::Fetch => "Fetch",
-            Kind::Other => "Tool",
+        let verb = match (tool.kind, tool.status == Status::Running) {
+            (Kind::Think, _) => "Thinking",
+            (Kind::Read, true) => "Reading",
+            (Kind::Read, false) => "Read",
+            (Kind::Search, true) => "Searching",
+            (Kind::Search, false) => "Searched",
+            (Kind::Execute, true) => "Running",
+            (Kind::Execute, false) => "Ran",
+            (Kind::Edit, true) => "Editing",
+            (Kind::Edit, false) => "Edited",
+            (Kind::Delete, true) => "Deleting",
+            (Kind::Delete, false) => "Deleted",
+            (Kind::Move, true) => "Moving",
+            (Kind::Move, false) => "Moved",
+            (Kind::Fetch, true) => "Fetching",
+            (Kind::Fetch, false) => "Fetched",
+            (Kind::Other, true) => "Running",
+            (Kind::Other, false) => "Ran",
         };
 
         let group = SharedString::from(format!("tool-{thread}-{index}"));
@@ -1411,21 +1439,33 @@ impl Workspace {
             .id(("tool", index))
             .group(group.clone())
             .h(px(24.))
-            .px(px(6.))
+            .px(px(4.))
             .gap(px(6.))
             .rounded(px(colors.corner(4.)))
             .items_center()
-            .font_family(mono())
-            .text_size(px(crate::theme::scaled_mono(11.5)))
+            .text_size(px(crate::theme::scaled_ui(12.5)))
             .text_color(rgb(colors.muted))
             .cursor_pointer()
             .when(tool.status == Status::Running, |s| {
-                s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45))
+                s.bg(Hsla::from(rgb(colors.hover)).opacity(0.35))
             })
-            .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65)))
-            .when(open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.65)))
-            .child(Self::tool_status_glyph(colors, tool.status))
-            .child(div().flex_shrink_0().text_color(rgb(colors.quiet)).child(verb))
+            .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.5)))
+            .when(open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.5)))
+            .when(matches!(tool.status, Status::Running | Status::Failed), |s| {
+                s.child(Self::tool_status_glyph(colors, tool.status))
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(if tool.status == Status::Running {
+                        colors.text
+                    } else if tool.status == Status::Failed {
+                        colors.red
+                    } else {
+                        colors.muted
+                    }))
+                    .child(verb),
+            )
             .when_some(read_path, |s, path| {
                 let (kind_icon, kind_tint) = super::file_kind::file_kind(path);
                 s.child(
@@ -1446,8 +1486,29 @@ impl Workspace {
                 .min_w_0()
                 .font_family(mono())
                 .text_size(px(crate::theme::scaled_mono(11.5)))
-                .text_color(rgb(if open { colors.text } else { colors.muted })),
+                .text_color(rgb(if tool.status == Status::Failed {
+                    colors.red
+                } else if open || tool.status == Status::Running {
+                    colors.text
+                } else {
+                    colors.muted
+                })),
             )
+            .when(tool.status == Status::Failed, |s| {
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(rgb(colors.red_tint))
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.red))
+                        .child("failed"),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()

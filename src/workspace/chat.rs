@@ -198,7 +198,7 @@ fn meta(colors: Palette, text: String) -> Div {
 fn is_suppressed_permission(block: &Block) -> bool {
     matches!(
         block,
-        Block::Permission(p) if p.chosen.is_some() && p.allowed() == Some(true)
+        Block::Permission(p) if p.chosen.is_some() && p.allowed() == Some(true) && !p.keep_inline
     )
 }
 
@@ -1478,16 +1478,42 @@ impl Workspace {
         };
         let on_link = self.link_opener(cx);
         match row_spec {
-            TranscriptRow::Activity { start, end, live } => self
-                .action_timeline_card(window, colors, thread, start, end, live, false, true, cx)
-                .into_any_element(),
+            TranscriptRow::Activity { start, end, live } => {
+                let expanded = if live {
+                    !self.open_summaries.contains(&(thread.id, start))
+                } else {
+                    true
+                };
+                self.action_timeline_card(window, colors, thread, start, end, live, live, expanded, cx)
+                    .into_any_element()
+            }
             TranscriptRow::Summary {
                 start,
                 end,
                 expanded,
-            } => self
-                .action_timeline_card(window, colors, thread, start, end, false, true, expanded, cx)
-                .into_any_element(),
+            } => {
+                let card = self.action_timeline_card(
+                    window, colors, thread, start, end, false, true, expanded, cx,
+                );
+                if expanded {
+                    card.into_any_element()
+                } else {
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(card)
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(10.))
+                                .border_color(Palette::fold_lens_marker(0.65)),
+                        )
+                        .into_any_element()
+                }
+            }
             TranscriptRow::Block { index, footer } => {
                 let Some(block) = thread.blocks.get(index) else {
                     return div().into_any_element();
@@ -1588,10 +1614,13 @@ impl Workspace {
                         .tool_block(window, colors, thread.id, index, tool, cx)
                         .into_any_element(),
                     Block::Permission(permission) => {
-                        if permission.chosen.is_some() && permission.allowed() == Some(true) {
+                        if permission.chosen.is_some()
+                            && permission.allowed() == Some(true)
+                            && !permission.keep_inline
+                        {
                             div().into_any_element()
                         } else {
-                            self.permission_block(colors, permission, cx)
+                            self.permission_block(window, colors, permission, cx)
                                 .into_any_element()
                         }
                     }
@@ -1813,153 +1842,284 @@ impl Workspace {
     fn chat_plan_card(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
         use crate::agent::Step;
         let busy = thread.state.busy();
-        let has_plan = !thread.plan.is_empty();
-        if !busy && !has_plan {
+        if !busy {
             return None;
         }
-        let open = self.chat_plan_open;
+        let has_plan = !thread.plan.is_empty();
         let elapsed_label = thread
             .active_turn_worked_ms()
             .filter(|&ms| ms >= 1000)
             .map(duration);
 
-        let left_slot: AnyElement = if has_plan {
-            let total = thread.plan.len();
-            let done = thread.plan.iter().filter(|(s, _)| *s == Step::Done).count();
-            let active_step = thread
-                .plan
-                .iter()
-                .find(|(s, _)| *s == Step::Doing)
-                .map(|(_, text)| text.as_str());
-            let all_done = done == total;
-            let header_status: AnyElement = if active_step.is_some() && busy {
-                working_dots(("chat-plan-header", thread.id), colors.muted)
-            } else if all_done {
-                icon(IconName::CircleCheck)
-                    .size(px(14.))
-                    .text_color(rgb(colors.quiet))
-                    .into_any_element()
-            } else {
-                div()
-                    .size(px(14.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(colors.muted))
-                    .into_any_element()
-            };
-            let header_title = if !open {
-                active_step
+        let total = thread.plan.len();
+        let done = thread.plan.iter().filter(|(s, _)| *s == Step::Done).count();
+        let turn_blocks = active_turn_blocks(thread);
+        let (live_focus, failed_count) = live_turn_focus(
+            thread.ready,
+            thread.awaiting_user(),
+            turn_blocks,
+            &thread.plan,
+            |title, max| self.compact_title(title, max),
+        );
+
+        let live_files = if self.settings.activity == ActivityMode::Hidden {
+            active_turn_file_transitions(thread)
+        } else {
+            Vec::new()
+        };
+        let has_live_files = !live_files.is_empty();
+
+        let mut container = col().w_full().gap(px(6.));
+
+        if has_plan {
+            container = container.child(Self::plan_checklist(
+                colors,
+                thread.id,
+                "chat-plan-step",
+                &thread.plan,
+                busy,
+            ));
+        }
+
+        if !live_files.is_empty() {
+            const LIVE_FILE_LIMIT: usize = 6;
+            let visible = live_files.len().min(LIVE_FILE_LIMIT);
+            let overflow = live_files.len().saturating_sub(visible);
+            let mut file_strip = row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(6.))
+                .items_center();
+            for (idx, file) in live_files.into_iter().take(visible).enumerate() {
+                let is_running = matches!(file.status, Status::Running | Status::Pending);
+                let is_failed = file.status == Status::Failed;
+                let border_col = if is_running {
+                    Hsla::from(rgb(colors.amber)).opacity(0.45)
+                } else if is_failed {
+                    Hsla::from(rgb(colors.red)).opacity(0.45)
+                } else {
+                    rgb(colors.row_border).into()
+                };
+                let status_mark: AnyElement = if is_running {
+                    pulsating_dot(
+                        ("live-file-dot", thread.id.saturating_mul(64).saturating_add(idx)),
+                        colors.amber,
+                    )
+                } else if is_failed {
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(colors.red))
+                        .into_any_element()
+                } else {
+                    icon(IconName::CircleCheck)
+                        .size(px(12.))
+                        .text_color(rgb(colors.green))
+                        .into_any_element()
+                };
+                let name = file
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| if all_done { "All tasks done".into() } else { "Tasks".into() })
-            } else if all_done {
-                "Tasks · All done".into()
+                    .unwrap_or_else(|| super::tilde(&file.path));
+                let tip = super::tilde(&file.path);
+                let open_path = file.path.clone();
+                file_strip = file_strip.child(
+                    row()
+                        .id(("live-file-pill", thread.id.saturating_mul(64).saturating_add(idx)))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(colors.corner(7.)))
+                        .border_1()
+                        .border_color(border_col)
+                        .bg(Hsla::from(rgb(colors.panel)).opacity(0.65))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(colors.hover))
+                                .border_color(rgb(colors.border))
+                        })
+                        .active(|s| s.opacity(0.85))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.open(TabKind::File(open_path.clone()), cx);
+                        }))
+                        .child(status_mark)
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::scaled_ui(11.5)))
+                                .text_color(rgb(if is_running {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                }))
+                                .child(name),
+                        )
+                        .when(file.adds > 0 || file.dels > 0, |s| {
+                            s.child(
+                                row()
+                                    .gap(px(3.))
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_mono(10.5)))
+                                    .when(file.adds > 0, |s| {
+                                        s.child(
+                                            div()
+                                                .text_color(rgb(colors.green))
+                                                .child(format!("+{}", file.adds)),
+                                        )
+                                    })
+                                    .when(file.dels > 0, |s| {
+                                        s.child(
+                                            div()
+                                                .text_color(rgb(colors.red))
+                                                .child(format!("-{}", file.dels)),
+                                        )
+                                    }),
+                            )
+                        }),
+                );
+            }
+            if overflow > 0 {
+                file_strip = file_strip.child(
+                    row()
+                        .id(("live-file-more", thread.id))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .items_center()
+                        .rounded(px(colors.corner(7.)))
+                        .border_1()
+                        .border_color(rgb(colors.row_border))
+                        .bg(Hsla::from(rgb(colors.panel)).opacity(0.5))
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                        .text_color(rgb(colors.muted))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.side = Side::Changes;
+                            s.set_side_open(true, true, cx);
+                        }))
+                        .child(format!("+{overflow} more")),
+                );
+            }
+            container = container.child(file_strip);
+        }
+
+        let trailing_detail: Option<(SharedString, Hsla)> = {
+            let mut parts: Vec<String> = Vec::new();
+            if has_plan {
+                parts.push(format!("{done}/{total}"));
+            }
+            if let Some(dur) = elapsed_label {
+                parts.push(dur);
+            }
+            if parts.is_empty() {
+                None
             } else {
-                "Tasks".into()
-            };
-            row()
+                Some((parts.join(" · ").into(), rgb(colors.quiet).into()))
+            }
+        };
+
+        let has_live_transcript_activity = self.settings.activity != ActivityMode::Hidden
+            && turn_blocks.iter().any(is_activity);
+
+        if has_live_transcript_activity {
+            if !has_plan && !has_live_files {
+                return None;
+            }
+            return Some(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px_5()
+                    .pb(px(6.))
+                    .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(container)),
+            );
+        }
+
+        let focus_left: AnyElement = if !has_plan && has_live_transcript_activity {
+            div()
+                .id("chat-plan-toggle")
+                .debug_selector(|| "chat-plan-toggle".into())
+                .flex_1()
+                .min_w_0()
+                .into_any_element()
+        } else {
+            let mut left = row()
                 .id("chat-plan-toggle")
                 .debug_selector(|| "chat-plan-toggle".into())
                 .flex_1()
                 .min_w_0()
                 .h(px(24.))
                 .px(px(4.))
-                .gap(px(6.))
+                .gap(px(7.))
                 .items_center()
                 .rounded(px(colors.corner(6.)))
-                .cursor_pointer()
-                .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.5)))
-                .active(|s| s.opacity(0.8))
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.chat_plan_open = !s.chat_plan_open;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w(px(14.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(header_status),
-                )
-                .child(
-                    one_line(header_title, 18.)
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono())
-                        .text_size(px(crate::theme::scaled_mono(11.5)))
-                        .text_color(rgb(if !open && active_step.is_some() {
-                            colors.text
-                        } else {
-                            colors.muted
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(mono())
-                        .text_size(px(crate::theme::scaled_mono(10.5)))
-                        .text_color(rgb(colors.quiet))
-                        .child(format!("{done}/{total}")),
-                )
-                .child(
-                    icon(if open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(px(12.))
-                    .text_color(rgb(colors.quiet)),
-                )
-                .into_any_element()
-        } else {
-            let phase = if !thread.ready {
-                "Starting agent…".to_string()
-            } else if let Some(tool_title) = thread.blocks.iter().rev().find_map(|b| match b {
-                Block::Tool(t) if t.status == Status::Running => {
-                    Some(self.compact_title(&t.title, 56))
-                }
-                _ => None,
-            }) {
-                tool_title
-            } else if let Some(thought) = thread.blocks.iter().rev().find_map(|b| match b {
-                Block::Thought(text) => super::activity_cards::thought_lines(text).last().map(|l| middle_truncate(l.as_ref(), 56)),
-                _ => None,
-            }) {
-                thought
-            } else {
-                "Running".to_string()
-            };
-            row()
-                .flex_1()
-                .min_w_0()
-                .gap(px(6.))
-                .items_center()
                 .child(pulsating_dot(("chat-live-dot", thread.id), colors.amber))
                 .child(
-                    one_line(phase, 18.)
+                    line_with_detail(live_focus, trailing_detail, 18.)
                         .flex_1()
                         .min_w_0()
-                        .font_family(mono())
-                        .text_size(px(crate::theme::scaled_mono(11.5)))
+                        .text_size(px(crate::theme::scaled_ui(12.5)))
                         .text_color(rgb(colors.muted)),
-                )
-                .into_any_element()
+                );
+            if has_plan {
+                let plan_open = self.chat_plan_open;
+                left = left
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.6)).text_color(rgb(colors.text)))
+                    .active(|s| s.opacity(0.85))
+                    .tooltip(move |w, cx| {
+                        Tooltip::new(if plan_open {
+                            "Hide checklist"
+                        } else {
+                            "Show checklist"
+                        })
+                        .build(w, cx)
+                    })
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.chat_plan_open = !s.chat_plan_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        icon(if plan_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronUp
+                        })
+                        .size(px(11.5))
+                        .text_color(rgb(colors.quiet))
+                        .flex_shrink_0(),
+                    );
+            }
+            left.into_any_element()
         };
 
-        let header = row()
+        let focus_row = row()
+            .w_full()
             .min_h(px(24.))
+            .px(px(2.))
             .gap(px(8.))
             .items_center()
-            .child(left_slot)
-            .when_some(elapsed_label.filter(|_| busy), |s, dur| {
+            .child(focus_left)
+            .when(failed_count > 0, |s| {
                 s.child(
                     div()
+                        .id(("chat-live-failed", thread.id))
                         .flex_shrink_0()
+                        .h(px(20.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .bg(rgb(colors.red_tint))
                         .font_family(mono())
-                        .text_size(px(crate::theme::scaled_mono(11.)))
-                        .text_color(rgb(colors.quiet))
-                        .child(dur),
+                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.red))
+                        .child(format!("{failed_count} failed")),
                 )
             })
             .when(busy, |s| {
@@ -1976,36 +2136,25 @@ impl Workspace {
                         .text_size(px(crate::theme::scaled_mono(10.5)))
                         .text_color(rgb(colors.quiet))
                         .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(colors.red)).bg(Hsla::from(rgb(colors.red_tint)).opacity(0.6)))
+                        .hover(|s| {
+                            s.text_color(rgb(colors.red))
+                                .bg(Hsla::from(rgb(colors.red_tint)).opacity(0.6))
+                        })
                         .active(|s| s.opacity(0.8))
                         .on_click(cx.listener(|s, _, _, cx| s.stop(cx)))
                         .child("esc to interrupt"),
                 )
             });
 
-        let mut strip = col()
-            .w_full()
-            .px(px(6.))
-            .py(px(4.))
-            .border_t_1()
-            .border_color(rgb(colors.row_border))
-            .child(header);
-
-        if has_plan && open {
-            strip = strip.child(
-                div()
-                    .mt(px(4.))
-                    .mb(px(2.))
-                    .child(Self::plan_checklist(colors, thread.id, "chat-plan-step", &thread.plan, busy)),
-            );
-        }
+        container = container.child(focus_row);
 
         Some(
             div()
                 .flex_shrink_0()
                 .w_full()
                 .px_5()
-                .child(div().w_full().max_w(px(COLUMN)).mx_auto().px(px(14.)).child(strip)),
+                .pb(px(6.))
+                .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(container)),
         )
     }
 
@@ -2402,6 +2551,45 @@ impl Workspace {
                         })),
                 )
         });
+        let scrolled_from_top = self.transcript.offset().y < px(-4.);
+        let max_scroll = self.transcript.max_offset().height;
+        let scrolled_from_bottom =
+            max_scroll > px(4.) && self.transcript.offset().y > -max_scroll + px(4.);
+        let top_tint: Hsla =
+            rgb(colors.gradient.map(|g| g.from).unwrap_or(colors.background)).into();
+        let bottom_tint: Hsla =
+            rgb(colors.gradient.map(|g| g.to).unwrap_or(colors.background)).into();
+        let fade_alpha = if colors.glass() { 0.28 } else { 0.56 };
+        let top_scroll_fade = scrolled_from_top.then(|| {
+            let marker = colors.progressive_blur_top(window);
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(22.))
+                .border_color(marker)
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(top_tint.opacity(fade_alpha), 0.),
+                    linear_color_stop(top_tint.opacity(0.), 1.),
+                ))
+        });
+        let bottom_composer_blur = scrolled_from_bottom.then(|| {
+            let marker = colors.progressive_blur_bottom(window);
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(32.))
+                .border_color(marker)
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(bottom_tint.opacity(0.), 0.),
+                    linear_color_stop(bottom_tint.opacity(fade_alpha), 1.),
+                ))
+        });
         col()
             .id(CHAT_DROP)
             .group(CHAT_DROP)
@@ -2411,7 +2599,7 @@ impl Workspace {
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 s.insert_dropped_paths(paths.paths(), window, cx);
             }))
-            .child(div().relative().flex_1().min_h_0().child(transcript).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
+            .child(div().relative().flex_1().min_h_0().child(transcript).children(top_scroll_fade).children(bottom_composer_blur).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
                 let view = self.transcript.bounds();
@@ -2446,12 +2634,291 @@ impl Workspace {
                     self.snow_typing_u,
                 ))
             })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(colors.corner(10.)))
+                    .group_drag_over::<ExternalPaths>(CHAT_DROP, move |s| {
+                        s.border_color(colors.drop_lens_marker(0.85))
+                            .bg(Hsla::from(rgb(colors.blue)).opacity(0.05))
+                    }),
+            )
             .into_any_element()
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveFileTransition {
+    path: PathBuf,
+    status: Status,
+    adds: usize,
+    dels: usize,
+}
+
+fn active_turn_blocks(thread: &Thread) -> &[Block] {
+    let turn_start = thread
+        .blocks
+        .iter()
+        .rposition(|b| matches!(b, Block::User(_)))
+        .map_or(0, |i| i + 1);
+    &thread.blocks[turn_start..]
+}
+
+pub(super) fn live_turn_focus(
+    ready: bool,
+    awaiting_user: bool,
+    turn_blocks: &[Block],
+    plan: &[(crate::agent::Step, String)],
+    compact_title: impl Fn(&str, usize) -> String,
+) -> (String, usize) {
+    let failed_count = turn_blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Tool(t) if t.status == Status::Failed))
+        .count();
+
+    if !ready {
+        return ("Starting agent…".to_string(), failed_count);
+    }
+    if awaiting_user {
+        return ("Waiting for your approval…".to_string(), failed_count);
+    }
+    if let Some(tool_title) = turn_blocks.iter().rev().find_map(|b| match b {
+        Block::Tool(t) if t.status == Status::Running => Some(compact_title(&t.title, 64)),
+        _ => None,
+    }) {
+        return (tool_title, failed_count);
+    }
+
+    // Only surface a thought if it arrived after the most recent tool call in this turn,
+    // so an older thought never stays stuck after a tool finishes.
+    let last_tool_idx = turn_blocks
+        .iter()
+        .rposition(|b| matches!(b, Block::Tool(_)));
+    let thought_after_tool = turn_blocks
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, b)| {
+            if last_tool_idx.is_some_and(|t_idx| idx < t_idx) {
+                return None;
+            }
+            match b {
+                Block::Thought(text) => super::activity_cards::thought_lines(text)
+                    .last()
+                    .map(|l| middle_truncate(l.as_ref(), 64)),
+                _ => None,
+            }
+        });
+    if let Some(thought) = thought_after_tool {
+        return (thought, failed_count);
+    }
+
+    if let Some((_, step)) = plan.iter().find(|(s, _)| *s == crate::agent::Step::Doing) {
+        return (step.clone(), failed_count);
+    }
+
+    ("Thinking…".to_string(), failed_count)
+}
+
+fn active_turn_file_transitions(thread: &Thread) -> Vec<LiveFileTransition> {
+    active_blocks_file_transitions(active_turn_blocks(thread))
+}
+
+fn active_blocks_file_transitions(blocks: &[Block]) -> Vec<LiveFileTransition> {
+    let mut files: Vec<LiveFileTransition> = Vec::new();
+    let mut upsert = |path: &PathBuf, status: Status, adds: usize, dels: usize| {
+        if let Some(entry) = files.iter_mut().find(|f| &f.path == path) {
+            entry.adds += adds;
+            entry.dels += dels;
+            if matches!(status, Status::Running | Status::Pending) {
+                entry.status = Status::Running;
+            } else if !matches!(entry.status, Status::Running | Status::Pending) {
+                entry.status = status;
+            }
+        } else {
+            let norm_status = if status == Status::Pending {
+                Status::Running
+            } else {
+                status
+            };
+            files.push(LiveFileTransition {
+                path: path.clone(),
+                status: norm_status,
+                adds,
+                dels,
+            });
+        }
+    };
+
+    for block in blocks {
+        let Block::Tool(t) = block else { continue };
+        let is_mutation = matches!(
+            t.kind,
+            crate::agent::Kind::Edit | crate::agent::Kind::Delete | crate::agent::Kind::Move
+        ) || !t.diffs.is_empty();
+        if !is_mutation {
+            continue;
+        }
+        if !t.diffs.is_empty() {
+            for diff in &t.diffs {
+                let (adds, dels) = crate::model::count(diff.old.as_deref().unwrap_or(""), &diff.new);
+                upsert(&diff.path, t.status, adds, dels);
+            }
+        } else {
+            for loc in &t.locations {
+                upsert(loc, t.status, 0, 0);
+            }
+        }
+    }
+    files
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_turn_focus_avoids_stale_thoughts_and_surfaces_failures() {
+        use crate::agent::{Kind, Status, Step};
+        use crate::model::{Block, ToolCall};
+
+        let stale_thought = Block::Thought("Checking startup design".into());
+        let done_tool = Block::Tool(ToolCall {
+            id: "1".into(),
+            title: "cargo check".into(),
+            kind: Kind::Execute,
+            status: Status::Done,
+            diffs: vec![],
+            output: String::new(),
+            locations: vec![],
+        });
+        let failed_tool = Block::Tool(ToolCall {
+            id: "2".into(),
+            title: "cargo test".into(),
+            kind: Kind::Execute,
+            status: Status::Failed,
+            diffs: vec![],
+            output: String::new(),
+            locations: vec![],
+        });
+        let running_tool = Block::Tool(ToolCall {
+            id: "3".into(),
+            title: "Edit src/workspace/chat.rs".into(),
+            kind: Kind::Edit,
+            status: Status::Running,
+            diffs: vec![],
+            output: String::new(),
+            locations: vec![],
+        });
+        let plan = vec![
+            (Step::Done, "Read files".to_string()),
+            (Step::Doing, "Implement timeline".to_string()),
+        ];
+
+        // Older thought before a completed tool must NOT stay stuck; falls back to active plan step.
+        let (focus, failed) = super::live_turn_focus(
+            true,
+            false,
+            &[stale_thought.clone(), done_tool.clone(), failed_tool.clone()],
+            &plan,
+            |t, _| t.to_string(),
+        );
+        assert_eq!(focus, "Implement timeline");
+        assert_eq!(failed, 1);
+
+        // Fresh thought after the last tool IS surfaced.
+        let fresh_thought = Block::Thought("Drafting timeline rail".into());
+        let (focus, failed) = super::live_turn_focus(
+            true,
+            false,
+            &[stale_thought.clone(), done_tool.clone(), fresh_thought],
+            &plan,
+            |t, _| t.to_string(),
+        );
+        assert_eq!(focus, "Drafting timeline rail");
+        assert_eq!(failed, 0);
+
+        // Running tool takes priority over plan step and thoughts, while still counting prior failures.
+        let (focus, failed) = super::live_turn_focus(
+            true,
+            false,
+            &[stale_thought, failed_tool, running_tool],
+            &plan,
+            |t, _| t.to_string(),
+        );
+        assert_eq!(focus, "Edit src/workspace/chat.rs");
+        assert_eq!(failed, 1);
+
+        // Pending approval takes priority over everything once ready.
+        let (focus, _) = super::live_turn_focus(true, true, &[done_tool], &plan, |t, _| t.to_string());
+        assert_eq!(focus, "Waiting for your approval…");
+    }
+
+    #[test]
+    fn live_file_transitions_track_active_turn_mutations() {
+        let old_turn = Block::Tool(ToolCall {
+            id: "0".into(),
+            title: "Edit old.rs".into(),
+            kind: Kind::Edit,
+            status: Status::Done,
+            diffs: vec![crate::agent::FileDiff {
+                path: std::path::PathBuf::from("src/old.rs"),
+                old: Some("a\n".into()),
+                new: "b\n".into(),
+            }],
+            output: String::new(),
+            locations: vec![],
+        });
+        let read_only = Block::Tool(ToolCall {
+            id: "1".into(),
+            title: "Read a.rs".into(),
+            kind: Kind::Read,
+            status: Status::Done,
+            diffs: vec![],
+            output: String::new(),
+            locations: vec![std::path::PathBuf::from("src/a.rs")],
+        });
+        let done_edit = Block::Tool(ToolCall {
+            id: "2".into(),
+            title: "Edit chat.rs".into(),
+            kind: Kind::Edit,
+            status: Status::Done,
+            diffs: vec![crate::agent::FileDiff {
+                path: std::path::PathBuf::from("src/chat.rs"),
+                old: Some("one\ntwo\n".into()),
+                new: "one\nthree\nfour\n".into(),
+            }],
+            output: String::new(),
+            locations: vec![],
+        });
+        let running_edit = Block::Tool(ToolCall {
+            id: "3".into(),
+            title: "Edit workspace.rs".into(),
+            kind: Kind::Edit,
+            status: Status::Running,
+            diffs: vec![],
+            output: String::new(),
+            locations: vec![std::path::PathBuf::from("src/workspace.rs")],
+        });
+        let blocks = vec![
+            old_turn,
+            Block::User(Message::now("next")),
+            read_only,
+            done_edit,
+            running_edit,
+        ];
+        let turn_start = blocks
+            .iter()
+            .rposition(|b| matches!(b, Block::User(_)))
+            .map_or(0, |i| i + 1);
+        let got = super::active_blocks_file_transitions(&blocks[turn_start..]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].path, std::path::PathBuf::from("src/chat.rs"));
+        assert_eq!(got[0].status, Status::Done);
+        assert_eq!((got[0].adds, got[0].dels), (2, 1));
+        assert_eq!(got[1].path, std::path::PathBuf::from("src/workspace.rs"));
+        assert_eq!(got[1].status, Status::Running);
+    }
+
     #[test]
     fn tool_output_images_are_drawn_not_listed() {
         let dir = std::env::temp_dir().join(format!("chat-tool-images-{}", std::process::id()));
@@ -2817,6 +3284,10 @@ mod tests {
                 ],
                 chosen: chosen.map(str::to_string),
                 tool: format!("t-{id}"),
+                requested_at: None,
+                answered_at: None,
+                completed_at: None,
+                keep_inline: false,
             })
         };
 

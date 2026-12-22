@@ -12,13 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DURATION: Duration = Duration::from_millis(480);
 const LAUNCH_WINDOW: Duration = Duration::from_millis(1500);
 
 struct Launch {
     from: Bounds<Pixels>,
     captured: Instant,
-    animation: Option<(Instant, Point<Pixels>)>,
+    animation: Option<(crate::motion::Spring, Point<Pixels>)>,
 }
 
 #[derive(Clone, Default)]
@@ -64,22 +63,26 @@ impl ComposerMotion {
             *state = None;
             return (Point::default(), false);
         }
-        let (started, delta) = *launch.animation.get_or_insert_with(|| {
+        let (spring, delta) = launch.animation.get_or_insert_with(|| {
             (
-                now,
+                crate::motion::Spring::new(0.0, 1.0, now),
                 point(
                     launch.from.center().x - to.center().x,
                     launch.from.top() - to.top(),
                 ),
             )
         });
-        let elapsed = now.saturating_duration_since(started);
-        if elapsed >= DURATION || (delta.x.abs() < px(1.) && delta.y.abs() < px(1.)) {
+        let delta = *delta;
+        if delta.x.abs() < px(1.) && delta.y.abs() < px(1.) {
             *state = None;
             return (Point::default(), false);
         }
-        let t = elapsed.as_secs_f32() / DURATION.as_secs_f32();
-        let remaining = 1. - crate::motion::ease_out_natural(t);
+        let (progress, active) = spring.step(crate::motion::SpringConfig::composer(), now, false);
+        if !active {
+            *state = None;
+            return (Point::default(), false);
+        }
+        let remaining = (1. - progress).max(0.0);
         (delta * remaining, true)
     }
 }
@@ -169,12 +172,24 @@ mod tests {
             motion.offset(to, start, false),
             (point(px(0.), px(-400.)), true)
         );
-        let (middle, active) = motion.offset(to, start + DURATION / 2, false);
-        assert!(active && middle.y > px(-100.) && middle.y < px(0.));
-        assert_eq!(
-            motion.offset(to, start + DURATION, false),
-            (Point::default(), false)
-        );
+        // Step 24 frames at 120 Hz (~200 ms): composer glides smoothly toward dock.
+        let mut t = start;
+        let mut middle = Point::default();
+        let mut active = true;
+        for _ in 0..24 {
+            t += Duration::from_micros(8333);
+            (middle, active) = motion.offset(to, t, false);
+        }
+        assert!(active && middle.y > px(-220.) && middle.y < px(0.));
+        // Continues stepping until the spring settles completely.
+        for _ in 0..100 {
+            t += Duration::from_micros(8333);
+            (middle, active) = motion.offset(to, t, false);
+            if !active {
+                break;
+            }
+        }
+        assert_eq!((middle, active), (Point::default(), false));
     }
 
     #[test]

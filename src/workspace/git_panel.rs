@@ -424,6 +424,7 @@ impl Workspace {
                                 Ok(()) => {
                                     s.clear_commit_message = committed.clone();
                                     s.restore_commit_message = undone.clone();
+                                    s.throw_confetti(cx);
                                 }
                             }
                             s.git_diffs.clear();
@@ -1333,9 +1334,12 @@ impl Workspace {
                     .px(px(10.))
                     .gap(px(8.))
                     .child(
-                        bar_button(colors, "push", Some(IconName::ArrowUp), push_label, pushable)
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(push_tip.clone()).build(window, cx))
-                            .when(pushable, |s| s.on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Push, cx)))),
+                        self.anchor(
+                            super::confetti::ANCHOR,
+                            bar_button(colors, "push", Some(IconName::ArrowUp), push_label, pushable)
+                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(push_tip.clone()).build(window, cx))
+                                .when(pushable, |s| s.on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Push, cx)))),
+                        ),
                     )
                     .child(
                         bar_button(colors, "pull", Some(IconName::ArrowDown), pull_label, pullable)

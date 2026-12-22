@@ -11,6 +11,7 @@ use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
 fn side_glyph(side: Side) -> Icon {
     match side {
+        Side::Monitor => Glyph::Monitor.into(),
         Side::Context => IconName::Asterisk.into(),
         Side::Changes => Glyph::Branch.into(),
         Side::Files => Glyph::Files.into(),
@@ -116,7 +117,7 @@ pub(super) fn invalidate_codebase_index_ui_cache(root: &Path) {
 }
 
 fn docs_dir_mtime(root: &Path) -> Option<std::time::SystemTime> {
-    let docs_dir = root.join(".codebase-indexer").join("docs");
+    let docs_dir = crate::codebase_index::resolved_docs_dir_if_present(root)?;
     let mut latest = std::fs::metadata(&docs_dir).ok().and_then(|m| m.modified().ok());
     if let Ok(entries) = std::fs::read_dir(&docs_dir) {
         for entry in entries.flatten() {
@@ -1774,22 +1775,6 @@ impl Workspace {
             }
             _ => col(),
         };
-        let mut plan = col();
-        for (step, text) in &thread.plan {
-            plan = plan.child(
-                row()
-                    .h(px(26.))
-                    .px_3()
-                    .gap_2()
-                    .child(match step {
-                        Step::Done => icon(IconName::CircleCheck).text_color(rgb(colors.green)).into_any_element(),
-                        // Nothing is in progress once the turn has ended.
-                        Step::Doing if thread.state.busy() => spinner(colors).into_any_element(),
-                        Step::Doing | Step::Todo => icon(Glyph::CircleDashed).text_color(rgb(colors.quiet)).into_any_element(),
-                    })
-                    .child(one_line(text.clone(), 18.).flex_1().min_w_0().when(*step == Step::Done, |s| s.text_color(rgb(colors.muted)))),
-            );
-        }
 
         let analytics = thread.analytics();
         let has_analytics =
@@ -1972,11 +1957,6 @@ impl Workspace {
                 s.child(dead_ctx_row)
             })
             .children(codebase_index)
-            .when(!thread.plan.is_empty(), |s| {
-                let total = thread.plan.len();
-                let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
-                s.child(section(colors, format!("Plan · {done} of {total} done"), None)).child(plan)
-            })
             .when(has_analytics, |s| {
                 s.child(col().px_3().pt_2().pb_1().child(context_analytics_card(colors, &analytics)))
             })
@@ -3518,6 +3498,11 @@ impl Workspace {
         let has_loaded_skills = loaded_skills_count > 0;
         let companion_count = self.current_project().folders.len();
         let has_companions = companion_count > 0;
+        let mem_pct = self.monitor.mem_used_pct().round() as u32;
+        let monitor_alert = matches!(
+            self.monitor.pressure,
+            crate::monitor::MemoryPressure::Warn | crate::monitor::MemoryPressure::Critical
+        ) || mem_pct >= 90;
         let copied_audit = self.audit_copied_at.is_some();
 
         let active_pill_bg = if colors.dark { colors.selected } else { colors.background };
@@ -3536,6 +3521,16 @@ impl Workspace {
         for (i, side) in Side::ALL.into_iter().enumerate() {
             let active = self.side == side;
             let badge: Option<(String, u32, u32)> = match side {
+                Side::Monitor if self.monitor.mem_total_bytes > 0 => {
+                    let (bg, fg) = if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Critical) || mem_pct >= 90 {
+                        (colors.red_tint, colors.red)
+                    } else if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Warn) || mem_pct >= 80 {
+                        (colors.amber_tint, colors.amber)
+                    } else {
+                        (colors.hover, colors.muted)
+                    };
+                    Some((format!("{mem_pct}%"), bg, fg))
+                }
                 Side::Changes if has_changes => {
                     Some((changes_count.to_string(), colors.amber_tint, colors.amber))
                 }
@@ -3553,6 +3548,11 @@ impl Workspace {
                 _ => None,
             };
             let tip = match side {
+                Side::Monitor if self.monitor.mem_total_bytes > 0 => format!(
+                    "Monitor (RAM {mem_pct}% · Disk {:.0}%) · ⌘ {}",
+                    self.monitor.disk_used_pct(),
+                    i + 1
+                ),
                 Side::Changes if has_changes => {
                     format!("{} ({changes_count}) · ⌘ {}", side.title(), i + 1)
                 }
@@ -3642,6 +3642,22 @@ impl Workspace {
                     .text_color(rgb(colors.muted))
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .child(icon(side_glyph(side)).size(px(16.)).flex_shrink_0())
+                    .when(side == Side::Monitor && monitor_alert, |s| {
+                        let dot_color = if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Critical) || mem_pct >= 90 {
+                            colors.red
+                        } else {
+                            colors.amber
+                        };
+                        s.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgb(dot_color)),
+                        )
+                    })
                     .when(side == Side::Changes && has_changes, |s| {
                         // The repository has staged or unstaged changes.
                         s.child(
@@ -3758,6 +3774,7 @@ impl Workspace {
             self.file_results(cx)
         } else {
             let page = match self.side {
+                Side::Monitor => self.monitor_page(cx),
                 Side::Context => self.context_page(cx),
                 Side::Changes | Side::Skills => unreachable!("handled above"),
                 Side::Files => self.files_page(cx),

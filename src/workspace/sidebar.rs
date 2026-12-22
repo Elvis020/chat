@@ -47,10 +47,18 @@ pub(super) enum SidebarThreadFilter {
     Unread,
     Pinned,
     Heavy,
+    Archived,
 }
 
 impl SidebarThreadFilter {
-    const ALL: [Self; 5] = [Self::All, Self::Live, Self::Unread, Self::Pinned, Self::Heavy];
+    const ALL: [Self; 6] = [
+        Self::All,
+        Self::Live,
+        Self::Unread,
+        Self::Pinned,
+        Self::Heavy,
+        Self::Archived,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -59,6 +67,7 @@ impl SidebarThreadFilter {
             Self::Unread => "Unread",
             Self::Pinned => "Pinned",
             Self::Heavy => "Heavy",
+            Self::Archived => "Archived",
         }
     }
 
@@ -69,16 +78,18 @@ impl SidebarThreadFilter {
             Self::Unread => Glyph::Mail,
             Self::Pinned => Glyph::Pin,
             Self::Heavy => Glyph::Gauge,
+            Self::Archived => Glyph::Archive,
         }
     }
 
     pub(super) fn matches(self, t: &Thread) -> bool {
         match self {
-            Self::All => true,
-            Self::Live => t.state.busy(),
-            Self::Unread => t.unread,
-            Self::Pinned => t.pinned_at.is_some(),
-            Self::Heavy => is_heavy_thread(t),
+            Self::All => !t.is_archived(),
+            Self::Live => !t.is_archived() && t.state.busy(),
+            Self::Unread => !t.is_archived() && t.unread,
+            Self::Pinned => !t.is_archived() && t.pinned_at.is_some(),
+            Self::Heavy => !t.is_archived() && is_heavy_thread(t),
+            Self::Archived => t.is_archived(),
         }
     }
 }
@@ -266,6 +277,144 @@ fn folder_badge(is_folder: bool, open: bool, hue: u32, box_size: f32, icon_size:
         .child(glyph.with_size(px(icon_size)))
 }
 
+/// Resolves a project's custom icon into a drawable PNG/bitmap path (handling
+/// `.ico`/`.icns` via `project_icon::drawable` and `.svg` via `mermaid::rasterize_svg_file`).
+fn drawable_project_icon(icon_path: &Path) -> Option<PathBuf> {
+    let ext = icon_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" {
+        super::mermaid::rasterize_svg_file(icon_path, 128)
+    } else {
+        crate::project_icon::drawable(icon_path)
+    }
+}
+
+/// Renders a custom project icon filling the rounded badge tile, a project emoji
+/// tile when provided for a folder project, or falls back to the standard
+/// tinted folder badge.
+fn project_tile_badge(
+    icon_path: Option<&Path>,
+    emoji: Option<&str>,
+    is_folder: bool,
+    open: bool,
+    hue: u32,
+    box_size: f32,
+    icon_size: f32,
+    active: bool,
+) -> Div {
+    if let Some(drawable) = icon_path.and_then(drawable_project_icon) {
+        let radius = if box_size >= 32. { 9. } else { 6. };
+        return div()
+            .size(px(box_size))
+            .flex_shrink_0()
+            .rounded(px(radius))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(drawable).size_full().object_fit(ObjectFit::Cover));
+    }
+    if is_folder && let Some(emoji) = emoji.filter(|e| !e.is_empty()) {
+        let radius = if box_size >= 32. { 9. } else { 6. };
+        return div()
+            .size(px(box_size))
+            .flex_shrink_0()
+            .rounded(px(radius))
+            .bg(Hsla::from(rgb(hue)).opacity(if active { 0.22 } else { 0.13 }))
+            .border_1()
+            .border_color(Hsla::from(rgb(hue)).opacity(if active { 0.42 } else { 0.24 }))
+            .group_hover("project", move |s| s.bg(Hsla::from(rgb(hue)).opacity(0.24)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(icon_size))
+            .line_height(px(icon_size + 2.))
+            .child(emoji.to_string());
+    }
+    folder_badge(is_folder, open, hue, box_size, icon_size, active)
+}
+
+/// Where a dragged sidebar thread is allowed to drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ThreadDragScope {
+    /// Inside one specific project folder (or Chats), identified by `Project::id`.
+    Project(u64),
+    /// Inside the Pinned section at the top of the sidebar.
+    Pinned,
+}
+
+/// Active drop target while dragging a sidebar thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ThreadDropSlot {
+    pub(super) scope: ThreadDragScope,
+    pub(super) dragged_id: usize,
+    pub(super) target_id: usize,
+    pub(super) below: bool,
+}
+
+/// Drag configuration passed to a sidebar thread row when reordering is enabled.
+#[derive(Clone, Copy)]
+struct ThreadRowDrag {
+    scope: ThreadDragScope,
+    prev_id: Option<usize>,
+    next_id: Option<usize>,
+}
+
+/// A thread being dragged to a new position within its folder or the Pinned section.
+#[derive(Clone)]
+struct DraggedThread {
+    scope: ThreadDragScope,
+    thread_id: usize,
+    title: SharedString,
+    emoji: String,
+}
+
+impl Render for DraggedThread {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let dot = |c: u32| div().size(px(3.)).rounded_full().bg(Hsla::from(rgb(c)).opacity(0.65));
+        let grip = col()
+            .flex_shrink_0()
+            .gap(px(2.5))
+            .child(row().gap(px(2.5)).child(dot(colors.muted)).child(dot(colors.muted)))
+            .child(row().gap(px(2.5)).child(dot(colors.muted)).child(dot(colors.muted)));
+        row()
+            .h(px(32.))
+            .max_w(px(244.))
+            .px(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(colors.corner(8.)))
+            .bg(rgb(colors.popover))
+            .border_1()
+            .border_color(Hsla::from(rgb(colors.popover_border)).opacity(0.95))
+            .shadow_lg()
+            .opacity(0.96)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(crate::theme::scaled_ui(13.)))
+                    .line_height(px(18.))
+                    .child(self.emoji.clone()),
+            )
+            .child(
+                one_line(self.title.clone(), 18.)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(crate::theme::scaled_ui(13.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text)),
+            )
+            .child(grip)
+    }
+}
+
 /// A project being dragged to a new place in the sidebar.
 #[derive(Clone)]
 struct DraggedProject {
@@ -326,6 +475,14 @@ impl Workspace {
                     let _ = emoji.update(cx, |s, cx| s.open_emoji_picker(index, position, window, cx));
                 }),
             ));
+            if path.is_some() {
+                let icon_picker = weak.clone();
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Set icon…").icon(Glyph::FileImage).on_click(move |window, cx| {
+                        let _ = icon_picker.update(cx, |s, cx| s.open_icon_picker(index, position, window, cx));
+                    }),
+                ));
+            }
             let add = weak.clone();
             entries.push(crate::menu::Entry::Item(
                 crate::menu::Item::new("Add folder…").icon(Glyph::FolderPlus).on_click(move |window, cx| {
@@ -372,6 +529,107 @@ impl Workspace {
 
     /// Resolve a project insertion gap from the pointer at drop time using the
     /// last painted bounds of each visible project row or collapsed folder icon.
+    fn open_icon_picker(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.projects.get(index) else {
+            return;
+        };
+        let roots = project.roots();
+        let has_icon = project.icon.is_some();
+        let suggestions = crate::project_icon::suggest(&roots);
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_| {
+            let mut entries = Vec::new();
+            if has_icon {
+                let unset = weak.clone();
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Unset icon")
+                        .icon(IconName::Close)
+                        .on_click(move |_, cx| {
+                            let _ = unset.update(cx, |s, cx| s.set_project_icon(index, None, cx));
+                        }),
+                ));
+                entries.push(crate::menu::Entry::Separator);
+            }
+            if !suggestions.is_empty() {
+                entries.push(crate::menu::Entry::Label("Suggested icons".into()));
+                for s in &suggestions {
+                    let label = format!(
+                        "{} · {}",
+                        s.kind,
+                        s.path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("icon")
+                    );
+                    let chosen = s.path.clone();
+                    let w = weak.clone();
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(label)
+                            .icon(Glyph::FileImage)
+                            .on_click(move |_, cx| {
+                                let _ = w.update(cx, |ws, cx| {
+                                    ws.set_project_icon(index, Some(chosen.clone()), cx);
+                                });
+                            }),
+                    ));
+                }
+                entries.push(crate::menu::Entry::Separator);
+            }
+            let pick = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Choose image…")
+                    .icon(Glyph::FolderPlus)
+                    .on_click(move |_, cx| {
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose project icon".into()),
+                        });
+                        let w = pick.clone();
+                        cx.spawn(async move |cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await
+                                && let Some(chosen) = paths.into_iter().next()
+                            {
+                                let _ = cx.update(|cx| {
+                                    let _ = w.update(cx, |ws, cx| {
+                                        ws.set_project_icon(index, Some(chosen), cx);
+                                    });
+                                });
+                            }
+                        })
+                        .detach();
+                    }),
+            ));
+            entries
+        });
+        self.open_popover(
+            true,
+            "project-icon-menu",
+            position,
+            Corner::TopLeft,
+            240.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
+
+    fn set_project_icon(&mut self, index: usize, icon: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(project) = self.projects.get_mut(index) {
+            project.icon = icon;
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
     fn project_drop_slot(&self, position: Point<Pixels>) -> Option<usize> {
         let visible: Vec<_> = self.visible_project_indices().collect();
         let bounds_map = self.project_bounds.borrow();
@@ -408,6 +666,8 @@ impl Workspace {
             return;
         };
         let pinned = t.is_pinned();
+        let archived = t.is_archived();
+        let context_limit_reached = self.thread_reached_context_limit(t);
         let pin_limit_reached = !pinned && self.pinned_thread_count() >= 5;
         let thread_id = t.id;
         let deletable = self.project == proj_idx && self.can_delete_unused_thread(thread_id, cx);
@@ -431,21 +691,50 @@ impl Workspace {
                             let _ = emoji.update(cx, |s, cx| s.open_emoji_picker(proj_idx, position, window, cx));
                         }),
                 ),
-                crate::menu::Entry::Item(
-                    crate::menu::Item::new(if pinned {
-                        "Unpin thread"
-                    } else if pin_limit_reached {
-                        "Pin limit reached (5/5)"
-                    } else {
-                        "Pin thread"
-                    })
-                        .icon(Glyph::Pin)
-                        .on_click(move |_, cx| {
-                            let _ = toggle.update(cx, |s, cx| s.toggle_pin_thread(proj_idx, thread_idx, cx));
-                        }),
-                ),
             ];
-            if deletable {
+            if !archived {
+                if !context_limit_reached || pinned {
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(if pinned {
+                            "Unpin thread"
+                        } else if pin_limit_reached {
+                            "Replace a pinned thread…"
+                        } else {
+                            "Pin thread"
+                        })
+                            .icon(Glyph::Pin)
+                            .on_click(move |window, cx| {
+                                let _ = toggle.update(cx, |s, cx| {
+                                    if !pinned && pin_limit_reached {
+                                        s.open_pin_replace_menu(proj_idx, thread_idx, position, window, cx);
+                                    } else {
+                                        s.toggle_pin_thread(proj_idx, thread_idx, cx);
+                                    }
+                                });
+                            }),
+                    ));
+                }
+            }
+            {
+                let archive = weak.clone();
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(if archived { "Unarchive thread" } else { "Archive thread" })
+                        .icon(Glyph::Archive)
+                        .on_click(move |_, cx| {
+                            let _ = archive.update(cx, |s, cx| s.toggle_archive_thread(proj_idx, thread_idx, cx));
+                        }),
+                ));
+            }
+            if archived {
+                let del = weak.clone();
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Delete thread")
+                        .icon(IconName::Delete)
+                        .on_click(move |window, cx| {
+                            let _ = del.update(cx, |s, cx| s.delete_archived_thread(proj_idx, thread_id, window, cx));
+                        }),
+                ));
+            } else if deletable {
                 let del = weak.clone();
                 entries.push(crate::menu::Entry::Item(
                     crate::menu::Item::new("Delete new thread")
@@ -463,6 +752,57 @@ impl Workspace {
             position,
             Corner::TopLeft,
             175.,
+            None,
+            build,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_pin_replace_menu(
+        &mut self,
+        proj_idx: usize,
+        thread_idx: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pinned_list: Vec<(i64, usize, usize, String, String)> = Vec::new();
+        for (pi, p) in self.projects.iter().enumerate() {
+            for (ti, t) in p.threads.iter().enumerate() {
+                if let Some(at) = t.pinned_at {
+                    pinned_list.push((at, pi, ti, p.name.clone(), t.title.to_string()));
+                }
+            }
+        }
+        pinned_list.sort_by(|a, b| b.0.cmp(&a.0));
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_: &App| {
+            let mut entries = vec![crate::menu::Entry::Label(
+                "Pin limit (5/5) · pick one to replace".into(),
+            )];
+            for (_, unpin_p, unpin_t, proj_name, title) in &pinned_list {
+                let replace = weak.clone();
+                let (up, ut) = (*unpin_p, *unpin_t);
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(title.clone())
+                        .detail(proj_name.clone())
+                        .icon(IconName::Close)
+                        .on_click(move |_, cx| {
+                            let _ = replace.update(cx, |s, cx| {
+                                s.replace_pin_thread(up, ut, proj_idx, thread_idx, cx);
+                            });
+                        }),
+                ));
+            }
+            entries
+        });
+        self.open_popover(
+            true,
+            "pin-replace-menu",
+            position,
+            Corner::TopLeft,
+            245.,
             None,
             build,
             window,
@@ -802,7 +1142,10 @@ impl Workspace {
 
     /// The thread at the top of the list as it's sorted.
     pub(super) fn first_listed(&self) -> usize {
-        thread_order(&self.current_project().threads, self.settings.thread_sort, chrono::Local::now()).first().map_or(0, |(_, i)| *i)
+        self.ordered_thread_indices(self.project, chrono::Local::now())
+            .first()
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The button that picks what orders the thread list.
@@ -849,10 +1192,13 @@ impl Workspace {
             .debug_selector(|| "rail-project-scroll".into())
             .items_center()
             .pt_1()
-            .gap(px(4.))
+            .gap(px(2.))
             .track_scroll(&self.rail_project_scroll);
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
+        let filter_counts = self.sidebar_filter_counts();
+        let pinned_count = filter_counts[3];
+        let archived_count = filter_counts[5];
         for (visible_index, i) in visible_projects.into_iter().enumerate() {
             let p = &self.projects[i];
             let active = self.project == i;
@@ -884,7 +1230,7 @@ impl Workspace {
                 .debug_selector(move || format!("sidebar-project-{visible_index}"))
                 .relative()
                 .w(px(RAIL))
-                .h(px(40.))
+                .h(px(32.))
                 .justify_center()
                 .items_center()
                 .cursor_pointer()
@@ -903,9 +1249,9 @@ impl Workspace {
                         div()
                             .absolute()
                             .left(px(2.))
-                            .top(px(11.))
+                            .top(px(8.))
                             .w(px(3.))
-                            .h(px(18.))
+                            .h(px(16.))
                             .rounded_full()
                             .bg(rgb(hue)),
                     )
@@ -914,14 +1260,23 @@ impl Workspace {
                     div()
                         .relative()
                         .group("project")
-                        .child(folder_badge(path_project, active || flyout_open, hue, 34., 16., active || flyout_open))
+                        .child(project_tile_badge(
+                            p.icon.as_deref(),
+                            Some(p.emoji.as_str()),
+                            path_project,
+                            active || flyout_open,
+                            hue,
+                            26.,
+                            13.,
+                            active || flyout_open,
+                        ))
                         .map(|s| {
-                            let at = |d: Div| d.absolute().top(px(-4.)).right(px(-5.));
+                            let at = |d: Div| d.absolute().top(px(-3.)).right(px(-4.));
                             let pill = |bg: u32, fg: u32, label: String| {
                                 div()
-                                    .min_w(px(16.))
-                                    .h(px(16.))
-                                    .px(px(4.))
+                                    .min_w(px(13.))
+                                    .h(px(13.))
+                                    .px(px(3.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -931,14 +1286,14 @@ impl Workspace {
                                     .border_color(rgb(colors.chrome))
                                     .font_family(mono())
                                     .text_color(rgb(fg))
-                                    .text_size(px(crate::theme::scaled_mono(9.)))
+                                    .text_size(px(crate::theme::scaled_mono(7.5)))
                                     .font_weight(FontWeight::BOLD)
                                     .child(label)
                             };
                             let status_pill = |bg: u32, fg: u32, label: &'static str| {
                                 div()
-                                    .h(px(14.))
-                                    .px(px(4.))
+                                    .h(px(12.))
+                                    .px(px(3.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -948,7 +1303,7 @@ impl Workspace {
                                     .border_color(Hsla::from(rgb(fg)).opacity(0.45))
                                     .font_family(mono())
                                     .text_color(rgb(fg))
-                                    .text_size(px(crate::theme::scaled_mono(8.5)))
+                                    .text_size(px(crate::theme::scaled_mono(7.5)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(label)
                             };
@@ -1019,6 +1374,16 @@ impl Workspace {
                         _ => Some((i, true)),
                     };
                     cx.notify();
+                }))
+                .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedThread>, _, cx| {
+                    if !e.bounds.contains(&e.event.position) {
+                        return;
+                    }
+                    if e.drag(cx).scope != ThreadDragScope::Project(project_id)
+                        && s.thread_drop_slot.take().is_some()
+                    {
+                        cx.notify();
+                    }
                 }))
                 .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedProject>, _, cx| {
                     s.rail_flyout = None;
@@ -1188,7 +1553,18 @@ impl Workspace {
             None => colors.blue,
         };
         let title = if path_project { p.name.clone() } else { "Chats".to_string() };
-        let ordered = thread_order(&p.threads, self.settings.thread_sort, now);
+        let ordered: Vec<(Option<Day>, usize)> = if self.has_manual_thread_order(proj_idx) {
+            (0..p.threads.len())
+                .filter(|&ti| !p.threads[ti].is_archived())
+                .map(|ti| (None, ti))
+                .collect()
+        } else {
+            thread_order(&p.threads, self.settings.thread_sort, now)
+                .into_iter()
+                .filter(|&(_, ti)| !p.threads[ti].is_archived())
+                .map(|(day, ti)| (Some(day), ti))
+                .collect()
+        };
         let active_row_bg = if colors.dark { colors.popover_hover } else { colors.panel };
 
         let mut rows = col().py(px(4.)).gap(px(2.));
@@ -1204,7 +1580,9 @@ impl Workspace {
         } else {
             let mut section = None;
             for (idx, (day, ti)) in ordered.into_iter().enumerate() {
-                if section != Some(day) {
+                if let Some(day) = day
+                    && section != Some(day)
+                {
                     section = Some(day);
                     rows = rows.child(
                         div()
@@ -1319,7 +1697,16 @@ impl Workspace {
                     .items_center()
                     .border_b_1()
                     .border_color(Hsla::from(rgb(colors.row_border)).opacity(0.6))
-                    .child(folder_badge(path_project, true, hue, 22., 13., true))
+                    .child(project_tile_badge(
+                        p.icon.as_deref(),
+                        None,
+                        path_project,
+                        true,
+                        hue,
+                        22.,
+                        13.,
+                        true,
+                    ))
                     .child(
                         one_line(title, 18.)
                             .flex_1()
@@ -1366,6 +1753,8 @@ impl Workspace {
         ti: usize,
         soft_tail: bool,
         in_pinned_section: bool,
+        drag: Option<ThreadRowDrag>,
+        pinned_count: usize,
         now_ms: i64,
         hits: Option<&search::Results>,
         cx: &mut Context<Self>,
@@ -1375,8 +1764,9 @@ impl Workspace {
         let active_project = self.project == proj_idx;
         let active = active_project && self.thread == ti;
         let pinned = t.is_pinned();
-        let pin_limit_reached = !pinned && self.pinned_thread_count() >= 5;
-        let deletable = active_project && self.can_delete_unused_thread(t.id, cx);
+        let can_pin = !t.is_archived() && (!self.thread_reached_context_limit(t) || pinned);
+        let pin_limit_reached = !pinned && pinned_count >= 5;
+        let deletable = active_project && self.can_delete_unused_thread_ref(t, cx);
         let delete_armed = self.thread_delete_armed == Some(t.id);
         let stale = !active
             && !pinned
@@ -1454,9 +1844,28 @@ impl Workspace {
             .latest_audit
             .as_ref()
             .and_then(|audit| format_token_badge(audit.used_tokens));
+        let thread_id = t.id;
+        let active_drag_slot = self.thread_drop_slot.filter(|_| cx.has_active_drag());
+        let drag_dash = drag.and_then(|d| {
+            let slot = active_drag_slot?;
+            if slot.scope != d.scope || slot.target_id != thread_id || slot.dragged_id == thread_id {
+                return None;
+            }
+            if !slot.below && d.prev_id == Some(slot.dragged_id) {
+                return None;
+            }
+            if slot.below && d.next_id == Some(slot.dragged_id) {
+                return None;
+            }
+            Some(slot.below)
+        });
+        let being_dragged = drag.is_some_and(|d| {
+            active_drag_slot.is_some_and(|slot| slot.scope == d.scope && slot.dragged_id == thread_id)
+        });
         let thread_row = row()
             .id(row_id)
             .group("thread-row")
+            .relative()
             .h(px(30.))
             .px(px(8.))
             .gap(px(6.))
@@ -1466,8 +1875,9 @@ impl Workspace {
             .text_color(rgb(if active { colors.text } else { colors.muted }))
             .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
             .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
-            .when(stale, |s| s.opacity(0.6))
-            .when(!stale && !active && soft_tail, |s| s.opacity(0.82))
+            .when(being_dragged, |s| s.opacity(0.45))
+            .when(!being_dragged && stale, |s| s.opacity(0.6))
+            .when(!being_dragged && !stale && !active && soft_tail, |s| s.opacity(0.82))
             .child(
                 div()
                     .id(emoji_id)
@@ -1509,27 +1919,84 @@ impl Workspace {
                         .child(badge),
                 )
             })
-            .child(
-                compact_icon_button(
-                    colors,
-                    ("pin-thread-btn", (proj_idx * 100_000) + ti),
-                    Glyph::Pin,
-                    if pinned {
-                        "Unpin thread"
-                    } else if pin_limit_reached {
-                        "Pin limit reached (max 5)"
-                    } else {
-                        "Pin thread"
-                    },
-                )
-                .debug_selector(move || format!("pin-thread-{proj_idx}-{ti}"))
-                .opacity(0.)
-                .group_hover("thread-row", |s| s.opacity(if pin_limit_reached { 0.35 } else { 1. }))
-                .when(pinned, |s| s.text_color(rgb(colors.blue)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    cx.stop_propagation();
-                    s.toggle_pin_thread(proj_idx, ti, cx);
-                })),
+            .when_some(
+                {
+                    let age = (!t.state.busy())
+                        .then(|| t.last_active().or(t.created_at))
+                        .flatten()
+                        .map(|at| short_age(at, now_ms));
+                    (age.is_some() || can_pin).then_some(age)
+                },
+                |s, age| {
+                    let mut slot = div()
+                        .relative()
+                        .flex_shrink_0()
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_end();
+                    if let Some(age_text) = age {
+                        let mut age_el = div()
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(10.5)))
+                            .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
+                            .child(age_text);
+                        if can_pin {
+                            age_el = age_el.group_hover("thread-row", |s| s.opacity(0.));
+                        }
+                        slot = slot.child(age_el);
+                    } else if can_pin {
+                        slot = slot.w(px(20.));
+                    }
+                    if can_pin {
+                        slot = slot.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    compact_icon_button(
+                                        colors,
+                                        ("pin-thread-btn", (proj_idx * 100_000) + ti),
+                                        Glyph::Pin,
+                                        if pinned {
+                                            "Unpin thread"
+                                        } else if pin_limit_reached {
+                                            "Pin limit (5/5) · click to replace one"
+                                        } else {
+                                            "Pin thread"
+                                        },
+                                    )
+                                    .debug_selector(move || format!("pin-thread-{proj_idx}-{ti}"))
+                                    .opacity(0.)
+                                    .group_hover("thread-row", |s| {
+                                        s.opacity(if pin_limit_reached { 0.75 } else { 1. })
+                                    })
+                                    .when(pinned, |s| s.text_color(rgb(colors.blue)))
+                                    .on_click(cx.listener(
+                                        move |s, e: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            if !pinned && pin_limit_reached {
+                                                s.open_pin_replace_menu(
+                                                    proj_idx,
+                                                    ti,
+                                                    e.position(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                s.toggle_pin_thread(proj_idx, ti, cx);
+                                            }
+                                        },
+                                    )),
+                                ),
+                        );
+                    }
+                    s.child(slot)
+                },
             )
             .when(deletable, |s| {
                 let id = t.id;
@@ -1560,6 +2027,46 @@ impl Workspace {
                 }
             })
             .tooltip(move |w, cx| Tooltip::new(thread_tip.clone()).build(w, cx))
+            .when_some(drag, |s, d| {
+                let dragged = DraggedThread {
+                    scope: d.scope,
+                    thread_id,
+                    title: t.title.clone(),
+                    emoji: p.emoji.clone(),
+                };
+                s.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        if s.thread_drop_slot.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedThread>, _, cx| {
+                    if !e.bounds.contains(&e.event.position) {
+                        return;
+                    }
+                    let dragged = e.drag(cx);
+                    if dragged.scope != d.scope {
+                        if s.thread_drop_slot.take().is_some() {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    let below = e.event.position.y > e.bounds.center().y;
+                    let slot = Some(ThreadDropSlot {
+                        scope: d.scope,
+                        dragged_id: dragged.thread_id,
+                        target_id: thread_id,
+                        below,
+                    });
+                    if s.thread_drop_slot != slot {
+                        s.thread_drop_slot = slot;
+                        cx.notify();
+                    }
+                }))
+            })
             .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 s.thread_menu(proj_idx, ti, e.position, window, cx);
@@ -1631,7 +2138,54 @@ impl Workspace {
             return (col().gap(px(1.)).child(thread_row).child(group), height);
         }
 
-        (div().child(thread_row), 31.)
+        let dissolve = self
+            .archiving_threads
+            .iter()
+            .find(|(id, _)| *id == t.id)
+            .map(|&(_, started)| (started, t.id));
+        let row_wrap = div()
+            .relative()
+            .child(thread_row)
+            .when_some(drag_dash, |d, below| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .right(px(8.))
+                        .when(below, |s| s.bottom(px(-1.)))
+                        .when(!below, |s| s.top(px(-1.)))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(rgb(colors.blue)),
+                )
+            })
+            .when_some(dissolve, |d, (started, tid)| {
+            let bg: Hsla = rgb(colors.chrome).into();
+            let radius = px(colors.corner(7.));
+            let seed = ((tid % 97) as f32 + 1.) / 98.;
+            d.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let progress = (started.elapsed().as_secs_f32() / 0.32).clamp(0.01, 1.0);
+                        if progress < 1.0 {
+                            window.request_animation_frame();
+                        }
+                        window.paint_quad(quad(
+                            bounds,
+                            radius,
+                            bg.opacity(0.),
+                            px(0.),
+                            Palette::archive_dissolve_marker(progress, seed),
+                            BorderStyle::default(),
+                        ));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        });
+        (row_wrap, 31.)
     }
 
     /// Compact 17-week activity heatmap at the top of the sidebar, matching the overview style.
@@ -1780,14 +2334,19 @@ impl Workspace {
     fn set_sidebar_filter(&mut self, filter: SidebarThreadFilter, cx: &mut Context<Self>) {
         if self.sidebar_filter != filter {
             self.sidebar_filter = filter;
+            self.archived_clear_armed = false;
             cx.notify();
         }
     }
 
-    fn sidebar_filter_counts(&self) -> [usize; 5] {
-        let mut counts = [0usize; 5];
+    fn sidebar_filter_counts(&self) -> [usize; 6] {
+        let mut counts = [0usize; 6];
         for proj_idx in self.visible_project_indices() {
             for t in &self.projects[proj_idx].threads {
+                if t.is_archived() {
+                    counts[5] += 1;
+                    continue;
+                }
                 counts[0] += 1;
                 if t.state.busy() {
                     counts[1] += 1;
@@ -1806,8 +2365,7 @@ impl Workspace {
         counts
     }
 
-    fn render_sidebar_filter_pills(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts = self.sidebar_filter_counts();
+    fn render_sidebar_filter_pills(&self, colors: Palette, counts: [usize; 6], cx: &mut Context<Self>) -> impl IntoElement {
         let track_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.35 } else { 0.45 });
         let active_bg = if colors.dark { colors.selected } else { colors.panel };
         let count_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.65 } else { 0.55 });
@@ -1840,6 +2398,7 @@ impl Workspace {
                             SidebarThreadFilter::Unread => colors.green,
                             SidebarThreadFilter::Pinned => colors.amber,
                             SidebarThreadFilter::Heavy => colors.amber,
+                            SidebarThreadFilter::Archived => colors.muted,
                         };
                         let label = filter.label();
                         let pill = row()
@@ -1915,8 +2474,28 @@ impl Workspace {
 
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
+        let filter_counts = self.sidebar_filter_counts();
+        let pinned_count = filter_counts[3];
+        let archived_count = filter_counts[5];
 
-        let mut pinned_section = col().flex_shrink_0().pt(px(4.)).gap(px(2.));
+        let active_drag_scope = self
+            .thread_drop_slot
+            .filter(|_| cx.has_active_drag())
+            .map(|s| s.scope);
+        let dragging_in_pinned = matches!(active_drag_scope, Some(ThreadDragScope::Pinned));
+        let mut pinned_section = col()
+            .flex_shrink_0()
+            .pt(px(4.))
+            .gap(px(2.))
+            .when(dragging_in_pinned, |s| {
+                s.mx(px(4.))
+                    .px(px(2.))
+                    .pb(px(4.))
+                    .rounded(px(colors.corner(9.)))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(colors.amber)).opacity(0.45))
+                    .bg(Hsla::from(rgb(colors.amber)).opacity(0.04))
+            });
 
         // Collapsible "Pinned" section at the top of the sidebar
         let mut pinned_threads: Vec<(i64, usize, usize)> = Vec::new();
@@ -1946,7 +2525,10 @@ impl Workspace {
         let pinned_expanded = if !q.is_empty()
             || matches!(
                 self.sidebar_filter,
-                SidebarThreadFilter::Live | SidebarThreadFilter::Unread | SidebarThreadFilter::Heavy
+                SidebarThreadFilter::Live
+                    | SidebarThreadFilter::Unread
+                    | SidebarThreadFilter::Heavy
+                    | SidebarThreadFilter::Archived
             )
         {
             !pinned_threads.is_empty()
@@ -1961,7 +2543,10 @@ impl Workspace {
         if (q.is_empty()
             && !matches!(
                 self.sidebar_filter,
-                SidebarThreadFilter::Live | SidebarThreadFilter::Unread | SidebarThreadFilter::Heavy
+                SidebarThreadFilter::Live
+                    | SidebarThreadFilter::Unread
+                    | SidebarThreadFilter::Heavy
+                    | SidebarThreadFilter::Archived
             ))
             || !pinned_threads.is_empty()
         {
@@ -2006,7 +2591,17 @@ impl Workspace {
                             .child("No pinned threads"),
                     );
                 } else {
-                    for (_, proj_idx, ti) in pinned_threads {
+                    let can_drag_pinned = q.is_empty() && pinned_threads.len() > 1;
+                    let pinned_ids: Vec<usize> = pinned_threads
+                        .iter()
+                        .map(|&(_, pi, ti)| self.projects[pi].threads[ti].id)
+                        .collect();
+                    for (idx, (_, proj_idx, ti)) in pinned_threads.into_iter().enumerate() {
+                        let drag = can_drag_pinned.then(|| ThreadRowDrag {
+                            scope: ThreadDragScope::Pinned,
+                            prev_id: idx.checked_sub(1).and_then(|j| pinned_ids.get(j).copied()),
+                            next_id: pinned_ids.get(idx + 1).copied(),
+                        });
                         let (entry, _) = self.render_sidebar_thread_entry(
                             colors,
                             active_row_bg,
@@ -2014,6 +2609,8 @@ impl Workspace {
                             ti,
                             false,
                             true,
+                            drag,
+                            pinned_count,
                             now_ms,
                             hits,
                             cx,
@@ -2021,6 +2618,19 @@ impl Workspace {
                         pinned_list = pinned_list.child(entry);
                     }
                 }
+                pinned_list = pinned_list.on_drop(cx.listener(|s, d: &DraggedThread, _, cx| {
+                    let Some(slot) = s.thread_drop_slot.take() else {
+                        return;
+                    };
+                    if slot.scope == ThreadDragScope::Pinned
+                        && slot.scope == d.scope
+                        && slot.dragged_id == d.thread_id
+                    {
+                        s.reorder_pinned_thread(slot.dragged_id, slot.target_id, slot.below, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }));
                 pinned_section = pinned_section.child(pinned_list);
             }
         }
@@ -2136,23 +2746,29 @@ impl Workspace {
                 _ => colors.muted,
             };
 
-            let ordered = thread_order(&p.threads, self.settings.thread_sort, now);
-            let matching_threads: Vec<usize> = ordered
-                .into_iter()
-                .map(|(_, ti)| ti)
-                .filter(|&ti| {
-                    let t = &p.threads[ti];
-                    // Pinned threads appear exclusively in the Pinned section above.
-                    if t.is_pinned() || !self.sidebar_filter.matches(t) {
-                        return false;
-                    }
-                    if q.is_empty() {
-                        return true;
-                    }
-                    let content_hit = active_project && hits.and_then(|h| h.get(t.id)).is_some();
-                    content_hit || !search::find(&t.title, &q).is_empty()
-                })
-                .collect();
+            let project_id = p.id;
+            let folder_expanded_default = self.expanded_projects.contains(&project_id);
+            let folder_closing = q.is_empty() && !filter_active && !folder_expanded_default && self.closing_projects.contains_key(&project_id);
+            let need_threads = !q.is_empty() || filter_active || folder_expanded_default || folder_closing;
+            let matching_threads: Vec<usize> = if need_threads {
+                self.ordered_thread_indices(proj_idx, now)
+                    .into_iter()
+                    .filter(|&ti| {
+                        let t = &p.threads[ti];
+                        // Pinned threads appear exclusively in the Pinned section above.
+                        if t.is_pinned() || !self.sidebar_filter.matches(t) {
+                            return false;
+                        }
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let content_hit = active_project && hits.and_then(|h| h.get(t.id)).is_some();
+                        content_hit || !search::find(&t.title, &q).is_empty()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             let project_name_matches = !q.is_empty() && !search::find(&p.name, &q).is_empty();
             if (filter_active && matching_threads.is_empty())
@@ -2162,13 +2778,11 @@ impl Workspace {
             }
             any_search_match = true;
 
-            let project_id = p.id;
             let folder_open = if !q.is_empty() || filter_active {
                 !matching_threads.is_empty()
             } else {
-                self.expanded_projects.contains(&project_id)
+                folder_expanded_default
             };
-            let folder_closing = q.is_empty() && !filter_active && !folder_open && self.closing_projects.contains_key(&project_id);
             let render_nested = folder_open || folder_closing;
 
             let dash = self.drop_slot.filter(|_| cx.has_active_drag()).and_then(|(from, slot)| {
@@ -2243,6 +2857,8 @@ impl Workspace {
                         .justify_center()
                         .rounded(px(colors.corner(6.)))
                         .text_color(rgb(colors.quiet))
+                        .opacity(0.)
+                        .group_hover("project-block", |s| s.opacity(1.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                         .tooltip(|w, cx| Tooltip::new("New thread in project").build(w, cx))
@@ -2265,6 +2881,8 @@ impl Workspace {
                             .justify_center()
                             .rounded(px(colors.corner(6.)))
                             .text_color(rgb(colors.quiet))
+                            .opacity(0.)
+                            .group_hover("project-block", |s| s.opacity(1.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                             .tooltip(|w, cx| Tooltip::new("Project options").build(w, cx))
@@ -2296,6 +2914,16 @@ impl Workspace {
                         s.toggle_project_folder(proj_idx, cx);
                     } else {
                         s.select_project(proj_idx, cx);
+                    }
+                }))
+                .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedThread>, _, cx| {
+                    if !e.bounds.contains(&e.event.position) {
+                        return;
+                    }
+                    if e.drag(cx).scope != ThreadDragScope::Project(project_id)
+                        && s.thread_drop_slot.take().is_some()
+                    {
+                        cx.notify();
                     }
                 }))
                 .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedProject>, _, cx| {
@@ -2331,7 +2959,7 @@ impl Workspace {
                     .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                 });
 
-            let mut project_group = col().gap(px(1.)).child(folder_row);
+            let mut project_group = col().group("project-block").gap(px(1.)).child(folder_row);
             let mut group_est_height = 34.0_f32;
 
             if render_nested {
@@ -2359,9 +2987,22 @@ impl Workspace {
                         && !show_all
                         && self.closing_project_threads.contains_key(&project_id);
 
+                    let can_drag_project_threads =
+                        q.is_empty() && !filter_active && matching_threads.len() > 1;
+                    let project_drag_scope = ThreadDragScope::Project(project_id);
+
                     if !has_overflow {
                         let mut total_h = 0.;
-                        for ti in matching_threads {
+                        let visible_ids: Vec<usize> = matching_threads
+                            .iter()
+                            .map(|&ti| p.threads[ti].id)
+                            .collect();
+                        for (idx, ti) in matching_threads.into_iter().enumerate() {
+                            let drag = can_drag_project_threads.then(|| ThreadRowDrag {
+                                scope: project_drag_scope,
+                                prev_id: idx.checked_sub(1).and_then(|j| visible_ids.get(j).copied()),
+                                next_id: visible_ids.get(idx + 1).copied(),
+                            });
                             let (entry, row_h) = self.render_sidebar_thread_entry(
                                 colors,
                                 active_row_bg,
@@ -2369,6 +3010,8 @@ impl Workspace {
                                 ti,
                                 false,
                                 false,
+                                drag,
+                                pinned_count,
                                 now_ms,
                                 hits,
                                 cx,
@@ -2394,8 +3037,20 @@ impl Workspace {
                         let mut top_h = 0.;
                         let mut top_group = col().relative().gap(px(1.));
                         let top_len = top_indices.len();
+                        let top_ids: Vec<usize> = top_indices
+                            .iter()
+                            .map(|&ti| p.threads[ti].id)
+                            .collect();
+                        let first_overflow_id = show_all
+                            .then(|| overflow_indices.first().map(|&ti| p.threads[ti].id))
+                            .flatten();
                         for (idx, ti) in top_indices.iter().copied().enumerate() {
                             let soft_tail = !show_all && idx + 1 == top_len;
+                            let drag = can_drag_project_threads.then(|| ThreadRowDrag {
+                                scope: project_drag_scope,
+                                prev_id: idx.checked_sub(1).and_then(|j| top_ids.get(j).copied()),
+                                next_id: top_ids.get(idx + 1).copied().or(first_overflow_id),
+                            });
                             let (entry, row_h) = self.render_sidebar_thread_entry(
                                 colors,
                                 active_row_bg,
@@ -2403,6 +3058,8 @@ impl Workspace {
                                 ti,
                                 soft_tail,
                                 false,
+                                drag,
+                                pinned_count,
                                 now_ms,
                                 hits,
                                 cx,
@@ -2447,7 +3104,21 @@ impl Workspace {
                         let mut overflow_h = 0.;
                         if (show_all || more_closing) && !overflow_indices.is_empty() {
                             let mut overflow_group = col().gap(px(1.));
-                            for ti in overflow_indices {
+                            let overflow_ids: Vec<usize> = overflow_indices
+                                .iter()
+                                .map(|&ti| p.threads[ti].id)
+                                .collect();
+                            let last_top_id = top_ids.last().copied();
+                            for (idx, ti) in overflow_indices.into_iter().enumerate() {
+                                let drag = can_drag_project_threads.then(|| ThreadRowDrag {
+                                    scope: project_drag_scope,
+                                    prev_id: if idx == 0 {
+                                        last_top_id
+                                    } else {
+                                        overflow_ids.get(idx - 1).copied()
+                                    },
+                                    next_id: overflow_ids.get(idx + 1).copied(),
+                                });
                                 let (entry, row_h) = self.render_sidebar_thread_entry(
                                     colors,
                                     active_row_bg,
@@ -2455,6 +3126,8 @@ impl Workspace {
                                     ti,
                                     false,
                                     false,
+                                    drag,
+                                    pinned_count,
                                     now_ms,
                                     hits,
                                     cx,
@@ -2603,6 +3276,7 @@ impl Workspace {
                 SidebarThreadFilter::Live => "No live threads",
                 SidebarThreadFilter::Unread => "No unread threads",
                 SidebarThreadFilter::Heavy => "No heavy threads",
+                SidebarThreadFilter::Archived => "No archived threads",
                 _ => "No matches",
             };
             projects_tree = projects_tree.child(
@@ -2615,10 +3289,32 @@ impl Workspace {
             );
         }
 
+        let dragging_in_projects = matches!(active_drag_scope, Some(ThreadDragScope::Project(_)));
         let projects_scroll_body = div()
             .relative()
             .flex_1()
             .min_h_0()
+            .when(dragging_in_projects, |s| {
+                s.mx(px(4.))
+                    .mb(px(4.))
+                    .rounded(px(colors.corner(9.)))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(colors.amber)).opacity(0.45))
+                    .bg(Hsla::from(rgb(colors.amber)).opacity(0.04))
+            })
+            .on_drop(cx.listener(|s, d: &DraggedThread, _, cx| {
+                let Some(slot) = s.thread_drop_slot.take() else {
+                    return;
+                };
+                if let ThreadDragScope::Project(project_id) = slot.scope
+                    && slot.scope == d.scope
+                    && slot.dragged_id == d.thread_id
+                {
+                    s.reorder_project_thread(project_id, slot.dragged_id, slot.target_id, slot.below, cx);
+                } else {
+                    cx.notify();
+                }
+            }))
             .on_drop(cx.listener(|s, d: &DraggedProject, window, cx| {
                 s.drop_slot = None;
                 let slot = s.project_drop_slot(window.mouse_position());
@@ -2641,9 +3337,64 @@ impl Workspace {
             )
             .slim_vertical_scrollbar(&self.project_scroll);
 
+        let archived_bar = (self.sidebar_filter == SidebarThreadFilter::Archived && archived_count > 0).then(|| {
+            let armed = self.archived_clear_armed;
+            row()
+                .id("sidebar-archived-bar")
+                .debug_selector(|| "sidebar-archived-bar".into())
+                .flex_shrink_0()
+                .mx(px(12.))
+                .mt(px(4.))
+                .mb(px(2.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(colors.corner(7.)))
+                .bg(Hsla::from(rgb(colors.border)).opacity(0.28))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.muted))
+                        .child(format!(
+                            "{archived_count} archived chat{}",
+                            if archived_count == 1 { "" } else { "s" }
+                        )),
+                )
+                .child(
+                    div()
+                        .id("clear-archived-btn")
+                        .debug_selector(|| "clear-archived-btn".into())
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(colors.corner(5.)))
+                        .cursor_pointer()
+                        .text_size(px(crate::theme::scaled_ui(11.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if armed { colors.red } else { colors.muted }))
+                        .hover(|s| {
+                            s.bg(rgb(colors.hover))
+                                .text_color(rgb(if armed { colors.red } else { colors.text }))
+                        })
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if armed {
+                                "Click again to permanently delete all archived chats"
+                            } else {
+                                "Clear all archived chats"
+                            })
+                            .build(w, cx)
+                        })
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.clear_archived_threads(window, cx);
+                        }))
+                        .child(if armed { "Confirm clear" } else { "Clear all" }),
+                )
+        });
+
         let sidebar_body = col()
             .size_full()
-            .child(self.render_sidebar_filter_pills(colors, cx))
+            .child(self.render_sidebar_filter_pills(colors, filter_counts, cx))
+            .children(archived_bar)
             .child(pinned_section)
             .child(projects_header)
             .child(projects_scroll_body);
@@ -2827,9 +3578,20 @@ mod thread_order_tests {
         let mut unread = Thread::new(9, 0);
         unread.unread = true;
 
+        let mut archived = Thread::new(10, 0);
+        archived.archive(2_000);
+
         for t in [&normal, &pinned, &heavy_by_tokens, &heavy_by_ratio, &just_under_ratio, &no_audit, &live, &waiting, &unread] {
             assert!(SidebarThreadFilter::All.matches(t));
+            assert!(!SidebarThreadFilter::Archived.matches(t));
         }
+
+        assert!(!SidebarThreadFilter::All.matches(&archived));
+        assert!(!SidebarThreadFilter::Live.matches(&archived));
+        assert!(!SidebarThreadFilter::Unread.matches(&archived));
+        assert!(!SidebarThreadFilter::Pinned.matches(&archived));
+        assert!(!SidebarThreadFilter::Heavy.matches(&archived));
+        assert!(SidebarThreadFilter::Archived.matches(&archived));
 
         assert!(!SidebarThreadFilter::Live.matches(&normal));
         assert!(SidebarThreadFilter::Live.matches(&live));

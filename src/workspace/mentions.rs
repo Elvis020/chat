@@ -185,18 +185,33 @@ fn tokens(text: &str, mentions: &[FileMention]) -> Vec<Range<usize>> {
 
 /// The `@query` being typed before the cursor: where its `@` is, and the query.
 fn query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    prefix_query_at(text, cursor, '@')
+}
+
+/// The `$skill` being typed before the cursor: where its `$` is, and the query.
+fn skill_query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    prefix_query_at(text, cursor, '$')
+}
+
+fn prefix_query_at(text: &str, cursor: usize, prefix: char) -> Option<(usize, &str)> {
     if super::composer_keys::is_shell_input(text) {
         return None;
     }
     let before = text.get(..cursor)?;
-    let at = before.rfind('@')?;
+    let at = before.rfind(prefix)?;
     let query = &before[at + 1..];
     if query.chars().any(char::is_whitespace) {
         return None;
     }
-    // An `@` inside a word, as in an email address, isn't a mention.
+    // A trigger inside a word (e.g. email address or `$VAR` suffix) isn't a mention.
     let prev = before[..at].chars().next_back();
     prev.is_none_or(|c| c.is_whitespace() || c == '(' || MARKER.starts_with(c)).then_some((at, query))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MentionTrigger {
+    File,
+    Skill,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,9 +219,70 @@ pub(super) enum Kind {
     File,
     Dir,
     Symbol(&'static str),
+    Skill,
+}
+
+/// Cached list of skills in `~/.codex/skills/` so typing `$` never blocks on disk I/O.
+fn codex_skills() -> Vec<Candidate> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<Candidate>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((built, items)) = guard.as_ref()
+        && built.elapsed() < STALE
+    {
+        return items.clone();
+    }
+    let mut items = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let base = home.join(".codex/skills");
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if folder.is_empty() || folder.starts_with('.') {
+                    continue;
+                }
+                let skill_md = dir.join("SKILL.md");
+                if !skill_md.is_file() {
+                    continue;
+                }
+                let head = std::fs::File::open(&skill_md)
+                    .ok()
+                    .and_then(|mut f| {
+                        use std::io::Read;
+                        let mut buf = vec![0u8; 4096];
+                        let n = f.read(&mut buf).ok()?;
+                        buf.truncate(n);
+                        Some(String::from_utf8_lossy(&buf).into_owned())
+                    })
+                    .unwrap_or_default();
+                let (fm_name, fm_desc) = super::parse_skill_frontmatter(&head);
+                let name = fm_name.unwrap_or_else(|| folder.to_string());
+                let detail = fm_desc.unwrap_or_default();
+                let search = name.to_lowercase();
+                items.push(Candidate {
+                    sent: format!("${name}"),
+                    label: name,
+                    detail,
+                    path: skill_md,
+                    kind: Kind::Skill,
+                    search,
+                    base: 0,
+                    depth: 0,
+                });
+            }
+        }
+    }
+    items.sort_by(|a, b| a.search.cmp(&b.search));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), items.clone()));
+    }
+    items
 }
 
 /// Something that can be mentioned.
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub label: String,
     pub detail: String,
@@ -435,8 +511,8 @@ impl Workspace {
         self.composer_subscriptions.push(subscription);
     }
 
-    /// The `@query` before the cursor, when one is being typed: its `@` (bytes) and the query.
-    fn mention_query(&self, window: &Window, cx: &App) -> Option<(usize, String)> {
+    /// The active `@query` or `$skill` before the cursor, when one is being typed.
+    fn mention_query(&self, window: &Window, cx: &App) -> Option<(MentionTrigger, usize, String)> {
         let input = self.composer.read(cx);
         if self.mention_dismissed || self.popup.is_some() || !input.focus_handle(cx).is_focused(window) {
             return None;
@@ -445,7 +521,15 @@ impl Workspace {
         if super::composer_keys::is_shell_input(&text) {
             return None;
         }
-        query_at(&text, input.cursor()).map(|(at, q)| (at, q.to_string()))
+        let cursor = input.cursor();
+        let file = query_at(&text, cursor).map(|(at, q)| (MentionTrigger::File, at, q.to_string()));
+        let skill = skill_query_at(&text, cursor).map(|(at, q)| (MentionTrigger::Skill, at, q.to_string()));
+        match (file, skill) {
+            (Some(f), Some(s)) => Some(if s.1 >= f.1 { s } else { f }),
+            (Some(f), None) => Some(f),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
     }
 
     /// Whether the `@` mention popup is currently open for the composer.
@@ -503,15 +587,46 @@ impl Workspace {
         ranked.into_iter().take(limit).map(|(_, c)| c).collect()
     }
 
+    fn skill_matches(&self, query: &str) -> Vec<Candidate> {
+        let items = codex_skills();
+        let query: Vec<char> = query.to_lowercase().chars().collect();
+        if query.is_empty() {
+            return items;
+        }
+        let mut ranked: Vec<(i32, Candidate)> = items
+            .into_iter()
+            .filter_map(|c| score(&query, &c).map(|s| (s, c)))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.search.cmp(&b.1.search)));
+        ranked.into_iter().map(|(_, c)| c).collect()
+    }
+
     pub(super) fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.activate_pending_draft(window, cx);
-        let Some((at, query)) = self.mention_query(window, cx) else { return false };
+        let Some((trigger, at, query)) = self.mention_query(window, cx) else { return false };
+        if trigger == MentionTrigger::Skill {
+            let matches = self.skill_matches(&query);
+            let Some(item) = matches.get(pick.unwrap_or(self.mention_selected).min(matches.len().saturating_sub(1))) else {
+                return false;
+            };
+            let inserted = format!("{} ", item.sent);
+            self.composer.update(cx, |input, cx| {
+                let text = input.value().to_string();
+                let range = utf16(&text, at)..utf16(&text, input.cursor());
+                input.replace_text_in_range(Some(range), &inserted, window, cx);
+                input.focus(window, cx);
+            });
+            self.mention_dismissed = true;
+            cx.notify();
+            return true;
+        }
         let matches = self.mention_matches(&query);
         let Some(item) = matches.get(pick.unwrap_or(self.mention_selected).min(matches.len().saturating_sub(1))) else {
             return false;
         };
         let added = mention(&item.label, item.sent.clone(), match item.kind {
             Kind::Symbol(_) => Glyph::Braces.path(),
+            Kind::Skill => Glyph::Zap.path(),
             Kind::Dir => icon_path(&item.path, true),
             Kind::File => icon_path(&item.path, false),
         });
@@ -676,16 +791,25 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }));
-        let Some((_, query)) = self.mention_query(window, cx) else {
+        let Some((trigger, _, query)) = self.mention_query(window, cx) else {
             return composer;
         };
-        let matches = self.mention_matches(&query);
+        let owned_skills;
+        let matches: Vec<&Candidate> = match trigger {
+            MentionTrigger::Skill => {
+                owned_skills = self.skill_matches(&query);
+                owned_skills.iter().collect()
+            }
+            MentionTrigger::File => self.mention_matches(&query),
+        };
         let active = self.mention_selected.min(matches.len().saturating_sub(1));
         let mut rows = col().id("mention-rows").max_h(px(260.)).overflow_y_scroll().track_scroll(&self.mention_scroll);
         if matches.is_empty() {
             rows = rows.child(
                 row().h(px(28.)).px_2().gap_2().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).map(|s| {
-                    if self.mention_index.as_ref().is_none_or(|i| i.project != self.current_project().path) {
+                    if trigger == MentionTrigger::Skill {
+                        s.child("No matching skills in ~/.codex/skills")
+                    } else if self.mention_index.as_ref().is_none_or(|i| i.project != self.current_project().path) {
                         s.child(spinner(colors)).child("Indexing files…")
                     } else {
                         s.child("No matching files or symbols")
@@ -696,6 +820,7 @@ impl Workspace {
         for (i, item) in matches.iter().enumerate() {
             let icon_el = match item.kind {
                 Kind::Symbol(_) => icon(Glyph::Braces),
+                Kind::Skill => icon(Glyph::Zap),
                 Kind::Dir => icon(IconName::Folder),
                 Kind::File => icon(gpui_component::Icon::empty().path(icon_path(&item.path, false))),
             };
@@ -710,7 +835,7 @@ impl Workspace {
                     .cursor_pointer()
                     .when(i == active, |r| r.bg(rgb(colors.selected)))
                     .hover(|r| r.bg(rgb(colors.popover_hover)))
-                    .child(icon_el.size(px(13.)).text_color(rgb(if matches!(item.kind, Kind::Symbol(_)) { colors.blue } else { colors.muted })))
+                    .child(icon_el.size(px(13.)).text_color(rgb(if matches!(item.kind, Kind::Symbol(_) | Kind::Skill) { colors.blue } else { colors.muted })))
                     .child(
                         line_with_detail(
                             item.label.clone(),
@@ -721,9 +846,14 @@ impl Workspace {
                         .min_w_0()
                         .when(matches!(item.kind, Kind::Symbol(_)), |s| s.font_family(mono()).text_size(px(crate::theme::mono_size()))),
                     )
-                    .when_some(if let Kind::Symbol(kind) = item.kind { Some(kind) } else { None }, |s, kind| {
-                        s.child(label(colors, kind).text_size(px(crate::theme::scaled_ui(11.))))
-                    })
+                    .when_some(
+                        match item.kind {
+                            Kind::Symbol(kind) => Some(kind),
+                            Kind::Skill => Some("skill"),
+                            _ => None,
+                        },
+                        |s, kind| s.child(label(colors, kind).text_size(px(crate::theme::scaled_ui(11.)))),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, _, window, cx| {
@@ -798,7 +928,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte, code_block, file_lines_mention, query_at, quote_mention, symbols, utf16};
+    use super::{byte, code_block, file_lines_mention, query_at, quote_mention, skill_query_at, symbols, utf16};
     use std::path::Path;
 
     #[test]
@@ -828,6 +958,15 @@ mod tests {
         assert_eq!(query_at("@", 1), Some((0, "")));
         assert_eq!(query_at("mail me@host", 12), None);
         assert_eq!(query_at("@done and more", 14), None);
+    }
+
+    #[test]
+    fn finds_skill_query_being_typed() {
+        assert_eq!(skill_query_at("use $imp", 8), Some((4, "imp")));
+        assert_eq!(skill_query_at("$", 1), Some((0, "")));
+        assert_eq!(skill_query_at("price 10$off", 12), None);
+        assert_eq!(skill_query_at("$done and more", 14), None);
+        assert_eq!(skill_query_at("!echo $HOME", 11), None);
     }
 
     #[test]
