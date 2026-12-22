@@ -16,10 +16,12 @@ mod mcp_proxy;
 mod menu;
 mod missions;
 mod model;
+mod monitor;
 mod motion;
 mod notify;
 mod pasteboard;
 mod pipeline;
+mod project_icon;
 mod pstack;
 mod remote;
 mod revisit;
@@ -28,6 +30,7 @@ mod shadow_verifier;
 mod spill_firewall;
 mod stats;
 mod store;
+mod sys_limits;
 mod theme;
 mod workspace;
 mod worktree_tool;
@@ -49,12 +52,13 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("cmd-1", ShowContext, None),
-        KeyBinding::new("cmd-2", ShowChanges, None),
-        KeyBinding::new("cmd-3", ShowFiles, None),
-        KeyBinding::new("cmd-4", ShowBudget, None),
-        KeyBinding::new("cmd-5", ShowSkills, None),
-        KeyBinding::new("cmd-6", ShowCompanions, None),
+        KeyBinding::new("cmd-1", ShowMonitor, None),
+        KeyBinding::new("cmd-2", ShowContext, None),
+        KeyBinding::new("cmd-3", ShowChanges, None),
+        KeyBinding::new("cmd-4", ShowFiles, None),
+        KeyBinding::new("cmd-5", ShowBudget, None),
+        KeyBinding::new("cmd-6", ShowSkills, None),
+        KeyBinding::new("cmd-7", ShowCompanions, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("ctrl-j", ToggleTerminal, None),
         KeyBinding::new("ctrl-j", ToggleTerminal, Some("Composer > Input")),
@@ -159,6 +163,7 @@ fn main() {
         mcp_proxy::serve(&args[1..]);
         return;
     }
+    sys_limits::raise_open_files();
     Application::new()
         .with_assets(icons::Assets)
         .run(move |cx| {
@@ -167,12 +172,15 @@ fn main() {
             workspace::init_terminal_keys(cx);
             cx.bind_keys(key_bindings());
             cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &About, _| workspace::show_about());
             cx.on_app_quit(|_| async { worktree_tool::cleanup() })
                 .detach();
             cx.set_menus(vec![
                 Menu {
                     name: "Chat".into(),
                     items: vec![
+                        MenuItem::action("About Chat", About),
+                        MenuItem::separator(),
                         MenuItem::action("Settings…", OpenPreferences),
                         MenuItem::separator(),
                         MenuItem::action("Quit Chat", Quit),

@@ -29,4 +29,17 @@ fn main() {
     }
     list += "];\n";
     fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("migrations.rs"), list).unwrap();
+
+    // Stamp the short git commit SHA so About Chat and update checks can display it.
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dev".to_string());
+    println!("cargo:rustc-env=CHAT_BUILD_COMMIT={commit}");
+    println!("cargo:rerun-if-changed=.git/HEAD");
 }
