@@ -32,6 +32,7 @@ mod stats;
 mod store;
 mod sys_limits;
 mod theme;
+mod trace_learning;
 mod voice;
 mod workspace;
 mod worktree_tool;

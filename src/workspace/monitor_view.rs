@@ -705,6 +705,69 @@ impl Workspace {
 
                 let copy_payload = format_trace_for_copy(tr);
                 let copied = self.trace_copied_at.is_some();
+                let open_lessons = crate::trace_learning::open_lesson_count();
+                let lessons_label = if open_lessons > 0 {
+                    format!("{open_lessons} .md")
+                } else {
+                    "notes .md".to_string()
+                };
+                let lessons_trace_metrics = crate::trace_learning::TurnMetrics {
+                    thread_title: tr.thread_title.clone(),
+                    turn_number: tr.turn_index + 1,
+                    model: tr.model.clone(),
+                    duration_ms: tr.duration_ms,
+                    tokens_total: tr.tokens,
+                    tokens_input: tr.token_breakdown.map_or(0, |tb| tb.input),
+                    tokens_output: tr.token_breakdown.map_or(0, |tb| tb.output),
+                    cache_read: tr.token_breakdown.map_or(0, |tb| tb.cache_read),
+                    cost: tr.cost,
+                    denied: tr.denied,
+                    stop: tr.stop.to_string(),
+                    span_count: tr.spans.len(),
+                    edit_count: tr
+                        .spans
+                        .iter()
+                        .filter(|sp| sp.tag == "edit")
+                        .map(|sp| sp.calls)
+                        .sum(),
+                    run_count: tr
+                        .spans
+                        .iter()
+                        .filter(|sp| sp.tag == "run")
+                        .map(|sp| sp.calls)
+                        .sum(),
+                    oversized_run_tokens: tr
+                        .spans
+                        .iter()
+                        .filter(|sp| sp.tag == "run")
+                        .map(|sp| sp.est_tokens)
+                        .max()
+                        .unwrap_or(0),
+                    oversized_edit_tokens: tr
+                        .spans
+                        .iter()
+                        .filter(|sp| sp.tag == "edit")
+                        .map(|sp| sp.est_tokens)
+                        .max()
+                        .unwrap_or(0),
+                    has_scratch_artifact: tr
+                        .spans
+                        .iter()
+                        .any(|sp| sp.kind.contains("/scratch/") || sp.kind.contains("\\scratch\\")),
+                    repeated_tag: {
+                        let mut counts = std::collections::HashMap::<&str, u32>::new();
+                        for sp in &tr.spans {
+                            if sp.tag != "think" && sp.tag != "out" {
+                                *counts.entry(sp.tag).or_insert(0) += sp.calls;
+                            }
+                        }
+                        counts
+                            .into_iter()
+                            .filter(|(_, c)| *c >= 4)
+                            .max_by_key(|(_, c)| *c)
+                            .map(|(t, c)| (t.to_string(), c))
+                    },
+                };
                 col()
                     .w_full()
                     .min_w_0()
@@ -755,6 +818,53 @@ impl Workspace {
                                                 tr.cost,
                                                 tr.stop
                                             )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trace-lessons-btn")
+                                            .px(px(5.))
+                                            .h(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(colors.corner(3.)))
+                                            .border_1()
+                                            .border_color(hsla_alpha(
+                                                if open_lessons > 0 { colors.amber } else { colors.row_border },
+                                                if open_lessons > 0 { 0.45 } else { 1.0 },
+                                            ))
+                                            .bg(hsla_alpha(
+                                                if open_lessons > 0 { colors.amber } else { colors.hover },
+                                                if open_lessons > 0 { 0.12 } else { 0.35 },
+                                            ))
+                                            .cursor_pointer()
+                                            .font_family(crate::theme::mono())
+                                            .text_size(px(crate::theme::scaled_ui(8.5)))
+                                            .text_color(rgb(if open_lessons > 0 {
+                                                colors.amber
+                                            } else {
+                                                colors.muted
+                                            }))
+                                            .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                            .tooltip(move |w, cx| {
+                                                gpui_component::tooltip::Tooltip::new(
+                                                    "Open self-improvements.md (learn from this turn)",
+                                                )
+                                                .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                let path = if open_lessons == 0 {
+                                                    crate::trace_learning::record_turn(&lessons_trace_metrics)
+                                                        .map(|(p, _)| p)
+                                                        .or_else(crate::trace_learning::ensure_markdown_exists)
+                                                } else {
+                                                    crate::trace_learning::ensure_markdown_exists()
+                                                };
+                                                if let Some(path) = path {
+                                                    s.open_at(path, None, cx);
+                                                }
+                                            }))
+                                            .child(lessons_label),
                                     )
                                     .child(
                                         div()
@@ -2540,6 +2650,46 @@ fn compact_span_label(raw: &str) -> String {
         s = after;
     }
     s.to_string()
+}
+
+/// Extract [`crate::trace_learning::TurnMetrics`] for the most recently
+/// completed turn in `thread`, reusing the SPANS step builder.
+pub(super) fn latest_turn_metrics(
+    thread: &crate::model::Thread,
+) -> Option<crate::trace_learning::TurnMetrics> {
+    let rec = thread.turn_history.last()?;
+    let idx = thread.turn_history.len() - 1;
+    let turn_chunks = if !thread.unloaded {
+        split_completed_turn_blocks(&thread.blocks)
+    } else {
+        Vec::new()
+    };
+    let raw_spans: Vec<(String, &'static str, u32, u32, u64)> =
+        if let Some(chunk) = turn_chunks.get(idx) {
+            let (step_spans, _) = build_step_spans(chunk);
+            if step_spans.is_empty() {
+                rec.tools
+                    .iter()
+                    .map(|(kind, calls, denied)| (kind.clone(), "tool", *calls, *denied, 0))
+                    .collect()
+            } else {
+                step_spans
+                    .into_iter()
+                    .map(|sp| (sp.kind, sp.tag, sp.calls, sp.denied, sp.est_tokens))
+                    .collect()
+            }
+        } else {
+            rec.tools
+                .iter()
+                .map(|(kind, calls, denied)| (kind.clone(), "tool", *calls, *denied, 0))
+                .collect()
+        };
+    Some(crate::trace_learning::metrics_from_record_and_spans(
+        &thread.title,
+        idx + 1,
+        rec,
+        &raw_spans,
+    ))
 }
 
 /// Export a turn's trace and every step as structured Markdown for analysis.

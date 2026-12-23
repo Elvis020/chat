@@ -2377,6 +2377,7 @@ impl Workspace {
                     ))
                 })
         else {
+            self.maybe_heavy_turn_handoff_with_note(project, index, cx);
             return;
         };
         let was_current = self.project == project && self.thread == index;
@@ -2436,6 +2437,85 @@ impl Workspace {
             }
         }
         self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// When a completed turn exceeds the heavy-turn budget (e.g. >= 1M turn
+    /// tokens or a deep thread with high per-turn cache reads) or hits a
+    /// problem the app cannot resolve automatically, automatically request a
+    /// handoff note (with what to do / user attention items) and move into a
+    /// fresh thread.
+    fn maybe_heavy_turn_handoff_with_note(
+        &mut self,
+        project: usize,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((agent, to, trigger, needs_session)) = self
+            .projects
+            .get(project)
+            .and_then(|p| p.threads.get(index))
+            .and_then(|thread| {
+                if thread.switch.is_some()
+                    || !matches!(thread.state, ThreadState::Done | ThreadState::Failed)
+                    || thread.blocks.is_empty()
+                    || thread.unloaded
+                    || !thread.can_hand_off()
+                {
+                    return None;
+                }
+                let metrics = monitor_view::latest_turn_metrics(thread)?;
+                let trigger = crate::trace_learning::evaluate_heavy_turn(&metrics)?;
+                let to = self
+                    .settings
+                    .agents
+                    .get(thread.agent)
+                    .map_or_else(|| "Agent".to_string(), |spec| spec.name.clone());
+                Some((
+                    thread.agent,
+                    to,
+                    trigger,
+                    thread.session.is_none(),
+                ))
+            })
+        else {
+            return;
+        };
+
+        let guidance = trigger.format_guidance();
+        let notice_prefix = if trigger.needs_attention {
+            "Auto-handoff triggered (needs attention)"
+        } else {
+            "Auto-handoff triggered"
+        };
+        let signed_in = self.agent_auth(agent) != agent::AuthStatus::SignedOut;
+        if !signed_in {
+            if let Some(thread) = self.projects.get_mut(project).and_then(|p| p.threads.get_mut(index)) {
+                thread.notice(format!(
+                    "{notice_prefix}: {}. Handing off with a compact digest.",
+                    trigger.reason
+                ));
+            }
+            self.hand_off_to_fresh_thread_now(project, index, Some(guidance), false, cx);
+            return;
+        }
+
+        if let Some(thread) = self.projects.get_mut(project).and_then(|p| p.threads.get_mut(index)) {
+            thread.notice(format!(
+                "{notice_prefix}: {}. Writing a handoff note for a fresh thread.\n{guidance}",
+                trigger.reason
+            ));
+            thread.switch = Some(crate::model::PendingSwitch {
+                agent,
+                to,
+                fresh_thread: true,
+                note: crate::model::NoteStage::Wanted,
+            });
+        }
+        if needs_session {
+            self.connect(project, index, cx);
+        }
+        self.advance_switch(project, index, cx);
         cx.notify();
     }
 
@@ -4422,6 +4502,15 @@ impl Workspace {
         {
             self.advance_switch(project, index, cx);
         } else if ended {
+            if let Some(metrics) = self
+                .projects
+                .iter()
+                .flat_map(|p| &p.threads)
+                .find(|t| t.id == id)
+                .and_then(monitor_view::latest_turn_metrics)
+            {
+                let _ = crate::trace_learning::record_turn(&metrics);
+            }
             self.maybe_auto_handoff(id, cx);
         }
         if self.pending_roots_reconnect.contains(&id)
