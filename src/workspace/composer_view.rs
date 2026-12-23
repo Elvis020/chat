@@ -998,6 +998,14 @@ impl Workspace {
         let busy = thread.state.busy();
         let busy_queue = busy && !shell_mode;
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let voice = self.voice_on(thread.id);
+        let mic = self.voice_mic(colors, cx);
+        let notice = self.voice_notice_line(thread.id, colors);
+        let field_top = if self.composer_images.is_empty() && !self.has_pending_handoff() && notice.is_none() {
+            14.
+        } else {
+            8.
+        };
         // The composer sits low in the window, so its menus open upward.
         let agent_name = self.agent_name(thread);
         let agent_label = match &thread.switch {
@@ -1542,6 +1550,7 @@ impl Workspace {
             }))
             .children(self.composer_handoff_strip(colors, cx))
             .children(self.composer_image_strip(colors, cx))
+            .children(notice)
             .child(
                 div()
                     .key_context("Composer")
@@ -1566,19 +1575,22 @@ impl Workspace {
                     .flex_1()
                     .cursor_text()
                     .px(px(16.))
-                    .pt(px(if self.composer_images.is_empty() && !self.has_pending_handoff() {
-                        14.
-                    } else {
-                        8.
-                    }))
+                    .pt(px(field_top))
                     .pb(px(6.))
-                    .child(
-                    // No padding of its own, so its text starts at its top-left and chips land true.
-                    div().relative().child(Input::new(&self.composer).appearance(false).p_0()).child(self.chip_overlay(colors)),
-                ),
+                    .child(match voice {
+                        // While dictating, the live words stand in for the input.
+                        Some(voice) => self.voice_live(voice, colors, cx).into_any_element(),
+                        // No padding of its own, so its text starts at its top-left and chips land true.
+                        None => div()
+                            .relative()
+                            .child(Input::new(&self.composer).appearance(false).p_0())
+                            .child(self.chip_overlay(colors))
+                            .into_any_element(),
+                    }),
             )
-            .child(
-                row()
+            .child(match voice {
+                Some(voice) => self.voice_row(voice, colors, cx).into_any_element(),
+                None => row()
                     .h(px(42.))
                     .px(px(14.))
                     .pb(px(8.))
@@ -1606,15 +1618,17 @@ impl Workspace {
                     // Cluster 2: Unified Agent | Model | Effort glass capsule
                     .child(model_group)
                     .child(div().flex_1())
-                    // Cluster 3: Stop + Queue / Steer split button
+                    // Cluster 3: Mic + Stop + Queue / Steer split button
                     .child(
                         row()
                             .gap(px(4.))
                             .items_center()
+                            .children(mic)
                             .children(stop)
                             .child(send),
-                    ),
-            )
+                    )
+                    .into_any_element(),
+            })
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -1625,8 +1639,13 @@ impl Workspace {
                 .absolute()
                 .inset_0(),
             );
-        let composer = self.with_command_menu(composer, colors, window, cx);
-        let composer = self.with_mention_menu(composer, colors, window, cx);
+        // While dictating, no menu can take Enter or edit the hidden text.
+        let composer = if voice.is_some() {
+            composer
+        } else {
+            let composer = self.with_command_menu(composer, colors, window, cx);
+            self.with_mention_menu(composer, colors, window, cx)
+        };
         let shelf = self.composer_context_shelf(colors, thread, cx);
         let queue = self.queue_tray(colors, thread, shelf.is_none(), cx);
         let shell = col()

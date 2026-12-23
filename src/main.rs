@@ -32,6 +32,7 @@ mod stats;
 mod store;
 mod sys_limits;
 mod theme;
+mod voice;
 mod workspace;
 mod worktree_tool;
 mod ztk;
@@ -67,6 +68,14 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-j", ToggleTerminal, Some("Composer > Input")),
         KeyBinding::new("cmd-j", ToggleTerminal, Some("Terminal")),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
+        // Dictation: the key starts and ticks; Escape cancels while recording
+        // and otherwise passes on to the input.
+        KeyBinding::new("ctrl-space", ToggleVoice, Some("Composer > Input")),
+        KeyBinding::new("escape", CancelVoice, Some("Composer > Input")),
+        // While dictating, the composer is read-only: only these keys are bound.
+        KeyBinding::new("enter", Submit, Some("Composer > Dictation")),
+        KeyBinding::new("ctrl-space", ToggleVoice, Some("Composer > Dictation")),
+        KeyBinding::new("escape", CancelVoice, Some("Composer > Dictation")),
         KeyBinding::new("cmd-enter", SteerNow, Some("Composer > Input")),
         KeyBinding::new("shift-enter", SmartNewline, Some("Composer > Input")),
         // Option-Enter keeps the input component's ordinary literal-newline

@@ -24,6 +24,7 @@ app="build/Chat.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$mode/chat" "$app/Contents/MacOS/chat"
+scripts/build-voice.sh "$app/Contents/MacOS"
 icon_key=""
 if [ -f assets/AppIcon.icns ]; then
   cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
@@ -44,6 +45,7 @@ $icon_key
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSAppleEventsUsageDescription</key><string>Chat uses Automation and Accessibility to run workflows and assist across apps on your Mac.</string>
+<key>NSMicrophoneUsageDescription</key><string>Chat listens only while you're dictating a prompt.</string>
 </dict></plist>
 PLIST
 # macOS remembers privacy grants (Documents, Screen Recording, ...) by the

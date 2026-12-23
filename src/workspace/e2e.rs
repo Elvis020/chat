@@ -26,6 +26,7 @@ mod composer_keyboard;
 mod opencode;
 mod prototypes;
 mod remote_companion;
+mod voice;
 
 const COMMITTED_MAIN: &str = "mod util;\n\nfn main() {\n\tlet total = util::twice(21);\n\tlet unused = util::twice(1);\n\tlet café = total + 1;\n\tprintln!(\"{total} {café}\");\n}\n";
 /// The working copy: `unused` removed, `again` added.
