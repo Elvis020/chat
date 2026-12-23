@@ -513,3 +513,50 @@ fn replaces_a_selection_after_an_emoji(cx: &mut TestAppContext) {
     assert_eq!(cursor, format!("héllo 🙂 {SENTENCE}").len());
 }
 
+#[gpui::test]
+fn multiline_dictation_keeps_voice_row_inside_composer_card(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = ready(cx, "basic");
+    toggle(&mut d);
+    d.wait("listening", 10, |d| phase(d) == Some(VoicePhase::Listening));
+    let cases = [
+        ("1line", "Short test sentence."),
+        ("4lines", "This is a long dictated sentence that wraps across several lines inside the composer card so we can verify that the live transcript and control dock never clip each other. It has about four lines of text to inspect exact bounds."),
+        ("15lines", "This is a long dictated sentence that wraps across several lines inside the composer card so we can verify that the live transcript and control dock never clip each other. "),
+    ];
+    for (name, sample) in cases {
+        let text = if name == "15lines" { sample.repeat(6) } else { sample.to_string() };
+        d.act(|s, _| {
+            if let Some(voice) = s.voice.as_mut() {
+                voice.dictation.apply(&crate::voice::VoiceEvent::Replace {
+                    settled: text.clone(),
+                    volatile: "still speaking".into(),
+                });
+            }
+        });
+        d.cx.update(|_, cx| cx.refresh_windows());
+        d.settle();
+        let card = d.cx.debug_bounds("composer-card").expect("composer-card bounds");
+        let live = d.cx.debug_bounds("voice-live").expect("voice-live bounds");
+        let row = d.cx.debug_bounds("voice-row").expect("voice-row bounds");
+        assert!(row.size.height >= px(45.0), "{name}: voice-row shrank: {row:?}");
+        assert!(row.top() >= live.bottom() - px(0.5), "{name}: voice-row overlaps voice-live");
+        assert!(row.bottom() <= card.bottom() + px(0.5), "{name}: voice-row clipped by composer-card");
+    }
+    let card = d.cx.debug_bounds("composer-card").expect("composer-card bounds");
+    let live = d.cx.debug_bounds("voice-live").expect("voice-live bounds");
+    let row = d.cx.debug_bounds("voice-row").expect("voice-row bounds");
+    assert!(
+        row.size.height >= px(45.0),
+        "voice-row shrank: card={card:?} live={live:?} row={row:?}"
+    );
+    assert!(
+        row.top() >= live.bottom() - px(0.5),
+        "voice-row overlaps voice-live: card={card:?} live={live:?} row={row:?}"
+    );
+    assert!(
+        row.bottom() <= card.bottom() + px(0.5),
+        "voice-row clipped by composer-card: card={card:?} live={live:?} row={row:?}"
+    );
+}
+

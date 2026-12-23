@@ -1572,14 +1572,14 @@ impl Workspace {
                             Workspace::toggle_work_mode,
                         );
                     }))
-                    .flex_1()
+                    .when(voice.is_some(), |s| s.w_full().flex_shrink_0().pb(px(12.)))
+                    .when(voice.is_none(), |s| s.flex_1().pb(px(6.)))
                     .cursor_text()
                     .px(px(16.))
                     .pt(px(field_top))
-                    .pb(px(6.))
                     .child(match voice {
                         // While dictating, the live words stand in for the input.
-                        Some(voice) => self.voice_live(voice, colors, cx).into_any_element(),
+                        Some(voice) => self.voice_live(voice, colors, window, cx).into_any_element(),
                         // No padding of its own, so its text starts at its top-left and chips land true.
                         None => div()
                             .relative()

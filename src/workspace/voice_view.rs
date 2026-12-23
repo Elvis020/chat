@@ -14,7 +14,7 @@ const SPEECH_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.se
 const NOISE_FLOOR: f32 = 0.08;
 /// Bar width and spacing for the full-width canvas waveform track.
 const BAR_WIDTH: f32 = 2.0;
-const BAR_GAP: f32 = 3.0;
+const BAR_GAP: f32 = 3.5;
 /// The composer input's line height in rems (gpui-component's `Input`), and
 /// the lines it grows between (`auto_grow(2, 12)`).
 const LINE: f32 = 1.25;
@@ -77,40 +77,46 @@ impl Workspace {
         })
     }
 
-    /// In place of the chips: cancel, the pulsing accent dot and its label, the
-    /// waveform, the timer and the tick.
+    /// Fixed bottom control dock shown while dictating: separated from the live
+    /// transcript by a hairline divider so growing text never clips or pushes
+    /// controls off the composer card.
     pub(super) fn voice_row(&self, voice: &VoiceState, colors: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let still = crate::motion::reduced();
-        let dot = div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgb(colors.blue));
+        let finishing = voice.phase == VoicePhase::Finishing;
+        let preparing = voice.phase == VoicePhase::Preparing;
+        let dot_color = if finishing { colors.amber } else { colors.blue };
+        let dot = div().size(px(6.5)).flex_shrink_0().rounded_full().bg(rgb(dot_color));
         let dot = if still {
             dot.into_any_element()
         } else {
             dot.with_animation(
                 "voice-dot",
-                Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)),
+                Animation::new(Duration::from_millis(if finishing { 900 } else { 1500 }))
+                    .repeat()
+                    .with_easing(pulsating_between(0.32, 1.)),
                 |d, t| d.opacity(t),
             )
             .into_any_element()
         };
         let label = match voice.phase {
             VoicePhase::Preparing => match voice.preparing_progress {
-                Some(p) => format!("Loading speech model · {}%", (p.clamp(0., 1.) * 100.).round() as u32),
-                None if voice.using_handy => "Loading Handy…".to_string(),
-                None => "Getting speech ready…".to_string(),
+                Some(p) => format!("Loading {}%", (p.clamp(0., 1.) * 100.).round() as u32),
+                None if voice.using_handy => "Loading…".to_string(),
+                None => "Starting…".to_string(),
             },
             VoicePhase::Listening => "Listening".to_string(),
-            VoicePhase::Finishing => "Transcribing…".to_string(),
+            VoicePhase::Finishing => "Refining…".to_string(),
         };
-        // Dynamically fill the entire available width with dots/bars (no inner box).
         let levels: Vec<f32> = voice.levels.iter().copied().collect();
-        let accent = Hsla::from(rgb(colors.blue));
+        let accent = Hsla::from(rgb(if finishing { colors.muted } else { colors.blue }));
         let track = Hsla::from(rgb(colors.quiet));
         let dark = colors.dark;
+        let wave_still = still || finishing;
         let wave = div()
             .flex_1()
             .min_w_0()
-            .h(px(22.))
-            .mx(px(4.))
+            .h(px(24.))
+            .mx(px(6.))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -136,7 +142,7 @@ impl Workspace {
                                 1.0
                             };
                             let (bar_h, alpha, is_accent) =
-                                voice_bar_metrics(level, still, edge_fade, dark);
+                                voice_bar_metrics(level, wave_still, edge_fade, dark);
                             let color = if is_accent {
                                 accent.opacity(alpha)
                             } else {
@@ -156,63 +162,98 @@ impl Workspace {
                 )
                 .size_full(),
             );
+        let status_pill = row()
+            .flex_shrink_0()
+            .h(px(26.))
+            .px(px(9.))
+            .gap(px(6.))
+            .items_center()
+            .rounded_full()
+            .bg(Hsla::from(rgb(dot_color)).opacity(if dark { 0.12 } else { 0.10 }))
+            .border_1()
+            .border_color(Hsla::from(rgb(dot_color)).opacity(if dark { 0.22 } else { 0.18 }))
+            .text_size(px(crate::theme::scaled_ui(11.)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if preparing { colors.muted } else { colors.text }))
+            .child(dot)
+            .child(label);
+        let done_btn = row()
+            .id("voice-done")
+            .size(px(28.))
+            .flex_shrink_0()
+            .justify_center()
+            .items_center()
+            .rounded_full()
+            .bg(if finishing {
+                Hsla::from(rgb(colors.hover))
+            } else {
+                Hsla::from(rgb(colors.text)).opacity(if dark { 0.92 } else { 0.94 })
+            })
+            .text_color(rgb(if finishing { colors.muted } else { colors.background }))
+            .when(!finishing, |s| {
+                s.cursor_pointer()
+                    .hover(|s| s.opacity(0.86))
+                    .active(|s| s.pt(px(1.)).opacity(0.8))
+            })
+            .child(if finishing {
+                spinner(colors).into_any_element()
+            } else {
+                icon(IconName::Check).size(px(14.)).into_any_element()
+            })
+            .tooltip(move |w, cx| {
+                Tooltip::new(if finishing {
+                    "Finishing transcription…"
+                } else {
+                    "Insert dictation · ↵"
+                })
+                .build(w, cx)
+            })
+            .when(!finishing, |s| {
+                s.on_click(cx.listener(|s, _, window, cx| s.toggle_voice(&ToggleVoice, window, cx)))
+            });
         row()
             .id("voice-row")
             .debug_selector(|| "voice-row".into())
-            .h(px(42.))
-            .px(px(14.))
-            .pb(px(8.))
+            .flex_shrink_0()
+            .w_full()
+            .h(px(46.))
+            .px(px(12.))
             .gap(px(8.))
             .items_center()
+            .border_t_1()
+            .border_color(Hsla::from(rgb(colors.border)).opacity(if dark { 0.6 } else { 0.75 }))
+            .bg(Hsla::from(rgb(colors.chrome)).opacity(if dark { 0.42 } else { 0.55 }))
             .child(
                 row()
                     .id("voice-cancel")
                     .size(px(28.))
                     .flex_shrink_0()
                     .justify_center()
+                    .items_center()
                     .rounded_full()
+                    .border_1()
+                    .border_color(Hsla::from(rgb(colors.border)).opacity(if dark { 0.7 } else { 0.85 }))
                     .text_color(rgb(colors.muted))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .active(|s| s.pt(px(1.)).opacity(0.85))
-                    .child(icon(IconName::Close).size(px(13.)))
+                    .child(icon(IconName::Close).size(px(12.5)))
                     .tooltip(|w, cx| Tooltip::new("Cancel · esc").build(w, cx))
                     .on_click(cx.listener(|s, _, _, cx| s.cancel_voice(cx))),
             )
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .gap(px(7.))
-                    .text_size(px(crate::theme::scaled_ui(11.5)))
-                    .text_color(rgb(colors.muted))
-                    .child(dot)
-                    .child(label),
-            )
+            .child(status_pill)
             .child(wave)
             .child(
                 div()
                     .flex_shrink_0()
+                    .min_w(px(34.))
+                    .text_right()
                     .font_family(mono())
-                    .text_size(px(crate::theme::scaled_mono(11.5)))
+                    .text_size(px(crate::theme::scaled_mono(11.)))
                     .text_color(rgb(colors.muted))
                     .child(clock(voice.started.elapsed())),
             )
-            .child(
-                row()
-                    .id("voice-done")
-                    .size(px(28.))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(Hsla::from(rgb(colors.text)).opacity(if colors.dark { 0.92 } else { 0.94 }))
-                    .text_color(rgb(colors.background))
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.85))
-                    .active(|s| s.pt(px(1.)).opacity(0.8))
-                    .child(icon(IconName::Check).size(px(14.)))
-                    .tooltip(|w, cx| Tooltip::new("Insert dictation · ↵").build(w, cx))
-                    .on_click(cx.listener(|s, _, window, cx| s.toggle_voice(&ToggleVoice, window, cx))),
-            )
+            .child(done_btn)
     }
 
     /// In place of the input: its text with the words so far, the unsettled
@@ -220,23 +261,67 @@ impl Workspace {
     /// input's focus under its own key context, where only Return, Escape and
     /// ⌃Space are bound, so no key edits the hidden text; with no text input
     /// handler, typing does nothing.
-    pub(super) fn voice_live(&self, voice: &VoiceState, colors: Palette, cx: &App) -> Stateful<Div> {
+    pub(super) fn voice_live(&self, voice: &VoiceState, colors: Palette, window: &Window, cx: &App) -> Stateful<Div> {
         let (text, settling) = live_text(&voice.dictation);
         let quiet = HighlightStyle { color: Some(rgb(colors.quiet).into()), ..Default::default() };
+        let rem_px = f32::from(window.rem_size());
+        let font_size = px(0.875 * rem_px);
+        let line_h = LINE * rem_px;
+        let card_w = self
+            .anchors
+            .borrow()
+            .get("composer-box")
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(super::chat::COLUMN);
+        let wrap_w = px((card_w - 34.0).max(80.0));
+        let line_count = if text.is_empty() {
+            1
+        } else {
+            let run = gpui::TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                color: rgb(colors.text).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_text(SharedString::from(text.clone()), font_size, &[run], Some(wrap_w), None)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .map(|line| line.wrap_boundaries().len() + 1)
+                        .sum::<usize>()
+                        .max(1)
+                })
+                .unwrap_or(1)
+        };
+        let clamped_lines = (line_count as f32).clamp(MIN_LINES, MAX_LINES);
+        let box_h = px(clamped_lines * line_h + 2.0);
         let words = StyledText::new(text).with_highlights((!settling.is_empty()).then_some((settling, quiet)));
+        // Explicit height avoids GPUI StyledText/Taffy wrap-height mismatch inside
+        // composer-card, keeping the bottom control dock 100% visible at every line count.
         div()
             .id("voice-live")
             .debug_selector(|| "voice-live".into())
             .key_context("Dictation")
             .track_focus(&self.composer.read(cx).focus_handle(cx))
-            .min_h(rems(LINE * MIN_LINES))
+            .w_full()
+            .h(box_h)
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .overflow_hidden()
             .child(
-                // Past 12 lines, the end stays in view.
-                col()
-                    .max_h(rems(LINE * MAX_LINES))
-                    .justify_end()
-                    .overflow_hidden()
-                    .child(div().flex_shrink_0().w_full().text_sm().line_height(rems(LINE)).text_color(rgb(colors.text)).child(words)),
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .text_sm()
+                    .line_height(rems(LINE))
+                    .text_color(rgb(colors.text))
+                    .child(words),
             )
     }
 
