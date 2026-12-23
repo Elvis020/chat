@@ -42,27 +42,37 @@ const HEAVY_THREAD_PERCENT: u64 = 65;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SidebarThreadFilter {
     #[default]
+    All,
     Work,
     Personal,
     Archived,
 }
 
-const WORK_ROOT: &str = "/Users/TT/Documents/work";
-const PERSONAL_ROOT: &str = "/Users/TT/Documents/personal";
+fn documents_subdir(name: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents").join(name))
+}
 
 fn is_work_project(path: Option<&Path>) -> bool {
-    path.is_some_and(|p| p.starts_with(WORK_ROOT))
+    let Some(root) = documents_subdir("work") else {
+        return false;
+    };
+    path.is_some_and(|p| p.starts_with(&root))
 }
 
 fn is_personal_project(path: Option<&Path>) -> bool {
-    path.is_some_and(|p| p.starts_with(PERSONAL_ROOT)) || !is_work_project(path)
+    let Some(root) = documents_subdir("personal") else {
+        return false;
+    };
+    path.is_some_and(|p| p.starts_with(&root))
 }
 
 impl SidebarThreadFilter {
-    const ALL: [Self; 3] = [Self::Work, Self::Personal, Self::Archived];
+    const WORK_PERSONAL: [Self; 3] = [Self::Work, Self::Personal, Self::Archived];
+    const DEFAULT_ONLY: [Self; 2] = [Self::All, Self::Archived];
 
     fn label(self) -> &'static str {
         match self {
+            Self::All => "All",
             Self::Work => "Work",
             Self::Personal => "Personal",
             Self::Archived => "Archived",
@@ -71,6 +81,7 @@ impl SidebarThreadFilter {
 
     fn glyph(self) -> Glyph {
         match self {
+            Self::All => Glyph::Rows,
             Self::Work => Glyph::Package,
             Self::Personal => Glyph::Sparkle,
             Self::Archived => Glyph::Archive,
@@ -79,15 +90,15 @@ impl SidebarThreadFilter {
 
     pub(super) fn matches_project(self, path: Option<&Path>) -> bool {
         match self {
+            Self::All | Self::Archived => true,
             Self::Work => is_work_project(path),
-            Self::Personal => is_personal_project(path),
-            Self::Archived => true,
+            Self::Personal => !is_work_project(path),
         }
     }
 
     pub(super) fn matches(self, t: &Thread) -> bool {
         match self {
-            Self::Work | Self::Personal => !t.is_archived(),
+            Self::All | Self::Work | Self::Personal => !t.is_archived(),
             Self::Archived => t.is_archived(),
         }
     }
@@ -237,7 +248,7 @@ const STALE_MS: i64 = 24 * 60 * 60 * 1000;
 /// projects move. FNV-1a, so it doesn't change between Rust releases. Any hue
 /// on the wheel, with a little play in saturation and lightness, kept bright
 /// enough to read on the theme.
-fn project_hue(colors: Palette, path: &Path) -> u32 {
+pub(super) fn project_hue(colors: Palette, path: &Path) -> u32 {
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let key = format!("{}/{}", path.parent().map(name).unwrap_or_default(), name(path));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1195,11 +1206,12 @@ impl Workspace {
             .track_scroll(&self.rail_project_scroll);
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
+        let active_filter = self.active_sidebar_filter();
         let filter_counts = self.sidebar_filter_counts();
-        let archived_count = filter_counts[2];
+        let archived_count = filter_counts[3];
         let pinned_count = visible_projects
             .iter()
-            .filter(|&&pi| self.sidebar_filter.matches_project(self.projects[pi].path.as_deref()))
+            .filter(|&&pi| active_filter.matches_project(self.projects[pi].path.as_deref()))
             .flat_map(|&pi| self.projects[pi].threads.iter())
             .filter(|t| !t.is_archived() && t.pinned_at.is_some())
             .count();
@@ -2343,28 +2355,71 @@ impl Workspace {
         }
     }
 
-    fn sidebar_filter_counts(&self) -> [usize; 3] {
-        let mut counts = [0usize; 3];
+    fn has_work_personal_groups(&self) -> bool {
+        let mut has_work = false;
+        let mut has_personal = false;
+        for proj_idx in self.visible_project_indices() {
+            let path = self.projects[proj_idx].path.as_deref();
+            if is_work_project(path) {
+                has_work = true;
+            } else if is_personal_project(path) {
+                has_personal = true;
+            }
+            if has_work && has_personal {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn active_sidebar_filter(&self) -> SidebarThreadFilter {
+        if self.has_work_personal_groups() {
+            match self.sidebar_filter {
+                SidebarThreadFilter::All => SidebarThreadFilter::Work,
+                other => other,
+            }
+        } else {
+            match self.sidebar_filter {
+                SidebarThreadFilter::Work | SidebarThreadFilter::Personal => {
+                    SidebarThreadFilter::All
+                }
+                other => other,
+            }
+        }
+    }
+
+    fn sidebar_filter_counts(&self) -> [usize; 4] {
+        let mut counts = [0usize; 4]; // [all, work, personal, archived]
         for proj_idx in self.visible_project_indices() {
             let p = &self.projects[proj_idx];
             let is_work = is_work_project(p.path.as_deref());
             for t in &p.threads {
                 if t.is_archived() {
-                    counts[2] += 1;
-                } else if is_work {
-                    counts[0] += 1;
+                    counts[3] += 1;
                 } else {
-                    counts[1] += 1;
+                    counts[0] += 1;
+                    if is_work {
+                        counts[1] += 1;
+                    } else {
+                        counts[2] += 1;
+                    }
                 }
             }
         }
         counts
     }
 
-    fn render_sidebar_filter_pills(&self, colors: Palette, counts: [usize; 3], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_filter_pills(&self, colors: Palette, counts: [usize; 4], cx: &mut Context<Self>) -> impl IntoElement {
         let track_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.35 } else { 0.45 });
         let active_bg = if colors.dark { colors.selected } else { colors.panel };
         let count_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.65 } else { 0.55 });
+        let use_groups = self.has_work_personal_groups();
+        let active_filter = self.active_sidebar_filter();
+        let filters: &[SidebarThreadFilter] = if use_groups {
+            &SidebarThreadFilter::WORK_PERSONAL
+        } else {
+            &SidebarThreadFilter::DEFAULT_ONLY
+        };
 
         row()
             .id("sidebar-thread-filters")
@@ -2385,10 +2440,16 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(colors.row_border))
                     .items_center()
-                    .children(SidebarThreadFilter::ALL.iter().enumerate().map(|(i, &filter)| {
-                        let active = self.sidebar_filter == filter;
-                        let count = counts[i];
+                    .children(filters.iter().enumerate().map(|(i, &filter)| {
+                        let active = active_filter == filter;
+                        let count = match filter {
+                            SidebarThreadFilter::All => counts[0],
+                            SidebarThreadFilter::Work => counts[1],
+                            SidebarThreadFilter::Personal => counts[2],
+                            SidebarThreadFilter::Archived => counts[3],
+                        };
                         let accent = match filter {
+                            SidebarThreadFilter::All => colors.blue,
                             SidebarThreadFilter::Work => colors.blue,
                             SidebarThreadFilter::Personal => colors.green,
                             SidebarThreadFilter::Archived => colors.muted,
@@ -2467,11 +2528,12 @@ impl Workspace {
 
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
+        let active_filter = self.active_sidebar_filter();
         let filter_counts = self.sidebar_filter_counts();
-        let archived_count = filter_counts[2];
+        let archived_count = filter_counts[3];
         let pinned_count = visible_projects
             .iter()
-            .filter(|&&pi| self.sidebar_filter.matches_project(self.projects[pi].path.as_deref()))
+            .filter(|&&pi| active_filter.matches_project(self.projects[pi].path.as_deref()))
             .flat_map(|&pi| self.projects[pi].threads.iter())
             .filter(|t| !t.is_archived() && t.pinned_at.is_some())
             .count();
@@ -2499,13 +2561,13 @@ impl Workspace {
         let mut pinned_threads: Vec<(i64, usize, usize)> = Vec::new();
         for &proj_idx in &visible_projects {
             let p = &self.projects[proj_idx];
-            if !self.sidebar_filter.matches_project(p.path.as_deref()) {
+            if !active_filter.matches_project(p.path.as_deref()) {
                 continue;
             }
             let active_project = self.project == proj_idx;
             for (ti, t) in p.threads.iter().enumerate() {
                 let Some(pinned_at) = t.pinned_at else { continue };
-                if !self.sidebar_filter.matches(t) {
+                if !active_filter.matches(t) {
                     continue;
                 }
                 if !q.is_empty() {
@@ -2522,7 +2584,7 @@ impl Workspace {
         }
         pinned_threads.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let filter_active = self.sidebar_filter == SidebarThreadFilter::Archived;
+        let filter_active = active_filter == SidebarThreadFilter::Archived;
         let pinned_expanded = if !q.is_empty() || filter_active {
             !pinned_threads.is_empty()
         } else {
@@ -2718,7 +2780,7 @@ impl Workspace {
         if projects_open || projects_closing {
         for (visible_index, proj_idx) in visible_projects.iter().copied().enumerate() {
             let p = &self.projects[proj_idx];
-            if !self.sidebar_filter.matches_project(p.path.as_deref()) {
+            if !active_filter.matches_project(p.path.as_deref()) {
                 continue;
             }
             let active_project = self.project == proj_idx;
@@ -2741,7 +2803,7 @@ impl Workspace {
                     .filter(|&ti| {
                         let t = &p.threads[ti];
                         // Pinned threads appear exclusively in the Pinned section above.
-                        if t.is_pinned() || !self.sidebar_filter.matches(t) {
+                        if t.is_pinned() || !active_filter.matches(t) {
                             return false;
                         }
                         if q.is_empty() {
@@ -3254,7 +3316,8 @@ impl Workspace {
         } else if !q.is_empty() && !any_search_match {
             projects_tree = projects_tree.child(div().px(px(14.)).py_2().text_color(rgb(colors.muted)).child("No matches"));
         } else if filter_active && !any_search_match {
-            let empty_msg = match self.sidebar_filter {
+            let empty_msg = match active_filter {
+                SidebarThreadFilter::All => "No threads",
                 SidebarThreadFilter::Work => "No work projects",
                 SidebarThreadFilter::Personal => "No personal projects",
                 SidebarThreadFilter::Archived => "No archived threads",
@@ -3317,7 +3380,7 @@ impl Workspace {
             )
             .slim_vertical_scrollbar(&self.project_scroll);
 
-        let archived_bar = (self.sidebar_filter == SidebarThreadFilter::Archived && archived_count > 0).then(|| {
+        let archived_bar = (active_filter == SidebarThreadFilter::Archived && archived_count > 0).then(|| {
             let armed = self.archived_clear_armed;
             row()
                 .id("sidebar-archived-bar")
@@ -3513,40 +3576,44 @@ mod thread_order_tests {
 
     #[test]
     fn sidebar_thread_filter_groups_work_personal_and_archived() {
-        use super::SidebarThreadFilter;
-        use std::path::Path;
+        use super::{SidebarThreadFilter, documents_subdir};
 
         let normal = Thread::new(1, 0);
         let mut archived = Thread::new(2, 0);
         archived.archive(2_000);
 
+        assert!(SidebarThreadFilter::All.matches(&normal));
         assert!(SidebarThreadFilter::Work.matches(&normal));
         assert!(SidebarThreadFilter::Personal.matches(&normal));
         assert!(!SidebarThreadFilter::Archived.matches(&normal));
 
+        assert!(!SidebarThreadFilter::All.matches(&archived));
         assert!(!SidebarThreadFilter::Work.matches(&archived));
         assert!(!SidebarThreadFilter::Personal.matches(&archived));
         assert!(SidebarThreadFilter::Archived.matches(&archived));
 
-        let work = Path::new("/Users/TT/Documents/work/app");
-        let work_exact = Path::new("/Users/TT/Documents/work");
-        let personal = Path::new("/Users/TT/Documents/personal/forks/chat");
-        let other = Path::new("/Users/TT/Documents/other");
+        if let (Some(work_root), Some(personal_root)) =
+            (documents_subdir("work"), documents_subdir("personal"))
+        {
+            let work = work_root.join("app");
+            let personal = personal_root.join("forks/chat");
+            let other = std::path::PathBuf::from("/tmp/other");
 
-        assert!(SidebarThreadFilter::Work.matches_project(Some(work)));
-        assert!(SidebarThreadFilter::Work.matches_project(Some(work_exact)));
-        assert!(!SidebarThreadFilter::Work.matches_project(Some(personal)));
-        assert!(!SidebarThreadFilter::Work.matches_project(Some(other)));
-        assert!(!SidebarThreadFilter::Work.matches_project(None));
+            assert!(SidebarThreadFilter::All.matches_project(Some(&work)));
+            assert!(SidebarThreadFilter::All.matches_project(Some(&personal)));
+            assert!(SidebarThreadFilter::All.matches_project(None));
 
-        assert!(!SidebarThreadFilter::Personal.matches_project(Some(work)));
-        assert!(SidebarThreadFilter::Personal.matches_project(Some(personal)));
-        assert!(SidebarThreadFilter::Personal.matches_project(Some(other)));
-        assert!(SidebarThreadFilter::Personal.matches_project(None));
+            assert!(SidebarThreadFilter::Work.matches_project(Some(&work)));
+            assert!(SidebarThreadFilter::Work.matches_project(Some(&work_root)));
+            assert!(!SidebarThreadFilter::Work.matches_project(Some(&personal)));
+            assert!(!SidebarThreadFilter::Work.matches_project(Some(&other)));
+            assert!(!SidebarThreadFilter::Work.matches_project(None));
 
-        assert!(SidebarThreadFilter::Archived.matches_project(Some(work)));
-        assert!(SidebarThreadFilter::Archived.matches_project(Some(personal)));
-        assert!(SidebarThreadFilter::Archived.matches_project(None));
+            assert!(!SidebarThreadFilter::Personal.matches_project(Some(&work)));
+            assert!(SidebarThreadFilter::Personal.matches_project(Some(&personal)));
+            assert!(SidebarThreadFilter::Personal.matches_project(Some(&other)));
+            assert!(SidebarThreadFilter::Personal.matches_project(None));
+        }
     }
 
     #[test]

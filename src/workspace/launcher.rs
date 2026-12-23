@@ -1069,6 +1069,28 @@ impl Workspace {
                     .text_color(rgb(colors.muted))
                     .child("⌘K ⌘T")
             });
+            let thread_meta = match &item.target {
+                Target::Thread(p, tid) => self.projects.get(*p).and_then(|proj| {
+                    let thread = proj.threads.iter().find(|t| t.id == *tid)?;
+                    let is_gemini = self
+                        .settings
+                        .agents
+                        .get(thread.agent)
+                        .and_then(|spec| spec.brand())
+                        == Some(Glyph::Gemini);
+                    let proj_color = proj
+                        .path
+                        .as_deref()
+                        .map(|path| super::sidebar::project_hue(colors, path))
+                        .unwrap_or(colors.blue);
+                    Some((is_gemini, proj.path.is_some(), proj_color))
+                }),
+                _ => None,
+            };
+            let lead_color = match thread_meta {
+                Some((true, _, _)) => if colors.dark { 0x5c9eff } else { 0x4285f4 },
+                _ => colors.muted,
+            };
             let row = row()
                 .id(("launcher-item", i))
                 .h(px(30.))
@@ -1079,7 +1101,7 @@ impl Workspace {
                 .cursor_pointer()
                 .when(i == selected, |s| s.bg(rgb(colors.selected)))
                 .when(i != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
-                .child(icon(item.icon.clone()).flex_shrink_0().text_color(rgb(colors.muted)))
+                .child(icon(item.icon.clone()).flex_shrink_0().text_color(rgb(lead_color)))
                 .child(
                     row()
                         .flex_1()
@@ -1089,23 +1111,52 @@ impl Workspace {
                         .overflow_hidden()
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .max_w_full()
+                                .when(thread_meta.is_some(), |d| d.flex_1().min_w_0())
+                                .when(thread_meta.is_none(), |d| d.flex_shrink_0().max_w_full())
                                 .truncate()
                                 .text_size(px(crate::theme::scaled_ui(13.)))
                                 .text_color(rgb(colors.text))
                                 .child(item.name.clone()),
                         )
                         .when(!item.detail.is_empty(), |s| {
-                            s.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(crate::theme::scaled_ui(11.5)))
-                                    .text_color(rgb(colors.quiet))
-                                    .child(item.detail.clone()),
-                            )
+                            if let Some((_, has_path, proj_color)) = thread_meta {
+                                let proj_icon: Icon = if has_path {
+                                    IconName::Folder.into()
+                                } else {
+                                    Glyph::Message.into()
+                                };
+                                s.child(
+                                    row()
+                                        .flex_shrink_0()
+                                        .max_w(px(190.))
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .child(
+                                            icon(proj_icon)
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(rgb(proj_color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(crate::theme::scaled_ui(11.5)))
+                                                .text_color(rgb(colors.quiet))
+                                                .child(item.detail.clone()),
+                                        ),
+                                )
+                            } else {
+                                s.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                        .text_color(rgb(colors.quiet))
+                                        .child(item.detail.clone()),
+                                )
+                            }
                         }),
                 )
                 .when_some(shortcut, |s, kbd| {
