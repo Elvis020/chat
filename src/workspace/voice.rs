@@ -12,8 +12,9 @@ const LEVELS: usize = 180;
 const NOTICE_FOR: Duration = Duration::from_secs(4);
 /// How long a stopped Apple Speech helper gets to send its last words and `done`.
 const DONE_WAIT: Duration = Duration::from_secs(2);
-/// Batch local models (e.g. Qwen3-ASR) can take a few seconds after stop.
-const HANDY_DONE_WAIT: Duration = Duration::from_secs(8);
+/// Batch local models and two-stage refine passes (e.g. Parakeet -> Qwen3-ASR)
+/// can take several seconds after stop, especially on the first warm-up.
+const HANDY_DONE_WAIT: Duration = Duration::from_secs(25);
 /// At most one repaint per frame for level readings alone.
 const REPAINT: Duration = Duration::from_millis(16);
 /// A recording ends on its own after this, as a tick.

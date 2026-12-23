@@ -25,6 +25,8 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const IDLE_UNLOAD: Duration = Duration::from_secs(180);
 /// Minimum PCM chunk size fed to the streaming worker (~200 ms at 16 kHz f32).
 const STREAM_CHUNK_BYTES: usize = 16_000 * 4 / 5;
+/// Maximum PCM buffered for the second-stage batch refiner (~5 min at 16 kHz f32 ≈ 19.2 MB).
+const MAX_REFINE_PCM_BYTES: usize = 16_000 * 4 * 300;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandyModel {
@@ -283,10 +285,73 @@ impl Drop for WarmWorker {
     }
 }
 
+fn refiner_priority(filename: &str) -> Option<(u8, String)> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.contains("fluid-speech") {
+        return None;
+    }
+    let rank = if lower.contains("qwen3-asr") {
+        0
+    } else if lower.contains("whisper-large") {
+        1
+    } else if lower.contains("canary") {
+        2
+    } else if lower.contains("whisper") {
+        3
+    } else {
+        return None;
+    };
+    Some((rank, lower))
+}
+
+/// Pick the best batch refiner model to run on stop after a live streaming pass.
+/// Excludes `primary_path` and models requiring opt-in engines (e.g. Fluid).
+fn select_refiner_model(candidates: &[HandyModel], primary_path: &Path) -> Option<HandyModel> {
+    candidates
+        .iter()
+        .filter(|m| m.path != primary_path)
+        .filter_map(|m| refiner_priority(&m.filename).map(|prio| (prio, m)))
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, m)| m.clone())
+}
+
 static WARM_WORKER: OnceLock<Mutex<Option<WarmWorker>>> = OnceLock::new();
+static WARM_REFINER: OnceLock<Mutex<Option<WarmWorker>>> = OnceLock::new();
 
 fn worker_slot() -> &'static Mutex<Option<WarmWorker>> {
     WARM_WORKER.get_or_init(|| Mutex::new(None))
+}
+
+fn refiner_slot() -> &'static Mutex<Option<WarmWorker>> {
+    WARM_REFINER.get_or_init(|| Mutex::new(None))
+}
+
+fn acquire_refiner(binary: &Path, model: &HandyModel) -> io::Result<WarmWorker> {
+    if let Ok(mut guard) = refiner_slot().lock()
+        && let Some(mut existing) = guard.take()
+    {
+        let alive = matches!(existing.child.try_wait(), Ok(None));
+        if alive && existing.model_path == model.path {
+            return Ok(existing);
+        }
+    }
+    WarmWorker::spawn_and_load(binary, std::slice::from_ref(model))
+}
+
+fn return_to_slot(slot: &'static Mutex<Option<WarmWorker>>, mut worker: WarmWorker) {
+    worker.last_used = Instant::now();
+    let stamp = worker.last_used;
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(worker);
+    }
+    thread::spawn(move || {
+        thread::sleep(IDLE_UNLOAD);
+        if let Ok(mut guard) = slot.lock()
+            && guard.as_ref().is_some_and(|w| w.last_used == stamp)
+        {
+            *guard = None;
+        }
+    });
 }
 
 fn acquire_worker(binary: &Path, preferred_model: Option<&str>) -> io::Result<WarmWorker> {
@@ -315,20 +380,12 @@ fn acquire_worker(binary: &Path, preferred_model: Option<&str>) -> io::Result<Wa
     WarmWorker::spawn_and_load(binary, &candidates)
 }
 
-fn return_worker(mut worker: WarmWorker) {
-    worker.last_used = Instant::now();
-    let stamp = worker.last_used;
-    if let Ok(mut guard) = worker_slot().lock() {
-        *guard = Some(worker);
-    }
-    thread::spawn(move || {
-        thread::sleep(IDLE_UNLOAD);
-        if let Ok(mut guard) = worker_slot().lock()
-            && guard.as_ref().is_some_and(|w| w.last_used == stamp)
-        {
-            *guard = None;
-        }
-    });
+fn return_worker(worker: WarmWorker) {
+    return_to_slot(worker_slot(), worker);
+}
+
+fn return_refiner(worker: WarmWorker) {
+    return_to_slot(refiner_slot(), worker);
 }
 
 /// Read one binary frame `[u8 tag][u32 le len][payload]` emitted by `chat-voice --pcm`.
@@ -459,6 +516,15 @@ fn run_handy_pipeline(
     };
 
     let streaming = worker.supports_streaming;
+    // Two-stage mode: in Auto (no explicit model override), stream live with
+    // the fast model (e.g. Parakeet) and refine on stop with a larger batch
+    // model (e.g. Qwen3-ASR) when installed.
+    let refiner_model = if streaming && preferred_model.is_none() {
+        select_refiner_model(&discover_models(), &worker.model_path)
+    } else {
+        None
+    };
+
     if streaming {
         match worker.call(&json!({ "StreamBegin": { "run": {}, "stream": {} } }), &[]) {
             Ok(resp) if resp == Value::String("Ok".into()) => {}
@@ -480,6 +546,12 @@ fn run_handy_pipeline(
     }
 
     let mut pcm_buf: Vec<u8> = Vec::with_capacity(STREAM_CHUNK_BYTES * 2);
+    let mut full_pcm: Vec<u8> = if refiner_model.is_some() {
+        Vec::with_capacity(16_000 * 4 * 10)
+    } else {
+        Vec::new()
+    };
+    let mut refine_overflowed = false;
     let mut mic_errored = false;
 
     while let Ok(Some((tag, payload))) = read_pcm_helper_frame(&mut mic_out) {
@@ -517,6 +589,14 @@ fn run_handy_pipeline(
                 }
             }
             2 => {
+                if refiner_model.is_some() && !refine_overflowed {
+                    if full_pcm.len() + payload.len() <= MAX_REFINE_PCM_BYTES {
+                        full_pcm.extend_from_slice(&payload);
+                    } else {
+                        refine_overflowed = true;
+                        full_pcm.clear();
+                    }
+                }
                 pcm_buf.extend_from_slice(&payload);
                 if streaming && pcm_buf.len() >= STREAM_CHUNK_BYTES {
                     let chunk = std::mem::take(&mut pcm_buf);
@@ -567,6 +647,7 @@ fn run_handy_pipeline(
         if !pcm_buf.is_empty() {
             let _ = worker.call(&json!("Feed"), &pcm_buf);
         }
+        let mut emitted_preview = false;
         match worker.call(&json!({ "Finalize": { "want_language": false } }), &[]) {
             Ok(resp) => {
                 if let Some((settled, volatile)) = extract_stream_text(&resp, "Finalized") {
@@ -577,18 +658,50 @@ fn run_handy_pipeline(
                     } else {
                         format!("{settled} {volatile}")
                     };
+                    if !combined.trim().is_empty() {
+                        emitted_preview = true;
+                    }
                     let _ = tx.unbounded_send(VoiceEvent::Replace {
                         settled: combined,
                         volatile: String::new(),
                     });
                 }
-                let _ = tx.unbounded_send(VoiceEvent::Done);
                 return_worker(worker);
             }
             Err(_) => {
-                let _ = tx.unbounded_send(VoiceEvent::Done);
+                // Worker crashed during finalize; fall through to refiner if available.
             }
         }
+
+        if let Some(refiner_model) = refiner_model
+            && !cancelled.load(Ordering::Acquire)
+            && !refine_overflowed
+            && !full_pcm.is_empty()
+            && let Ok(mut refiner) = acquire_refiner(handy_bin, &refiner_model)
+        {
+            if !cancelled.load(Ordering::Acquire) {
+                match refiner.call(&json!({ "Run": { "options": {} } }), &full_pcm) {
+                    Ok(resp) => {
+                        let refined = extract_batch_text(&resp);
+                        if !refined.trim().is_empty() {
+                            let _ = tx.unbounded_send(VoiceEvent::Replace {
+                                settled: refined,
+                                volatile: String::new(),
+                            });
+                        }
+                        return_refiner(refiner);
+                    }
+                    Err(_) if !emitted_preview => {
+                        // Both streaming and refiner failed; still finish cleanly.
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                return_refiner(refiner);
+            }
+        }
+
+        let _ = tx.unbounded_send(VoiceEvent::Done);
     } else {
         if !pcm_buf.is_empty() {
             match worker.call(&json!({ "Run": { "options": {} } }), &pcm_buf) {
@@ -638,6 +751,64 @@ mod tests {
         assert!(
             model_priority("Qwen3-ASR-1.7B-Q8_0.gguf")
                 < model_priority("fluid-speech-pro-Q8_0.gguf")
+        );
+    }
+
+    #[test]
+    fn select_refiner_prefers_qwen3_and_excludes_primary_and_fluid() {
+        let parakeet = HandyModel {
+            filename: "parakeet-unified-en-0.6b-Q8_0.gguf".into(),
+            path: PathBuf::from("/models/parakeet.gguf"),
+            streaming_hint: true,
+        };
+        let qwen = HandyModel {
+            filename: "Qwen3-ASR-1.7B-Q8_0.gguf".into(),
+            path: PathBuf::from("/models/qwen.gguf"),
+            streaming_hint: false,
+        };
+        let fluid = HandyModel {
+            filename: "fluid-speech-pro-Q8_0.gguf".into(),
+            path: PathBuf::from("/models/fluid.gguf"),
+            streaming_hint: false,
+        };
+        let whisper = HandyModel {
+            filename: "whisper-large-v3-Q8_0.gguf".into(),
+            path: PathBuf::from("/models/whisper.gguf"),
+            streaming_hint: false,
+        };
+
+        let picked = select_refiner_model(
+            &[
+                parakeet.clone(),
+                fluid.clone(),
+                whisper.clone(),
+                qwen.clone(),
+            ],
+            &parakeet.path,
+        );
+        assert_eq!(
+            picked.as_ref().map(|m| m.filename.as_str()),
+            Some("Qwen3-ASR-1.7B-Q8_0.gguf")
+        );
+
+        // Never picks the primary model or fluid-speech.
+        assert!(select_refiner_model(&[parakeet.clone(), fluid], &parakeet.path).is_none());
+        assert!(select_refiner_model(&[qwen.clone()], &qwen.path).is_none());
+    }
+
+    #[test]
+    fn extract_batch_text_reads_text_and_segments() {
+        assert_eq!(
+            extract_batch_text(&json!({ "Transcript": { "text": "What are we borrowing?" } })),
+            "What are we borrowing?"
+        );
+        assert_eq!(
+            extract_batch_text(&json!({
+                "Transcript": {
+                    "segments": [{ "text": "Run the" }, { "text": "tests." }]
+                }
+            })),
+            "Run the tests."
         );
     }
 }

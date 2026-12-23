@@ -3243,7 +3243,7 @@ impl Workspace {
                 Chat,
                 "Voice",
                 "Handy model",
-                "Which downloaded Handy GGUF model to run when using Handy Local. Auto prefers live streaming models (e.g. Parakeet).",
+                "Which downloaded Handy GGUF model to run when using Handy Local. Auto streams live with Parakeet, then refines on stop with Qwen3-ASR if installed.",
                 self.voice_handy_model_picker(crate::voice::handy::discover_models(), cx)
                     .into_any_element(),
             ),
