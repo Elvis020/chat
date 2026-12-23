@@ -1264,9 +1264,9 @@ impl Workspace {
                 .text_color(rgb(colors.muted))
                 .cursor_pointer()
                 .hover(|s| {
-                    s.bg(rgb(colors.red_tint))
-                        .border_color(rgb(colors.red))
-                        .text_color(rgb(colors.red))
+                    s.bg(rgb(colors.selected))
+                        .border_color(rgb(colors.text))
+                        .text_color(rgb(colors.text))
                 })
                 .active(|s| s.pt(px(1.)).opacity(0.85))
                 .child(icon(Glyph::Stop).size(px(11.)))

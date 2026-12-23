@@ -972,6 +972,10 @@ pub fn index_prompt(root: &Path, report: &IndexReport) -> String {
         out.push_str(&format!("HEAD: {short}\n"));
     }
     out.push_str(&format!("Target directory: {}\n", report.docs_dir.display()));
+    let modules = detect_module_roots(root);
+    if !modules.is_empty() {
+        out.push_str(&format!("Modules: {}\n", modules.join(", ")));
+    }
     out.push_str(concat!(
         "Guidelines:\n",
         "- Inspect structure, manifests, and entry points first; avoid raw-reading every file.\n",
@@ -1034,6 +1038,46 @@ fn is_entry_file_name(rel_path: &str) -> bool {
     )
 }
 
+/// Detect top-level module directories (Gradle, Maven, Cargo, Node, Go, or
+/// nested `src/` trees) so agents avoid guessing `src/` at the root of a
+/// multi-module repository.
+fn detect_module_roots(root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut modules = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "node_modules" | "target" | "dist" | "build" | "vendor" | "out" | "coverage"
+            )
+        {
+            continue;
+        }
+        let is_module = path.join("src").is_dir()
+            || path.join("Cargo.toml").is_file()
+            || path.join("package.json").is_file()
+            || path.join("build.gradle").is_file()
+            || path.join("build.gradle.kts").is_file()
+            || path.join("pom.xml").is_file()
+            || path.join("go.mod").is_file();
+        if is_module {
+            modules.push(format!("{name}/"));
+        }
+    }
+    modules.sort();
+    modules.truncate(16);
+    modules
+}
+
 /// Build a bounded zero-token L0 symbol/directory skeleton for `index_prompt`.
 fn build_l0_skeleton(root: &Path, max_bytes: usize) -> Option<String> {
     if max_bytes < 80 {
@@ -1066,6 +1110,13 @@ fn build_l0_skeleton(root: &Path, max_bytes: usize) -> Option<String> {
     }
 
     let mut out = format!("Codebase L0 skeleton ({} source files):\n", walked.len());
+    let modules = detect_module_roots(root);
+    if !modules.is_empty() {
+        let mod_line = format!("Modules: {}\n", modules.join(", "));
+        if out.len() + mod_line.len() <= max_bytes {
+            out.push_str(&mod_line);
+        }
+    }
 
     let mut dirs_line = String::from("Dirs: ");
     let mut dirs_omitted = 0usize;

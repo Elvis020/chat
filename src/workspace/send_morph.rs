@@ -173,8 +173,12 @@ fn palette(face: Face, colors: Palette) -> (Hsla, Hsla, Hsla) {
         );
     }
     match face.action {
-        Action::Run => (c(colors.green_tint), c(colors.green), c(colors.green).opacity(0.42)),
-        Action::Stop => (c(colors.red_tint), c(colors.red), c(colors.red).opacity(0.45)),
+        Action::Run => (c(colors.blue_tint), c(colors.blue), c(colors.blue).opacity(0.4)),
+        Action::Stop => (
+            c(colors.selected),
+            c(colors.text),
+            c(colors.border),
+        ),
         // Crisp monochrome capsule that syncs with the glass pill toolbar across all themes.
         _ => (
             c(colors.text).opacity(if colors.dark { 0.92 } else { 0.94 }),

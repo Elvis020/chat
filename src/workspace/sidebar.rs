@@ -38,57 +38,56 @@ const HEAVY_THREAD_TOKENS: u64 = 150_000;
 /// Context-window usage percentage at or above which a thread is considered heavy.
 const HEAVY_THREAD_PERCENT: u64 = 65;
 
-/// Unified sidebar thread hygiene filter.
+/// Project-group scope for the sidebar filter pills.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SidebarThreadFilter {
     #[default]
-    All,
-    Live,
-    Unread,
-    Pinned,
-    Heavy,
+    Work,
+    Personal,
     Archived,
 }
 
+const WORK_ROOT: &str = "/Users/TT/Documents/work";
+const PERSONAL_ROOT: &str = "/Users/TT/Documents/personal";
+
+fn is_work_project(path: Option<&Path>) -> bool {
+    path.is_some_and(|p| p.starts_with(WORK_ROOT))
+}
+
+fn is_personal_project(path: Option<&Path>) -> bool {
+    path.is_some_and(|p| p.starts_with(PERSONAL_ROOT)) || !is_work_project(path)
+}
+
 impl SidebarThreadFilter {
-    const ALL: [Self; 6] = [
-        Self::All,
-        Self::Live,
-        Self::Unread,
-        Self::Pinned,
-        Self::Heavy,
-        Self::Archived,
-    ];
+    const ALL: [Self; 3] = [Self::Work, Self::Personal, Self::Archived];
 
     fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Live => "Live",
-            Self::Unread => "Unread",
-            Self::Pinned => "Pinned",
-            Self::Heavy => "Heavy",
+            Self::Work => "Work",
+            Self::Personal => "Personal",
             Self::Archived => "Archived",
         }
     }
 
     fn glyph(self) -> Glyph {
         match self {
-            Self::All => Glyph::Rows,
-            Self::Live => Glyph::CircleDot,
-            Self::Unread => Glyph::Mail,
-            Self::Pinned => Glyph::Pin,
-            Self::Heavy => Glyph::Gauge,
+            Self::Work => Glyph::Package,
+            Self::Personal => Glyph::Sparkle,
             Self::Archived => Glyph::Archive,
+        }
+    }
+
+    pub(super) fn matches_project(self, path: Option<&Path>) -> bool {
+        match self {
+            Self::Work => is_work_project(path),
+            Self::Personal => is_personal_project(path),
+            Self::Archived => true,
         }
     }
 
     pub(super) fn matches(self, t: &Thread) -> bool {
         match self {
-            Self::All => !t.is_archived(),
-            Self::Live => !t.is_archived() && t.state.busy(),
-            Self::Unread => !t.is_archived() && t.unread,
-            Self::Pinned => !t.is_archived() && t.pinned_at.is_some(),
-            Self::Heavy => !t.is_archived() && is_heavy_thread(t),
+            Self::Work | Self::Personal => !t.is_archived(),
             Self::Archived => t.is_archived(),
         }
     }
@@ -1197,8 +1196,13 @@ impl Workspace {
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
         let filter_counts = self.sidebar_filter_counts();
-        let pinned_count = filter_counts[3];
-        let archived_count = filter_counts[5];
+        let archived_count = filter_counts[2];
+        let pinned_count = visible_projects
+            .iter()
+            .filter(|&&pi| self.sidebar_filter.matches_project(self.projects[pi].path.as_deref()))
+            .flat_map(|&pi| self.projects[pi].threads.iter())
+            .filter(|t| !t.is_archived() && t.pinned_at.is_some())
+            .count();
         for (visible_index, i) in visible_projects.into_iter().enumerate() {
             let p = &self.projects[i];
             let active = self.project == i;
@@ -2339,33 +2343,25 @@ impl Workspace {
         }
     }
 
-    fn sidebar_filter_counts(&self) -> [usize; 6] {
-        let mut counts = [0usize; 6];
+    fn sidebar_filter_counts(&self) -> [usize; 3] {
+        let mut counts = [0usize; 3];
         for proj_idx in self.visible_project_indices() {
-            for t in &self.projects[proj_idx].threads {
+            let p = &self.projects[proj_idx];
+            let is_work = is_work_project(p.path.as_deref());
+            for t in &p.threads {
                 if t.is_archived() {
-                    counts[5] += 1;
-                    continue;
-                }
-                counts[0] += 1;
-                if t.state.busy() {
-                    counts[1] += 1;
-                }
-                if t.unread {
                     counts[2] += 1;
-                }
-                if t.pinned_at.is_some() {
-                    counts[3] += 1;
-                }
-                if is_heavy_thread(t) {
-                    counts[4] += 1;
+                } else if is_work {
+                    counts[0] += 1;
+                } else {
+                    counts[1] += 1;
                 }
             }
         }
         counts
     }
 
-    fn render_sidebar_filter_pills(&self, colors: Palette, counts: [usize; 6], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_filter_pills(&self, colors: Palette, counts: [usize; 3], cx: &mut Context<Self>) -> impl IntoElement {
         let track_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.35 } else { 0.45 });
         let active_bg = if colors.dark { colors.selected } else { colors.panel };
         let count_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.65 } else { 0.55 });
@@ -2393,11 +2389,8 @@ impl Workspace {
                         let active = self.sidebar_filter == filter;
                         let count = counts[i];
                         let accent = match filter {
-                            SidebarThreadFilter::All => colors.blue,
-                            SidebarThreadFilter::Live => colors.orange,
-                            SidebarThreadFilter::Unread => colors.green,
-                            SidebarThreadFilter::Pinned => colors.amber,
-                            SidebarThreadFilter::Heavy => colors.amber,
+                            SidebarThreadFilter::Work => colors.blue,
+                            SidebarThreadFilter::Personal => colors.green,
                             SidebarThreadFilter::Archived => colors.muted,
                         };
                         let label = filter.label();
@@ -2475,8 +2468,13 @@ impl Workspace {
         let visible_projects: Vec<_> = self.visible_project_indices().collect();
         let visible_project_count = visible_projects.len();
         let filter_counts = self.sidebar_filter_counts();
-        let pinned_count = filter_counts[3];
-        let archived_count = filter_counts[5];
+        let archived_count = filter_counts[2];
+        let pinned_count = visible_projects
+            .iter()
+            .filter(|&&pi| self.sidebar_filter.matches_project(self.projects[pi].path.as_deref()))
+            .flat_map(|&pi| self.projects[pi].threads.iter())
+            .filter(|t| !t.is_archived() && t.pinned_at.is_some())
+            .count();
 
         let active_drag_scope = self
             .thread_drop_slot
@@ -2501,6 +2499,9 @@ impl Workspace {
         let mut pinned_threads: Vec<(i64, usize, usize)> = Vec::new();
         for &proj_idx in &visible_projects {
             let p = &self.projects[proj_idx];
+            if !self.sidebar_filter.matches_project(p.path.as_deref()) {
+                continue;
+            }
             let active_project = self.project == proj_idx;
             for (ti, t) in p.threads.iter().enumerate() {
                 let Some(pinned_at) = t.pinned_at else { continue };
@@ -2521,35 +2522,16 @@ impl Workspace {
         }
         pinned_threads.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let filter_active = self.sidebar_filter != SidebarThreadFilter::All;
-        let pinned_expanded = if !q.is_empty()
-            || matches!(
-                self.sidebar_filter,
-                SidebarThreadFilter::Live
-                    | SidebarThreadFilter::Unread
-                    | SidebarThreadFilter::Heavy
-                    | SidebarThreadFilter::Archived
-            )
-        {
+        let filter_active = self.sidebar_filter == SidebarThreadFilter::Archived;
+        let pinned_expanded = if !q.is_empty() || filter_active {
             !pinned_threads.is_empty()
-        } else if self.sidebar_filter == SidebarThreadFilter::Pinned {
-            true
         } else {
             self.pinned_open
         };
 
         let mut any_search_match = (!q.is_empty() || filter_active) && !pinned_threads.is_empty();
 
-        if (q.is_empty()
-            && !matches!(
-                self.sidebar_filter,
-                SidebarThreadFilter::Live
-                    | SidebarThreadFilter::Unread
-                    | SidebarThreadFilter::Heavy
-                    | SidebarThreadFilter::Archived
-            ))
-            || !pinned_threads.is_empty()
-        {
+        if (q.is_empty() && !filter_active) || !pinned_threads.is_empty() {
             pinned_section = pinned_section.child(
                 row()
                     .id("sidebar-pinned-header")
@@ -2736,6 +2718,9 @@ impl Workspace {
         if projects_open || projects_closing {
         for (visible_index, proj_idx) in visible_projects.iter().copied().enumerate() {
             let p = &self.projects[proj_idx];
+            if !self.sidebar_filter.matches_project(p.path.as_deref()) {
+                continue;
+            }
             let active_project = self.project == proj_idx;
             let path_project = p.path.is_some();
             let last = p.threads.iter().filter_map(|t| t.last_active()).max();
@@ -3268,16 +3253,11 @@ impl Workspace {
             );
         } else if !q.is_empty() && !any_search_match {
             projects_tree = projects_tree.child(div().px(px(14.)).py_2().text_color(rgb(colors.muted)).child("No matches"));
-        } else if filter_active
-            && self.sidebar_filter != SidebarThreadFilter::Pinned
-            && !any_search_match
-        {
+        } else if filter_active && !any_search_match {
             let empty_msg = match self.sidebar_filter {
-                SidebarThreadFilter::Live => "No live threads",
-                SidebarThreadFilter::Unread => "No unread threads",
-                SidebarThreadFilter::Heavy => "No heavy threads",
+                SidebarThreadFilter::Work => "No work projects",
+                SidebarThreadFilter::Personal => "No personal projects",
                 SidebarThreadFilter::Archived => "No archived threads",
-                _ => "No matches",
             };
             projects_tree = projects_tree.child(
                 div()
@@ -3532,83 +3512,41 @@ mod thread_order_tests {
     }
 
     #[test]
-    fn sidebar_thread_filter_matches_all_pinned_and_heavy() {
+    fn sidebar_thread_filter_groups_work_personal_and_archived() {
         use super::SidebarThreadFilter;
-        use crate::model::ContextAuditSnapshot;
+        use std::path::Path;
 
-        let mut normal = Thread::new(1, 0);
-        normal.latest_audit = Some(ContextAuditSnapshot {
-            used_tokens: 40_000,
-            window_size: 200_000,
-            ..Default::default()
-        });
-
-        let mut pinned = Thread::new(2, 0);
-        pinned.pinned_at = Some(1_000);
-
-        let mut heavy_by_tokens = Thread::new(3, 0);
-        heavy_by_tokens.latest_audit = Some(ContextAuditSnapshot {
-            used_tokens: 150_000,
-            window_size: 0,
-            ..Default::default()
-        });
-
-        let mut heavy_by_ratio = Thread::new(4, 0);
-        heavy_by_ratio.latest_audit = Some(ContextAuditSnapshot {
-            used_tokens: 65_000,
-            window_size: 100_000,
-            ..Default::default()
-        });
-
-        let mut just_under_ratio = Thread::new(5, 0);
-        just_under_ratio.latest_audit = Some(ContextAuditSnapshot {
-            used_tokens: 64_999,
-            window_size: 100_000,
-            ..Default::default()
-        });
-
-        let no_audit = Thread::new(6, 0);
-
-        let mut live = Thread::new(7, 0);
-        live.state = crate::model::ThreadState::Running;
-
-        let mut waiting = Thread::new(8, 0);
-        waiting.state = crate::model::ThreadState::Waiting;
-
-        let mut unread = Thread::new(9, 0);
-        unread.unread = true;
-
-        let mut archived = Thread::new(10, 0);
+        let normal = Thread::new(1, 0);
+        let mut archived = Thread::new(2, 0);
         archived.archive(2_000);
 
-        for t in [&normal, &pinned, &heavy_by_tokens, &heavy_by_ratio, &just_under_ratio, &no_audit, &live, &waiting, &unread] {
-            assert!(SidebarThreadFilter::All.matches(t));
-            assert!(!SidebarThreadFilter::Archived.matches(t));
-        }
+        assert!(SidebarThreadFilter::Work.matches(&normal));
+        assert!(SidebarThreadFilter::Personal.matches(&normal));
+        assert!(!SidebarThreadFilter::Archived.matches(&normal));
 
-        assert!(!SidebarThreadFilter::All.matches(&archived));
-        assert!(!SidebarThreadFilter::Live.matches(&archived));
-        assert!(!SidebarThreadFilter::Unread.matches(&archived));
-        assert!(!SidebarThreadFilter::Pinned.matches(&archived));
-        assert!(!SidebarThreadFilter::Heavy.matches(&archived));
+        assert!(!SidebarThreadFilter::Work.matches(&archived));
+        assert!(!SidebarThreadFilter::Personal.matches(&archived));
         assert!(SidebarThreadFilter::Archived.matches(&archived));
 
-        assert!(!SidebarThreadFilter::Live.matches(&normal));
-        assert!(SidebarThreadFilter::Live.matches(&live));
-        assert!(SidebarThreadFilter::Live.matches(&waiting));
+        let work = Path::new("/Users/TT/Documents/work/app");
+        let work_exact = Path::new("/Users/TT/Documents/work");
+        let personal = Path::new("/Users/TT/Documents/personal/forks/chat");
+        let other = Path::new("/Users/TT/Documents/other");
 
-        assert!(!SidebarThreadFilter::Unread.matches(&normal));
-        assert!(SidebarThreadFilter::Unread.matches(&unread));
+        assert!(SidebarThreadFilter::Work.matches_project(Some(work)));
+        assert!(SidebarThreadFilter::Work.matches_project(Some(work_exact)));
+        assert!(!SidebarThreadFilter::Work.matches_project(Some(personal)));
+        assert!(!SidebarThreadFilter::Work.matches_project(Some(other)));
+        assert!(!SidebarThreadFilter::Work.matches_project(None));
 
-        assert!(!SidebarThreadFilter::Pinned.matches(&normal));
-        assert!(SidebarThreadFilter::Pinned.matches(&pinned));
+        assert!(!SidebarThreadFilter::Personal.matches_project(Some(work)));
+        assert!(SidebarThreadFilter::Personal.matches_project(Some(personal)));
+        assert!(SidebarThreadFilter::Personal.matches_project(Some(other)));
+        assert!(SidebarThreadFilter::Personal.matches_project(None));
 
-        assert!(!SidebarThreadFilter::Heavy.matches(&normal));
-        assert!(!SidebarThreadFilter::Heavy.matches(&pinned));
-        assert!(SidebarThreadFilter::Heavy.matches(&heavy_by_tokens));
-        assert!(SidebarThreadFilter::Heavy.matches(&heavy_by_ratio));
-        assert!(!SidebarThreadFilter::Heavy.matches(&just_under_ratio));
-        assert!(!SidebarThreadFilter::Heavy.matches(&no_audit));
+        assert!(SidebarThreadFilter::Archived.matches_project(Some(work)));
+        assert!(SidebarThreadFilter::Archived.matches_project(Some(personal)));
+        assert!(SidebarThreadFilter::Archived.matches_project(None));
     }
 
     #[test]

@@ -680,7 +680,12 @@ pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: 
                     let mut item = Item::new(choice.name.clone())
                         .checked(choice.id == setting.current)
                         .on_click(move |_, cx| {
-                            let _ = weak.update(cx, |s, cx| s.set_setting(id.clone(), value.clone(), cx));
+                            let _ = weak.update(cx, |s, cx| {
+                                s.set_setting(id.clone(), value.clone(), cx);
+                                if s.setting(Role::Effort).is_some() {
+                                    s.open_effort(true, cx);
+                                }
+                            });
                         });
                     if describe && let Some(detail) = &choice.detail {
                         item = item.description(detail.clone());
@@ -692,10 +697,16 @@ pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: 
         }
     }
     let mut entries = vec![Entry::Label(setting.name.clone().into())];
+    let is_model = setting.role == Role::Model;
     for choice in &setting.choices {
         let (weak, id, value) = (weak.clone(), setting.id.clone(), choice.id.clone());
         let mut item = Item::new(choice.name.clone()).checked(choice.id == setting.current).on_click(move |_, cx| {
-            let _ = weak.update(cx, |s, cx| s.set_setting(id.clone(), value.clone(), cx));
+            let _ = weak.update(cx, |s, cx| {
+                s.set_setting(id.clone(), value.clone(), cx);
+                if is_model && s.setting(Role::Effort).is_some() {
+                    s.open_effort(true, cx);
+                }
+            });
         });
         if describe && let Some(detail) = &choice.detail {
             item = item.description(detail.clone());
@@ -2473,6 +2484,9 @@ impl Workspace {
                                     })
                                     .on_click(cx.listener(move |s, _, window, cx| {
                                         s.follow = false;
+                                        if let Some(tid) = s.current_thread().map(|t| t.id as u64) {
+                                            s.monitor_trace_selected = Some((tid, idx));
+                                        }
                                         let top = s.selection.borrow().block_top(block_idx);
                                         if let Some(y) = top {
                                             let view = s.transcript.bounds();
@@ -2599,6 +2613,9 @@ impl Workspace {
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 s.insert_dropped_paths(paths.paths(), window, cx);
             }))
+            .when_some(self.chat_plan_card(colors, thread, cx), |c, card| {
+                c.child(card.pt(px(8.)))
+            })
             .child(div().relative().flex_1().min_h_0().child(transcript).children(top_scroll_fade).children(bottom_composer_blur).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
@@ -2620,7 +2637,6 @@ impl Workspace {
                     .with_priority(1),
                 )
             }))
-            .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
             .when_some(self.shadow_verify_bar(colors, thread, cx), |c, bar| c.child(bar))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
             .when(self.shooting_stars_on(), |c| {

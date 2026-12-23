@@ -32,36 +32,78 @@ const STAGES: [(&str, &str); 6] = [
 pub(super) struct BuildProgress {
     started: Instant,
     stage: usize,
+    stage_started: [Option<Instant>; STAGES.len()],
+    stage_secs: [Option<u64>; STAGES.len()],
+    max_fraction: f32,
     detail: String,
     targets: Option<(u32, u32)>,
 }
 
 impl BuildProgress {
     fn new() -> Self {
+        let now = Instant::now();
+        let mut stage_started = [None; STAGES.len()];
+        stage_started[0] = Some(now);
         Self {
-            started: Instant::now(),
+            started: now,
             stage: 0,
+            stage_started,
+            stage_secs: [None; STAGES.len()],
+            max_fraction: 0.03,
             detail: STAGES[0].1.into(),
             targets: None,
         }
     }
 
+    fn advance_to_stage(&mut self, next: usize) {
+        if next <= self.stage {
+            return;
+        }
+        let now = Instant::now();
+        for i in self.stage..next.min(STAGES.len()) {
+            if self.stage_secs[i].is_none() {
+                let dur = self.stage_started[i]
+                    .map(|s| now.saturating_duration_since(s).as_secs())
+                    .unwrap_or(0);
+                self.stage_secs[i] = Some(dur);
+            }
+        }
+        if next < STAGES.len() && self.stage_started[next].is_none() {
+            self.stage_started[next] = Some(now);
+        }
+        self.stage = next;
+    }
+
     fn apply(&mut self, update: BuildUpdate) {
         match update {
             BuildUpdate::Stage(stage) => {
-                self.stage = stage;
+                if stage < self.stage {
+                    return;
+                }
+                self.advance_to_stage(stage);
                 self.detail = STAGES[stage].1.into();
                 self.targets = None;
             }
             BuildUpdate::Compile(detail, targets) => {
-                self.stage = 1;
+                // Ignore late compile lines after packaging has already started.
+                if self.stage > 1 {
+                    return;
+                }
+                self.advance_to_stage(1);
                 self.detail = detail;
-                self.targets = targets.or(self.targets);
+                if let Some((done, total)) = targets {
+                    let prev = self.targets.map_or(0.0, |(d, t)| d as f32 / t.max(1) as f32);
+                    let next = done as f32 / total.max(1) as f32;
+                    if self.targets.is_none() || next >= prev {
+                        self.targets = Some((done, total));
+                    }
+                }
             }
         }
+        self.max_fraction = self.max_fraction.max(self.raw_fraction());
     }
 
-    fn fraction(&self) -> f32 {
+    fn raw_fraction(&self) -> f32 {
         match self.stage {
             0 => 0.03,
             1 => {
@@ -75,6 +117,15 @@ impl BuildProgress {
             4 => 0.98,
             _ => 1.0,
         }
+    }
+
+    fn fraction(&self) -> f32 {
+        self.max_fraction.max(self.raw_fraction()).clamp(0.0, 1.0)
+    }
+
+    fn compile_progress(&self) -> f32 {
+        self.targets
+            .map_or(0.12, |(done, total)| (done as f32 / total.max(1) as f32).clamp(0.04, 1.0))
     }
 }
 
@@ -737,11 +788,158 @@ impl Workspace {
             return div().into_any_element();
         };
         let (stage_name, _) = STAGES[progress.stage];
-        let elapsed = progress.started.elapsed().as_secs();
-        let elapsed = format!("{}:{:02}", elapsed / 60, elapsed % 60);
-        let fraction = progress.fraction().clamp(0., 1.);
-        let percent = format!("{}%", (fraction * 100.).round() as u32);
+        let elapsed_secs = progress.started.elapsed().as_secs();
+        let elapsed = format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+        let active_stage = progress.stage;
+        let compile_ratio = progress.compile_progress();
         let colors = palette(cx);
+        let now = Instant::now();
+
+        // 6-segment stepped stage bar (inspired by Revisit #2120823677612855477).
+        let segment_bar = ui::row()
+            .debug_selector(|| "rebuild-progress-bar".into())
+            .w_full()
+            .gap(px(4.))
+            .children((0..STAGES.len()).map(|i| {
+                let flex_w = if i == 1 { 2.6 } else { 1.0 };
+                let (fill_ratio, fill_color) = if i < active_stage {
+                    (1.0_f32, colors.green)
+                } else if i == active_stage {
+                    let r = if i == 1 { compile_ratio } else { 0.55 };
+                    (r, colors.blue)
+                } else {
+                    (0.0_f32, colors.row_border)
+                };
+                div()
+                    .h(px(4.))
+                    .flex_grow()
+                    .flex_shrink()
+                    .flex_basis(px(flex_w * 20.))
+                    .rounded_full()
+                    .bg(rgb(colors.row_border))
+                    .overflow_hidden()
+                    .when(fill_ratio > 0., |track| {
+                        track.child(
+                            div()
+                                .h_full()
+                                .w(relative(fill_ratio))
+                                .rounded_full()
+                                .bg(rgb(fill_color)),
+                        )
+                    })
+            }));
+
+        // Real-time stage checklist with per-stage elapsed durations (Revisit #2126916093742887127).
+        let stage_rows = ui::col()
+            .w_full()
+            .gap(px(5.))
+            .pt(px(2.))
+            .children(STAGES.iter().enumerate().map(|(i, (name, _))| {
+                let done = i < active_stage;
+                let current = i == active_stage;
+                let dur_text = if done {
+                    progress
+                        .stage_secs[i]
+                        .map(|s| format!("{s}s"))
+                        .unwrap_or_default()
+                } else if current {
+                    let s = progress.stage_started[i]
+                        .map(|st| now.saturating_duration_since(st).as_secs())
+                        .unwrap_or(0);
+                    format!("{s}s")
+                } else {
+                    String::new()
+                };
+                let subtitle = if current {
+                    Some(progress.detail.clone())
+                } else {
+                    None
+                };
+                ui::row()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if done {
+                                ui::icon(IconName::Check)
+                                    .size(px(11.5))
+                                    .text_color(rgb(colors.green))
+                                    .into_any_element()
+                            } else if current {
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(colors.blue))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(colors.row_border))
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        ui::row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_weight(if current {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if current {
+                                        colors.text
+                                    } else if done {
+                                        colors.muted
+                                    } else {
+                                        colors.quiet
+                                    }))
+                                    .child(*name),
+                            )
+                            .when_some(subtitle, |r, detail| {
+                                r.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                                        .text_color(rgb(colors.quiet))
+                                        .debug_selector(move || {
+                                            format!("rebuild-current-{stage_name}")
+                                        })
+                                        .child(detail),
+                                )
+                            }),
+                    )
+                    .when(!dur_text.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                .text_color(rgb(if current {
+                                    colors.muted
+                                } else {
+                                    colors.quiet
+                                }))
+                                .child(dur_text),
+                        )
+                    })
+            }));
+
         div()
             .id("rebuild-lock")
             .debug_selector(|| "rebuild-lock".into())
@@ -764,12 +962,12 @@ impl Workspace {
             .on_key_up(|_, _, cx| cx.stop_propagation())
             .child(
                 ui::col()
-                    .w(px(380.))
+                    .w(px(400.))
                     .max_w(relative(0.94))
                     .px_4()
                     .py_3()
                     .gap(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(10.))
                     .bg(rgb(colors.popover))
                     .border_1()
                     .border_color(rgb(colors.popover_border))
@@ -777,44 +975,28 @@ impl Workspace {
                     .child(
                         ui::row()
                             .justify_between()
+                            .items_center()
                             .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Rebuilding Chat"),
+                                ui::row()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(div().size(px(7.)).rounded_full().bg(rgb(colors.blue)))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Rebuilding Chat"),
+                                    ),
                             )
-                            .child(div().text_color(rgb(colors.muted)).child(elapsed)),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "rebuild-progress-bar".into())
-                            .h(px(4.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(rgb(colors.row_border))
                             .child(
                                 div()
-                                    .h_full()
-                                    .w(relative(fraction))
-                                    .rounded_full()
-                                    .bg(rgb(colors.blue)),
+                                    .font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .child(elapsed),
                             ),
                     )
-                    .child(
-                        ui::row()
-                            .gap(px(8.))
-                            .justify_between()
-                            .text_size(px(crate::theme::scaled_ui(12.)))
-                            .text_color(rgb(colors.muted))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .debug_selector(move || format!("rebuild-current-{stage_name}"))
-                                    .child(progress.detail.clone()),
-                            )
-                            .child(div().flex_shrink_0().child(percent)),
-                    ),
+                    .child(segment_bar)
+                    .child(stage_rows),
             )
             .into_any_element()
     }

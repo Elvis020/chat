@@ -228,7 +228,6 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Monitor,
-    Context,
     Changes,
     Files,
     Budget,
@@ -236,9 +235,8 @@ pub enum Side {
     Companions,
 }
 impl Side {
-    pub const ALL: [Side; 7] = [
+    pub const ALL: [Side; 6] = [
         Side::Monitor,
-        Side::Context,
         Side::Changes,
         Side::Files,
         Side::Budget,
@@ -248,7 +246,6 @@ impl Side {
     pub fn title(self) -> &'static str {
         match self {
             Side::Monitor => "Monitor",
-            Side::Context => "Context",
             Side::Changes => "Changes",
             Side::Files => "Files",
             Side::Budget => "Budget",
@@ -748,7 +745,11 @@ pub struct Workspace {
     effort_motion: Option<MotionAction>,
     /// The usage widget is open while this redraws it.
     usage_tick: Option<Task<()>>,
-    /// Whether the current usage widget was opened by the pointer.
+    /// Deferred close timer when leaving the status-bar usage trigger or popover.
+    usage_close_task: Option<Task<()>>,
+    usage_hover_trigger: bool,
+    usage_hover_card: bool,
+    /// When and how the current usage widget was opened.
     usage_motion: Option<MotionAction>,
     /// Antigravity account snapshots refreshed on boot, turn end, focus, poll, or manual refresh.
     antigravity_usage: Vec<usage::AntigravityUsage>,
@@ -854,6 +855,8 @@ pub struct Workspace {
     monitor_view_mode: crate::monitor::MonitorViewMode,
     monitor_selected: Option<u32>,
     monitor_expanded: HashSet<u32>,
+    monitor_trace_selected: Option<(u64, usize)>,
+    trace_copied_at: Option<Instant>,
     _monitor_task: Option<Task<()>>,
     _quit: Option<Subscription>,
 }
@@ -1069,7 +1072,7 @@ impl Workspace {
             side_drag: None,
             expanded_projects: HashSet::from([initial_project_id]),
             pinned_open: initial_pinned_open,
-            sidebar_filter: sidebar::SidebarThreadFilter::All,
+            sidebar_filter: sidebar::SidebarThreadFilter::default(),
             projects_open: true,
             projects_motion: None,
             projects_closing: None,
@@ -1245,6 +1248,9 @@ impl Workspace {
             effort_open: false,
             effort_motion: None,
             usage_tick: None,
+            usage_close_task: None,
+            usage_hover_trigger: false,
+            usage_hover_card: false,
             usage_motion: None,
             antigravity_usage: Vec::new(),
             antigravity_usage_poll: None,
@@ -1309,6 +1315,8 @@ impl Workspace {
             monitor_view_mode: crate::monitor::MonitorViewMode::Agents,
             monitor_selected: None,
             monitor_expanded: HashSet::new(),
+            monitor_trace_selected: None,
+            trace_copied_at: None,
             _monitor_task: None,
             store,
             _quit: None,
@@ -8211,7 +8219,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &NextTab, _, cx| s.cycle(1, cx)))
             .on_action(cx.listener(|s, _: &PreviousTab, _, cx| s.cycle(-1, cx)))
             .on_action(cx.listener(|s, _: &ShowMonitor, _, cx| s.show_side(Side::Monitor, cx)))
-            .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Context, cx)))
+            .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Monitor, cx)))
             .on_action(cx.listener(|s, _: &ShowChanges, _, cx| s.show_side(Side::Changes, cx)))
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
             .on_action(cx.listener(|s, _: &ShowBudget, _, cx| s.show_side(Side::Budget, cx)))
@@ -8529,18 +8537,28 @@ impl Render for Workspace {
                                 .position(at.unwrap_or_default())
                                 .snap_to_window_with_margin(px(8.))
                                 .child(
-                                    crate::motion::entrance(
-                                        SharedString::from(format!(
-                                            "usage-entrance-{}",
-                                            motion.map_or(0, MotionAction::id)
-                                        )),
-                                        true,
-                                        surface,
-                                        view,
-                                    )
-                                    .started_at(
-                                        motion.map_or_else(Instant::now, MotionAction::started_at),
-                                    ),
+                                    div()
+                                        .id("usage-popover-hover")
+                                        .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
+                                            s.set_usage_hovered(false, *hovered, cx);
+                                        }))
+                                        .child(
+                                            crate::motion::entrance(
+                                                SharedString::from(format!(
+                                                    "usage-entrance-{}",
+                                                    motion.map_or(0, MotionAction::id)
+                                                )),
+                                                true,
+                                                surface,
+                                                view,
+                                            )
+                                            .started_at(
+                                                motion.map_or_else(
+                                                    Instant::now,
+                                                    MotionAction::started_at,
+                                                ),
+                                            ),
+                                        ),
                                 ),
                         )
                         .with_priority(2),

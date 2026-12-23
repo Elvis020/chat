@@ -12,7 +12,6 @@ use gpui_component::{Icon, IconName, tooltip::Tooltip};
 fn side_glyph(side: Side) -> Icon {
     match side {
         Side::Monitor => Glyph::Monitor.into(),
-        Side::Context => IconName::Asterisk.into(),
         Side::Changes => Glyph::Branch.into(),
         Side::Files => Glyph::Files.into(),
         Side::Budget => Glyph::Gauge.into(),
@@ -172,6 +171,14 @@ impl Workspace {
     }
 
     pub(super) fn codebase_index_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.codebase_index_inner(false, cx)
+    }
+
+    pub(super) fn codebase_index_row_flat(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.codebase_index_inner(true, cx)
+    }
+
+    fn codebase_index_inner(&self, flat: bool, cx: &mut Context<Self>) -> Option<Div> {
         if !self.codebase_indexer_on() {
             return None;
         }
@@ -243,7 +250,57 @@ impl Workspace {
                 }
                 let colors = palette(cx);
                 let card_bg = blend(colors.background, colors.panel, 0.45);
-                return Some(
+                return Some(if flat {
+                    col().w_full().child(
+                        row()
+                            .id("codebase-index-status")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(7.))
+                        .gap(px(6.))
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(colors.amber)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.text))
+                                        .child("Indexing codebase…"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("codebase-index-action")
+                                .flex_shrink_0()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(colors.corner(5.)))
+                                .bg(rgb(colors.amber_tint))
+                                .border_1()
+                                .border_color(Hsla::from(rgb(colors.amber)).opacity(0.24))
+                                .text_size(px(crate::theme::scaled_ui(10.)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.amber))
+                                .child("Indexing…"),
+                        )
+                    )
+                } else {
                     col().px_3().pt_2().pb_1().child(
                         row()
                             .id("codebase-index-status")
@@ -295,8 +352,8 @@ impl Workspace {
                                     .text_color(rgb(colors.amber))
                                     .child("Indexing…"),
                             ),
-                    ),
-                );
+                    )
+                });
             }
         };
         let colors = palette(cx);
@@ -366,13 +423,16 @@ impl Workspace {
                 col()
                     .id("codebase-index-status")
                     .debug_selector(|| "codebase-index-fresh".into())
-                    .px(px(10.))
-                    .py(px(7.))
-                    .gap(px(5.))
-                    .rounded(px(colors.corner(8.)))
-                    .bg(rgb(card_bg))
-                    .border_1()
-                    .border_color(rgb(colors.row_border))
+                    .when(flat, |c| c.w_full().px(px(8.)).py(px(7.)).gap(px(5.)))
+                    .when(!flat, |c| {
+                        c.px(px(10.))
+                            .py(px(7.))
+                            .gap(px(5.))
+                            .rounded(px(colors.corner(8.)))
+                            .bg(rgb(card_bg))
+                            .border_1()
+                            .border_color(rgb(colors.row_border))
+                    })
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .child(
                         row()
@@ -643,7 +703,11 @@ impl Workspace {
             }
         };
 
-        Some(col().px_3().pt_2().pb_1().child(body))
+        Some(if flat {
+            col().w_full().child(body)
+        } else {
+            col().px_3().pt_2().pb_1().child(body)
+        })
     }
 
     fn toggle_skill_for_future(&mut self, path: &Path, disabled: bool, cx: &mut Context<Self>) {
@@ -1722,6 +1786,329 @@ impl Workspace {
         page
     }
 
+    /// Combined Context top section rendered inside the unified Monitor tab:
+    /// chopped-lines token bar with 5-category breakdown legend, links to
+    /// Token drains & Skills, Dead Context purge row, Codebase index row, and
+    /// discovered Instructions files.
+    pub(super) fn context_combined_top(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let cyan = if colors.dark { 0x56d8d8 } else { colors.blue };
+        let Some(thread) = self.current_thread() else {
+            return col()
+                .w_full()
+                .children(self.codebase_index_row(cx));
+        };
+        let project = self.current_project();
+        let agent_name = self
+            .settings
+            .agents
+            .get(thread.agent)
+            .map_or("", |a| a.name.as_str());
+        let found = self
+            .instructions
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let skills = self
+            .skills
+            .get(&project.path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let audit =
+            thread.context_audit(agent_name, found, skills, self.ztk_active_for(thread.agent));
+        let token_cap = self.settings.effective_auto_handoff_tokens();
+        let handoff_limit = thread.context_handoff_limit(token_cap).map(|(_, _, lim)| lim);
+        let (used, window) = {
+            let (u, w) = thread.usage.unwrap_or((0, 0));
+            let u = if audit.used_tokens > 0 { audit.used_tokens } else { u };
+            let w = if audit.window_size > 0 { audit.window_size } else { w };
+            (u, w)
+        };
+        let pct = if window > 0 {
+            (used as f64 / window as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let summary_text = if window > 0 {
+            format!("{} / {} · {:.0}%", compact_tokens(used), compact_tokens(window), pct)
+        } else {
+            "no context snapshot".to_string()
+        };
+        let limit_label = handoff_limit
+            .filter(|&lim| window > 0 && lim < window)
+            .map(|lim| format!("handoff {}", compact_tokens(lim)));
+
+        let inst_t = audit.instructions_tokens;
+        let skills_t = audit.skills_total_tokens();
+        let tools_t = audit.tool_output_tokens();
+        let chat_t = audit.conversation_tokens;
+        let sys_t = audit.system_residual_tokens;
+        let seg_sum = inst_t + skills_t + tools_t + chat_t + sys_t;
+        let denom = if window > 0 {
+            window.max(seg_sum).max(1)
+        } else {
+            seg_sum.max(1)
+        } as f64;
+        let segs: Vec<(f64, u32)> = if seg_sum > 0 {
+            vec![
+                (inst_t as f64 / denom, colors.amber),
+                (skills_t as f64 / denom, colors.green),
+                (tools_t as f64 / denom, colors.blue),
+                (chat_t as f64 / denom, colors.lane(1)),
+                (sys_t as f64 / denom, colors.quiet),
+            ]
+        } else {
+            Vec::new()
+        };
+        let threshold_frac = handoff_limit
+            .filter(|&lim| window > 0 && lim < window)
+            .map(|lim| (lim as f64 / denom).clamp(0.0, 1.0) as f32);
+
+        let left_row = (window > 0).then(|| {
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .text_size(px(crate::theme::scaled_ui(11.)))
+                .text_color(rgb(colors.muted))
+                .child(format!("{} left", tokens(window.saturating_sub(used))))
+                .when_some(thread.cost.as_ref(), |s, (amount, currency)| {
+                    s.child(money(*amount, currency))
+                })
+        });
+
+        let legend_items: [(&str, u64, u32); 5] = [
+            ("Inst", inst_t, colors.amber),
+            ("Skills", skills_t, colors.green),
+            ("Tools", tools_t, colors.blue),
+            ("Chat", chat_t, colors.lane(1)),
+            ("Sys", sys_t, colors.quiet),
+        ];
+        let mut chips = div().flex().flex_wrap().gap_x(px(8.)).gap_y(px(3.));
+        for (name, val, hue) in legend_items {
+            if val == 0 {
+                continue;
+            }
+            chips = chips.child(
+                row()
+                    .gap(px(4.))
+                    .items_center()
+                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                    .text_color(rgb(colors.muted))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(hue)))
+                    .child(format!("{name} ~{}", compact_tokens(val))),
+            );
+        }
+        let skills_cta = if audit.loaded_skills.is_empty() {
+            format!("Skills ({}) →", audit.available_skills.len())
+        } else {
+            format!("{} loaded →", audit.loaded_skills.len())
+        };
+        let links_row = row()
+            .w_full()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("open-budget-tab")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(colors.corner(5.)))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                    .text_color(rgb(colors.blue))
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.side = Side::Budget;
+                        cx.notify();
+                    }))
+                    .child("Token drains →"),
+            )
+            .child(
+                div()
+                    .id("open-skills-tab")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(colors.corner(5.)))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                    .text_color(rgb(colors.muted))
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.side = Side::Skills;
+                        cx.notify();
+                    }))
+                    .child(skills_cta),
+            );
+
+        let token_card = col()
+            .w_full()
+            .p(px(8.))
+            .gap(px(6.))
+            .child(
+                row()
+                    .w_full()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::scaled_ui(9.)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(cyan))
+                                    .child("TOKENS USED"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::scaled_ui(9.5)))
+                                    .text_color(rgb(colors.text))
+                                    .child(summary_text),
+                            ),
+                    )
+                    .when_some(limit_label, |r, text| {
+                        r.child(
+                            div()
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(8.5)))
+                                .text_color(rgb(colors.red))
+                                .child(text),
+                        )
+                    }),
+            )
+            .child(super::monitor_view::chopped_token_bar(colors, segs, threshold_frac))
+            .children(left_row)
+            .when(seg_sum > 0, |c| c.child(chips))
+            .child(links_row);
+
+        let dead_ctx = crate::context_gc::analyze_dead_context(thread);
+        let dead_ctx_row = row()
+            .w_full()
+            .px(px(2.))
+            .py(px(4.))
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text))
+                            .child("Dead Context"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(rgb(colors.muted))
+                            .child(format!(
+                                "~{} dead · {}% · {} superseded reads · {} stale outputs",
+                                dead_ctx.dead_tokens,
+                                dead_ctx.dead_pct,
+                                dead_ctx.superseded_reads,
+                                dead_ctx.stale_tool_outputs
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("purge-dead-context")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(colors.corner(5.)))
+                    .bg(rgb(colors.hover))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(11.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text))
+                    .hover(|s| s.bg(rgb(colors.selected)))
+                    .on_click(cx.listener(|s, _, _, cx| s.purge_dead_context(cx)))
+                    .child("Purge"),
+            );
+
+        let mut instructions = col().w_full();
+        for (i, doc) in found.iter().enumerate() {
+            let shown = match project
+                .path
+                .as_deref()
+                .and_then(|root| doc.path.strip_prefix(root).ok())
+            {
+                Some(rel) => rel.to_string_lossy().into_owned(),
+                None => tilde(&doc.path),
+            };
+            let path = doc.path.clone();
+            let note = row()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(crate::theme::mono())
+                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(format!("~{}", compact_tokens(doc.est_tokens))),
+                )
+                .child(label(colors, doc.scope));
+            instructions = instructions.child(
+                item(colors, icon(Glyph::FileText).text_color(rgb(colors.muted)), &shown, note)
+                    .id(("instruction", i))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(path.clone()), cx))),
+            );
+        }
+
+        let codebase_index = self.codebase_index_row_flat(cx);
+        col()
+            .w_full()
+            .min_w_0()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(colors.row_border))
+            .bg(rgb(colors.panel))
+            .overflow_hidden()
+            .child(token_card)
+            .when(dead_ctx.dead_tokens > 0 && !thread.state.busy(), |s| {
+                s.child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .border_t_1()
+                        .border_color(rgb(colors.row_border))
+                        .child(dead_ctx_row),
+                )
+            })
+            .when_some(codebase_index, |s, idx| {
+                s.child(
+                    div()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(rgb(colors.row_border))
+                        .child(idx),
+                )
+            })
+            .when(!found.is_empty(), |s| {
+                s.child(
+                    col()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(rgb(colors.row_border))
+                        .pb(px(4.))
+                        .child(section(colors, "Instructions", Some(found.len())))
+                        .child(instructions),
+                )
+            })
+    }
+
+    #[allow(dead_code)]
     fn context_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
@@ -1898,7 +2285,7 @@ impl Workspace {
             );
         }
         let folders = self.folders_section(cx);
-        let codebase_index = self.codebase_index_row(cx);
+        let codebase_index = self.codebase_index_row_flat(cx);
         let dead_ctx = crate::context_gc::analyze_dead_context(thread);
         let dead_ctx_row = row()
             .px_3()
@@ -2745,11 +3132,9 @@ impl Workspace {
                 ),
         );
 
-        let codebase_index = self.codebase_index_row(cx);
         col()
             .pb_3()
             .child(depletion_panel)
-            .children(codebase_index)
             .children(insights_box)
             .child(ztk_card)
             .child(history_footer)
@@ -3470,7 +3855,7 @@ impl Workspace {
         let colors = palette(cx);
         let changes_count = self.git_snapshot().map_or(0, |s| s.entries.len());
         let has_changes = changes_count > 0;
-        let needs_audit = matches!(self.side, Side::Budget | Side::Skills | Side::Context);
+        let needs_audit = matches!(self.side, Side::Monitor | Side::Budget | Side::Skills);
         let (loaded_skills_count, context_pct) = self.current_thread().map_or((0, None), |thread| {
             if needs_audit {
                 let project = self.current_project();
@@ -3521,23 +3906,27 @@ impl Workspace {
         for (i, side) in Side::ALL.into_iter().enumerate() {
             let active = self.side == side;
             let badge: Option<(String, u32, u32)> = match side {
-                Side::Monitor if self.monitor.mem_total_bytes > 0 => {
-                    let (bg, fg) = if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Critical) || mem_pct >= 90 {
-                        (colors.red_tint, colors.red)
-                    } else if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Warn) || mem_pct >= 80 {
-                        (colors.amber_tint, colors.amber)
-                    } else {
-                        (colors.hover, colors.muted)
-                    };
-                    Some((format!("{mem_pct}%"), bg, fg))
-                }
+                Side::Monitor => match context_pct {
+                    Some(pct) => Some((format!("{pct}%"), colors.hover, colors.muted)),
+                    None if self.monitor.mem_total_bytes > 0 => {
+                        let (bg, fg) = if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Critical) || mem_pct >= 90 {
+                            (colors.red_tint, colors.red)
+                        } else if matches!(self.monitor.pressure, crate::monitor::MemoryPressure::Warn) || mem_pct >= 80 {
+                            (colors.amber_tint, colors.amber)
+                        } else {
+                            (colors.hover, colors.muted)
+                        };
+                        Some((format!("{mem_pct}%"), bg, fg))
+                    }
+                    None => None,
+                },
                 Side::Changes if has_changes => {
                     Some((changes_count.to_string(), colors.amber_tint, colors.amber))
                 }
                 Side::Skills if has_loaded_skills => {
                     Some((loaded_skills_count.to_string(), colors.green_tint, colors.green))
                 }
-                Side::Budget | Side::Context => {
+                Side::Budget => {
                     context_pct.map(|pct| (format!("{pct}%"), colors.hover, colors.muted))
                 }
                 Side::Companions if has_companions => Some((
@@ -3559,7 +3948,7 @@ impl Workspace {
                 Side::Skills if has_loaded_skills => {
                     format!("{} ({loaded_skills_count}) · ⌘ {}", side.title(), i + 1)
                 }
-                Side::Budget | Side::Context => match context_pct {
+                Side::Budget => match context_pct {
                     Some(pct) => format!("{} ({pct}%) · ⌘ {}", side.title(), i + 1),
                     None => format!("{} · ⌘ {}", side.title(), i + 1),
                 },
@@ -3716,7 +4105,7 @@ impl Workspace {
             pill_track = pill_track.child(tab);
         }
 
-        let action_slot = if (self.side == Side::Context || self.side == Side::Budget)
+        let action_slot = if (self.side == Side::Monitor || self.side == Side::Budget)
             && self.current_thread().is_some()
         {
             Some(
@@ -3770,13 +4159,13 @@ impl Workspace {
             self.changes_page(cx).into_any_element()
         } else if self.side == Side::Skills {
             self.skills_page(cx).into_any_element()
+        } else if self.side == Side::Monitor {
+            self.monitor_page(cx).into_any_element()
         } else if finding && !self.file_find.read(cx).value().trim().is_empty() {
             self.file_results(cx)
         } else {
             let page = match self.side {
-                Side::Monitor => self.monitor_page(cx),
-                Side::Context => self.context_page(cx),
-                Side::Changes | Side::Skills => unreachable!("handled above"),
+                Side::Changes | Side::Skills | Side::Monitor => unreachable!("handled above"),
                 Side::Files => self.files_page(cx),
                 Side::Budget => self.budget_page(cx),
                 Side::Companions => self.companions_page(cx),
@@ -3785,8 +4174,20 @@ impl Workspace {
                 .relative()
                 .size_full()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
-                .child(div().id("side-page").size_full().overflow_y_scroll().track_scroll(&self.side_scroll).child(page))
+                .child(
+                    div()
+                        .id("side-page")
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .track_scroll(&self.side_scroll)
+                        .child(page),
+                )
                 .slim_vertical_scrollbar(&self.side_scroll)
                 .into_any_element()
         };

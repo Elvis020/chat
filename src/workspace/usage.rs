@@ -8,7 +8,7 @@ use super::*;
 use crate::agent::{AgentSpec, LimitStatus, RateLimit};
 use std::f32::consts::{PI, TAU};
 
-const WIDTH: f32 = 176.;
+const WIDTH: f32 = 212.;
 const PAD: f32 = 8.;
 /// The clock fills the popover's width inside its padding.
 const CLOCK: f32 = WIDTH - PAD * 2.;
@@ -46,12 +46,39 @@ impl AntigravityUsage {
 }
 
 impl Workspace {
-    pub(super) fn toggle_usage(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
-        if self.dismissed.take().is_some_and(|(a, at)| a == "usage" && at.elapsed() < Duration::from_millis(400)) {
-            return;
+    pub(super) fn set_usage_hovered(
+        &mut self,
+        source_is_trigger: bool,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if source_is_trigger {
+            self.usage_hover_trigger = hovered;
+        } else {
+            self.usage_hover_card = hovered;
         }
+        if self.usage_hover_trigger || self.usage_hover_card {
+            self.usage_close_task = None;
+            if self.usage_tick.is_none() {
+                self.open_usage(true, cx);
+            }
+        } else if self.usage_tick.is_some() {
+            self.usage_close_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let _ = this.update(cx, |workspace, cx| {
+                    if !workspace.usage_hover_trigger && !workspace.usage_hover_card {
+                        workspace.close_usage(cx);
+                    }
+                    workspace.usage_close_task = None;
+                });
+            }));
+        }
+    }
+
+    pub(super) fn open_usage(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
         if self.usage_tick.is_some() {
-            self.close_usage(cx);
             return;
         }
         self.usage_motion = pointer_opened.then(|| self.next_motion_action());
@@ -76,11 +103,25 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn toggle_usage(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
+        if self.dismissed.take().is_some_and(|(a, at)| a == "usage" && at.elapsed() < Duration::from_millis(400)) {
+            return;
+        }
+        if self.usage_tick.is_some() {
+            self.close_usage(cx);
+            return;
+        }
+        self.open_usage(pointer_opened, cx);
+    }
+
     pub(super) fn usage_open(&self) -> bool {
         self.usage_tick.is_some()
     }
 
     pub(super) fn close_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage_close_task = None;
+        self.usage_hover_trigger = false;
+        self.usage_hover_card = false;
         if self.usage_tick.take().is_some() {
             self.usage_motion = None;
             cx.notify();

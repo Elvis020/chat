@@ -572,6 +572,19 @@ fn paint_slider(
 }
 
 impl Workspace {
+    pub(super) fn open_effort(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
+        self.effort_open = true;
+        self.effort_slider.reset();
+        // Snapshot the anchor once so changing the badge label never shifts the open card.
+        self.effort_anchor = self
+            .anchors
+            .borrow()
+            .get("effort")
+            .map(|b| b.top_right() - point(px(0.), px(6.)));
+        self.effort_motion = pointer_opened.then(|| self.next_motion_action());
+        cx.notify();
+    }
+
     pub(super) fn toggle_effort(&mut self, pointer_opened: bool, cx: &mut Context<Self>) {
         if self
             .dismissed
@@ -584,16 +597,7 @@ impl Workspace {
             self.close_effort(cx);
             return;
         }
-        self.effort_open = true;
-        self.effort_slider.reset();
-        // Snapshot the anchor once so changing the badge label never shifts the open card.
-        self.effort_anchor = self
-            .anchors
-            .borrow()
-            .get("effort")
-            .map(|b| b.top_right() - point(px(0.), px(6.)));
-        self.effort_motion = pointer_opened.then(|| self.next_motion_action());
-        cx.notify();
+        self.open_effort(pointer_opened, cx);
     }
 
     /// Commit a stop index chosen by dragging the slider.

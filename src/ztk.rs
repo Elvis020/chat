@@ -22,16 +22,20 @@ pub const INSTALL_COMMAND: &str = "brew install codejunkie99/ztk/ztk";
 /// Concise instruction injected into Codex Chat sessions when `ztk` is enabled
 /// (Codex does not currently have a native `ztk` PreToolUse rewrite hook).
 pub const CODEX_GUIDANCE: &str = "Shell output compression (`ztk`) is installed. Prefix verbose read-only, git, \
-search, test, or build shell commands with `ztk run` (for example `ztk run cargo test`, `ztk run git diff`, \
-`ztk run rg ...`) to reduce context token usage. Keep test-runner output compact: for `npm test`, \
-`npx vitest`, `npx playwright`, and `cargo test`, use quiet/summary flags or pipe through `ztk run` / tail \
-failing assertions so passing test logs don't bloat context. Pass `ztk run --raw ...` when exact \
-unformatted output is needed.";
+search, listing, kubectl, test, or build shell commands with `ztk run` (for example `ztk run cargo test`, \
+`ztk run git diff`, `ztk run rg ...`, `ztk run kubectl logs --tail=80 ...`) to reduce context token usage. \
+Avoid leading inline env vars (`KUBECONFIG=...`, `PGPASS=...`) ahead of `ztk run`, fetch cluster/DB credentials \
+once per task instead of repeating `kubectl get secret`, and batch read-only `psql` queries into a single call. \
+Keep test-runner output compact: for `npm test`, `npx vitest`, `npx playwright`, and `cargo test`, use \
+quiet/summary flags or pipe through `ztk run` / tail failing assertions so passing test logs don't bloat context. \
+Pass `ztk run --raw ...` when exact unformatted output is needed.";
 
 /// Concise fallback note for Claude and Antigravity (Gemini) sessions when `ztk`
 /// is enabled in Chat but the native hook is not active.
 pub const FALLBACK_GUIDANCE: &str = "Shell output compression (`ztk`) is available. Prefix verbose git, search, \
-listing, test, or build commands with `ztk run` to save context tokens (use `--raw` when exact output is needed). \
+listing, kubectl, test, or build commands with `ztk run` to save context tokens (use `--raw` when exact output \
+is needed). Always constrain `kubectl` / `grep` / `psql` output (`--tail`, `head -n`, quiet flags), fetch \
+cluster/DB secrets once instead of repeating `kubectl get secret`, and batch read-only SQL checks together. \
 Keep test-runner output compact: for `npm test`, `npx vitest`, `npx playwright`, and `cargo test`, use \
 quiet/summary flags or pipe through `ztk run` / tail failing assertions so passing test logs don't bloat context.";
 

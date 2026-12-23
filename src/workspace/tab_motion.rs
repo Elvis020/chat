@@ -5,15 +5,22 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
-/// Duration of a tab open or close width transition.
-pub(crate) const DURATION: Duration = Duration::from_millis(200);
+/// Duration of a tab open or close transition.
+pub(crate) const DURATION: Duration = Duration::from_millis(140);
 /// The tab strip's `gap_1()` (4px), which a collapsed slot gives back as its width shrinks to 0.
 pub(crate) const GAP: f32 = 4.;
 
-/// Quadratic ease-out (`cubic-bezier(1/3, 2/3, 2/3, 1)`).
+/// Smooth cubic ease-out (`cubic-bezier(0.22, 1, 0.36, 1)`-like).
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
-    1. - (1. - t) * (1. - t)
+    let inv = 1. - t;
+    1. - inv * inv * inv
+}
+
+/// Smooth ease-out for closing so the slot settles softly instead of snapping shut.
+fn ease_close(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    1. - t * t * (3. - 2. * t)
 }
 
 /// How far a motion that began at `start` has eased, 0 to 1.
@@ -81,6 +88,10 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
         }
     }
 
+    pub(crate) fn cached_stale(&self, key: &K, f: impl Fn(&G) -> bool) -> Option<bool> {
+        self.ghosts.get(key).map(f)
+    }
+
     pub(crate) fn is_moving(&self) -> bool {
         !self.opening.is_empty() || !self.closing.is_empty()
     }
@@ -94,12 +105,13 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
         now: Instant,
     ) -> (Vec<Slot<K, G>>, bool) {
         let keys: Vec<K> = tabs.iter().map(|(k, _)| k.clone()).collect();
+        let list_changed = keys != self.live;
         if !animate {
             self.opening.clear();
             self.closing.clear();
             self.order = keys.clone();
             self.live = keys;
-        } else if keys != self.live {
+        } else if list_changed {
             let previous = std::mem::take(&mut self.live);
             // Replacing every tab at once (e.g. switching workspace) is not a close.
             let replace_all = !previous.is_empty()
@@ -129,12 +141,19 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
             }
             self.live = keys;
         }
-        self.ghosts = tabs.into_iter().collect();
-        let progress = |start: Instant| {
+        // Only refresh cached ghosts when the tab list changed or no animation is active.
+        if list_changed || !animate || !self.is_moving() {
+            self.ghosts = tabs.into_iter().collect();
+        }
+        let open_progress = |start: Instant| {
             ease(now.saturating_duration_since(start).as_secs_f32() / DURATION.as_secs_f32())
         };
-        self.opening.retain(|_, start| progress(*start) < 1.);
-        self.closing.retain(|_, (_, start)| progress(*start) < 1.);
+        let close_progress = |start: Instant| {
+            let raw = now.saturating_duration_since(start).as_secs_f32() / DURATION.as_secs_f32();
+            if raw >= 1. { 0. } else { ease_close(raw) }
+        };
+        self.opening.retain(|_, start| open_progress(*start) < 1.);
+        self.closing.retain(|_, (_, start)| close_progress(*start) > 0.);
         self.order
             .retain(|k| self.ghosts.contains_key(k) || self.closing.contains_key(k));
         let slots: Vec<_> = self
@@ -145,12 +164,12 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
                     return Some(Slot::Closing {
                         key: key.clone(),
                         ghost: ghost.clone(),
-                        open: 1. - progress(*start),
+                        open: close_progress(*start),
                     });
                 }
                 self.ghosts.contains_key(key).then(|| Slot::Live {
                     key: key.clone(),
-                    open: self.opening.get(key).map_or(1., |start| progress(*start)),
+                    open: self.opening.get(key).map_or(1., |start| open_progress(*start)),
                 })
             })
             .collect();
@@ -208,7 +227,11 @@ mod tests {
         m.replace_key(&3, 5);
         let (slots, moving) = m.sync(vec![(5, ()), (4, ())], true, now + DURATION / 2);
         assert!(moving);
-        assert_eq!(keys(&slots), [('c', 0, 0.25), ('l', 5, 1.), ('l', 4, 0.75)]);
+        let mid_slots = keys(&slots);
+        assert_eq!(mid_slots[0].0, 'c');
+        assert!((mid_slots[0].2 - 0.5).abs() < 1e-4);
+        assert_eq!(mid_slots[1], ('l', 5, 1.));
+        assert!((mid_slots[2].2 - 0.875).abs() < 1e-4);
 
         // Replacing a newly opened slot continues its existing entrance.
         m.replace_key(&4, 6);
@@ -244,7 +267,7 @@ mod tests {
         let (slots, _) = m.sync(vec![(2, ()), (3, ())], true, half);
         // Tab 1 collapses where it was, ahead of 2.
         assert_eq!(keys(&slots)[0], ('c', 0, 1.));
-        assert!((keys(&slots)[2].2 - 0.75).abs() < 1e-4);
+        assert!((keys(&slots)[2].2 - 0.875).abs() < 1e-4);
         let (slots, moving) = m.sync(vec![(2, ()), (3, ())], true, half + DURATION);
         assert_eq!(keys(&slots), [('l', 2, 1.), ('l', 3, 1.)]);
         assert!(!moving);

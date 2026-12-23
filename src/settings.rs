@@ -88,12 +88,22 @@ pub enum ThemePreset {
     Dusk,
     Cosmos,
     Ember,
+    EverforestDark,
+    SolarizedDark,
+    Vesper,
+    Poimandres,
+    AyuMirage,
+    MonokaiPro,
+    Palenight,
+    Obsidian,
+    NightOwl,
+    Tide,
 }
 
 impl gpui::Global for ThemePreset {}
 
 impl ThemePreset {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 26] = [
         Self::DraculaSoft,
         Self::OpenCode,
         Self::Ink,
@@ -110,6 +120,16 @@ impl ThemePreset {
         Self::Dusk,
         Self::Cosmos,
         Self::Ember,
+        Self::EverforestDark,
+        Self::SolarizedDark,
+        Self::Vesper,
+        Self::Poimandres,
+        Self::AyuMirage,
+        Self::MonokaiPro,
+        Self::Palenight,
+        Self::Obsidian,
+        Self::NightOwl,
+        Self::Tide,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -130,6 +150,16 @@ impl ThemePreset {
             Self::Dusk => "Dusk",
             Self::Cosmos => "Cosmos",
             Self::Ember => "Ember",
+            Self::EverforestDark => "Everforest Dark",
+            Self::SolarizedDark => "Solarized Dark",
+            Self::Vesper => "Vesper",
+            Self::Poimandres => "Poimandres",
+            Self::AyuMirage => "Ayu Mirage",
+            Self::MonokaiPro => "Monokai Pro",
+            Self::Palenight => "Palenight",
+            Self::Obsidian => "Obsidian",
+            Self::NightOwl => "Night Owl",
+            Self::Tide => "Tide",
         }
     }
 
@@ -151,6 +181,16 @@ impl ThemePreset {
             Self::Dusk => "Violet gradient",
             Self::Cosmos => "Starlight gradient",
             Self::Ember => "Warm gradient",
+            Self::EverforestDark => "Warm moss",
+            Self::SolarizedDark => "Classic cyan",
+            Self::Vesper => "Pepper & mint",
+            Self::Poimandres => "Cool teal",
+            Self::AyuMirage => "Soft slate",
+            Self::MonokaiPro => "Cinema charcoal",
+            Self::Palenight => "Deep indigo",
+            Self::Obsidian => "OLED black",
+            Self::NightOwl => "Ocean navy",
+            Self::Tide => "Deep sea gradient",
         }
     }
 }
@@ -173,10 +213,15 @@ pub enum LightThemePreset {
     MorningMist,
     Apricot,
     Matcha,
+    SolarizedLight,
+    EverforestLight,
+    AyuLight,
+    Alabaster,
+    Sakura,
 }
 
 impl LightThemePreset {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::CrispLight,
         Self::Paper,
         Self::CatppuccinLatte,
@@ -189,6 +234,11 @@ impl LightThemePreset {
         Self::MorningMist,
         Self::Apricot,
         Self::Matcha,
+        Self::SolarizedLight,
+        Self::EverforestLight,
+        Self::AyuLight,
+        Self::Alabaster,
+        Self::Sakura,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -205,6 +255,11 @@ impl LightThemePreset {
             Self::MorningMist => "Morning Mist",
             Self::Apricot => "Apricot",
             Self::Matcha => "Matcha",
+            Self::SolarizedLight => "Solarized Light",
+            Self::EverforestLight => "Everforest Light",
+            Self::AyuLight => "Ayu Light",
+            Self::Alabaster => "Alabaster",
+            Self::Sakura => "Sakura",
         }
     }
 
@@ -222,6 +277,11 @@ impl LightThemePreset {
             Self::MorningMist => "Sky gradient",
             Self::Apricot => "Warm gradient",
             Self::Matcha => "Sage gradient",
+            Self::SolarizedLight => "Cream & cyan",
+            Self::EverforestLight => "Soft linen",
+            Self::AyuLight => "Crisp ivory",
+            Self::Alabaster => "Editorial minimal",
+            Self::Sakura => "Blossom gradient",
         }
     }
 }
@@ -1581,7 +1641,7 @@ mod tests {
         assert!(!enabled.is_opencode_theme(false));
         assert_eq!(ThemePreset::OpenCode.label(), "OpenCode");
         assert_eq!(ThemePreset::OpenCode.subtitle(), "Warm near-black");
-        assert_eq!(ThemePreset::ALL.len(), 16);
+        assert_eq!(ThemePreset::ALL.len(), 26);
     }
 
     #[test]

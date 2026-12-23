@@ -253,10 +253,19 @@ impl Workspace {
                 self.tabs_scroll.scroll_to_item(index);
             }
         }
+        let motion_busy = self.tab_motion.borrow().is_moving();
         for (i, t) in self.tabs.iter().enumerate() {
             let active = self.active == i;
             let pinned = t.fixed();
-            let stale = self.stale(&t.kind).is_some();
+            // Skip per-frame filesystem `path.exists()` syscalls while tabs are animating.
+            let stale = if motion_busy {
+                self.tab_motion
+                    .borrow()
+                    .cached_stale(&t.id, |g| g.stale)
+                    .unwrap_or(false)
+            } else {
+                self.stale(&t.kind).is_some()
+            };
             let group = SharedString::from(format!("tab-{}", t.id));
             let (name, detail) = self.tab_name(&t.kind);
             // What the tab holds in full: the label is cut short, the tooltip isn't.
@@ -384,12 +393,15 @@ impl Workspace {
                 tab_motion::Slot::Live { key, open } => {
                     if let Some((tab, full_width)) = live_tabs.remove(&key) {
                         if open < 1. {
+                            let w = px((f32::from(full_width) * open).round());
+                            let mr = px((-tab_motion::GAP * (1. - open)).round());
                             tabs = tabs.child(
                                 div()
                                     .overflow_hidden()
                                     .flex_shrink_0()
-                                    .w(full_width * open)
-                                    .mr(px(-tab_motion::GAP * (1. - open)))
+                                    .w(w)
+                                    .mr(mr)
+                                    .opacity(open)
                                     .child(tab.w(full_width)),
                             );
                         } else {
@@ -419,12 +431,14 @@ impl Workspace {
                                 .flex_shrink_0()
                                 .when(ghost.stale, |s| s.line_through()),
                         );
+                    let w = px((f32::from(ghost.full_width) * open).round());
+                    let mr = px((-tab_motion::GAP * (1. - open)).round());
                     tabs = tabs.child(
                         div()
                             .overflow_hidden()
                             .flex_shrink_0()
-                            .w(ghost.full_width * open)
-                            .mr(px(-tab_motion::GAP * (1. - open)))
+                            .w(w)
+                            .mr(mr)
                             .child(closing_tab),
                     );
                 }
@@ -758,7 +772,7 @@ impl Workspace {
                         ))
                         .tooltip(|w, cx| Tooltip::new("Open context").build(w, cx))
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.side = Side::Context;
+                            s.side = Side::Monitor;
                             s.set_side_open(true, true, cx);
                         })),
                 )
@@ -787,10 +801,10 @@ impl Workspace {
                     .cloned()
             })
         };
-        let (tint, text, tip, warning) = if is_antigravity && limit.is_none() {
+        let (tint, prefix, resets_suffix, meter_ratio, _tip, warning) = if is_antigravity && limit.is_none() {
             let loading = self.antigravity_snapshot().is_some_and(|snapshot| snapshot.refreshing);
             let label = if loading { "Week …" } else { "Week unavailable" };
-            (colors.muted, label.to_owned(), "Antigravity usage".to_owned(), false)
+            (colors.muted, label.to_owned(), None, None, "Antigravity usage".to_owned(), false)
         } else {
             let limit = limit?;
             let resets = limit
@@ -804,54 +818,71 @@ impl Workspace {
                         at.format("%a %-I:%M %p").to_string()
                     }
                 });
-            let used = limit.used.map(|used| format!("{}%", used.round() as u32));
-            let (tint, mut text) = match limit.status {
-                LimitStatus::Rejected => {
-                    (colors.red, format!("{} limit reached", limit.short_name()))
-                }
-                LimitStatus::Warning => (
-                    colors.amber,
-                    format!(
-                        "{} {}",
-                        limit.short_name(),
-                        used.clone().unwrap_or_else(|| "near limit".into())
-                    ),
+            let used_pct = limit.used.map(|used| (used / 100.0).clamp(0.0, 1.0) as f32);
+            let used_label = limit.used.map(|used| format!("{}%", used.round() as u32));
+            let left_label = limit
+                .used
+                .map(|used| format!("{}%", (100.0 - used).clamp(0.0, 100.0).round() as u32));
+            let (tint, prefix, meter_ratio) = match limit.status {
+                LimitStatus::Rejected => (
+                    colors.red,
+                    format!("{} limit reached", limit.short_name()),
+                    Some(1.0_f32),
                 ),
-                LimitStatus::Allowed => (
-                    colors.muted,
-                    format!(
-                        "{} {}",
-                        limit.short_name(),
-                        used.clone().unwrap_or_else(|| "OK".into())
-                    ),
-                ),
+                LimitStatus::Warning => (colors.amber, limit.short_name(), used_pct),
+                LimitStatus::Allowed => (colors.muted, limit.short_name(), used_pct),
             };
-            if let Some(resets) = &resets {
-                text.push_str(&format!(" · resets {resets}"));
-            }
+            let resets_suffix = resets.as_ref().map(|r| format!("· resets {r}"));
             let mut tip = limit.long_name();
-            match (&used, limit.status) {
-                (_, LimitStatus::Rejected) => tip.push_str(" reached"),
-                (Some(used), _) => tip.push_str(&format!(" · {used} used")),
-                (None, _) => {}
+            match (&used_label, &left_label, limit.status) {
+                (_, _, LimitStatus::Rejected) => tip.push_str(" reached"),
+                (Some(used), Some(left), _) => tip.push_str(&format!(" · {left} left ({used} used)")),
+                (Some(used), None, _) => tip.push_str(&format!(" · {used} used")),
+                _ => {}
             }
             if let Some(resets) = &resets {
                 tip.push_str(&format!(" · resets {resets}"));
             }
-            (tint, text, tip, limit.status != LimitStatus::Allowed)
+            (tint, prefix, resets_suffix, meter_ratio, tip, limit.status != LimitStatus::Allowed)
         };
-        let tip: SharedString = tip.into();
+        let _tip: SharedString = _tip.into();
+        let meter_el = meter_ratio.map(|used| {
+            // Long chopped-tick usage bar: 0-44% green, 45-79% amber, 80-100% red.
+            let pct = (used * 100.0).round() as u32;
+            let bar_color = if pct >= 80 {
+                colors.red
+            } else if pct >= 45 {
+                colors.amber
+            } else {
+                colors.green
+            };
+            let ticks: usize = 24;
+            let filled = (used * ticks as f32).round() as usize;
+            let track = if colors.dark { 0x30363d } else { colors.border };
+            row()
+                .items_center()
+                .gap(px(1.5))
+                .children((0..ticks).map(|i| {
+                    div()
+                        .w(px(2.5))
+                        .h(px(8.))
+                        .rounded(px(0.75))
+                        .bg(rgb(if i < filled { bar_color } else { track }))
+                }))
+        });
         Some(
             self.anchor(
                 "usage",
                 row()
                     .id("rate-limit")
                     .debug_selector(|| "rate-limit".into())
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .px(px(6.))
                     .mx(px(-6.))
                     .rounded(px(colors.corner(5.)))
+                    .cursor_pointer()
                     .text_color(rgb(tint))
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .when(warning, |s| {
                         s.child(
                             icon(IconName::TriangleAlert)
@@ -859,8 +890,12 @@ impl Workspace {
                                 .text_color(rgb(tint)),
                         )
                     })
-                    .child(text)
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+                    .child(prefix)
+                    .when_some(meter_el, |r, el| r.child(el))
+                    .when_some(resets_suffix, |r, suffix| r.child(suffix))
+                    .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
+                        s.set_usage_hovered(true, *hovered, cx);
+                    })),
             )
             .into_any_element(),
         )

@@ -7,7 +7,7 @@
 use super::ui::*;
 use super::*;
 use crate::monitor::{
-    AgentGroup, EventKind, GroupKind, MemoryPressure, MonitorSort, MonitorViewMode, ProcSample,
+    AgentGroup, EventKind, GroupKind, MonitorSort, MonitorViewMode, ProcSample,
     format_bytes_compact, format_pct, format_rate_compact, format_uptime, format_watts,
 };
 #[cfg(not(test))]
@@ -43,6 +43,59 @@ fn group_color(colors: Palette, kind: GroupKind, slot: usize) -> u32 {
     } else {
         colors.lane(slot)
     }
+}
+
+/// 40-tick chopped-lines token progress bar with optional vertical handoff marker.
+pub(super) fn chopped_token_bar(
+    colors: Palette,
+    segs: Vec<(f64, u32)>,
+    threshold_frac: Option<f32>,
+) -> impl IntoElement {
+    let track_color = hsla_alpha(colors.border, if colors.dark { 0.45 } else { 0.65 });
+    let marker_color = hsla_alpha(colors.red, 0.85);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 4.0 || h <= 2.0 {
+                return;
+            }
+            let ticks: usize = 40;
+            let gap = 2.0_f32;
+            let tick_w = ((w - gap * (ticks as f32 - 1.0)) / ticks as f32).max(1.5);
+            let mut thresholds: Vec<(f32, u32)> = Vec::new();
+            let mut acc = 0.0_f64;
+            for &(frac, color) in &segs {
+                if frac > 0.0 {
+                    acc += frac;
+                    thresholds.push((acc.min(1.0) as f32, color));
+                }
+            }
+            for i in 0..ticks {
+                let t_pos = (i as f32 + 0.5) / ticks as f32;
+                let fill_c = thresholds
+                    .iter()
+                    .find(|(end, _)| t_pos <= *end)
+                    .map(|(_, color)| hsla_alpha(*color, 0.92))
+                    .unwrap_or(track_color);
+                let x = f32::from(bounds.origin.x) + i as f32 * (tick_w + gap);
+                window.paint_quad(
+                    fill(Bounds::new(point(px(x), bounds.origin.y), size(px(tick_w), px(h))), fill_c)
+                        .corner_radii(px(1.5)),
+                );
+            }
+            if let Some(frac) = threshold_frac {
+                let mx = f32::from(bounds.origin.x) + (w * frac).clamp(0.0, w - 1.5);
+                window.paint_quad(fill(
+                    Bounds::new(point(px(mx), bounds.origin.y - px(2.)), size(px(1.5), px(h + 4.))),
+                    marker_color,
+                ));
+            }
+        },
+    )
+    .w_full()
+    .h(px(12.))
 }
 
 fn hsla_alpha(hex: u32, alpha: f32) -> Hsla {
@@ -403,34 +456,9 @@ impl Workspace {
     pub(super) fn monitor_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = *cx.global::<Palette>();
         let snap = &self.monitor;
-        let sort = self.monitor_sort;
-        let view_mode = self.monitor_view_mode;
         let cyan = cyan_accent(colors);
 
-        let waiting_threads = self
-            .projects
-            .iter()
-            .flat_map(|p| p.threads.iter())
-            .filter(|t| t.state.busy())
-            .count();
-
-        // 1. Flat Header: AGENTS / N agents · M processes  +  right status badge
-        let (status_text, status_bg, status_fg) = match snap.pressure {
-            MemoryPressure::Critical => ("▲ MEM CRITICAL".to_string(), colors.red_tint, colors.red),
-            MemoryPressure::Warn => ("▲ MEM PRESSURE".to_string(), colors.amber_tint, colors.amber),
-            MemoryPressure::Normal => {
-                if waiting_threads > 0 {
-                    (
-                        format!("▲ {waiting_threads} ACTIVE"),
-                        colors.amber_tint,
-                        colors.amber,
-                    )
-                } else {
-                    ("● LIVE".to_string(), colors.green_tint, colors.green)
-                }
-            }
-        };
-
+        // Single-section header: AGENTS / N agents
         let header = row()
             .w_full()
             .pb(px(7.))
@@ -465,92 +493,264 @@ impl Workspace {
                             .text_size(px(crate::theme::scaled_ui(10.)))
                             .text_color(rgb(cyan))
                             .truncate()
-                            .child(format!(
-                                "{} agents · {} procs",
-                                snap.total_agents, snap.total_processes
-                            )),
+                            .child(format!("{} agents", snap.total_agents)),
                     ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.))
-                    .py(px(1.5))
-                    .rounded(px(3.))
-                    .bg(rgb(status_bg))
-                    .font_family(crate::theme::mono())
-                    .text_size(px(crate::theme::scaled_ui(9.)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(status_fg))
-                    .child(status_text),
             );
 
-        // 2. Hero Tokens Used segmented-tick progress bar (from Revisit #1 & #2)
-        let token_bar = self.rex_token_budget_section(colors, cx);
+        self.monitor_traces_page(colors, header, cx)
+    }
 
-        // 3. Borderless 2-column KPI strip (CPU & MEMORY only; Power/Disk removed)
-        let (cpu_num, cpu_unit) = split_num_unit(&format_pct(snap.agents_cpu_raw_pct));
-        let (mem_num, mem_unit) = split_num_unit(&crate::monitor::format_bytes(snap.mem_agents_bytes));
+    fn monitor_traces_page(&self, colors: Palette, header: Div, cx: &mut Context<Self>) -> Div {
+        let cyan = cyan_accent(colors);
+        let now_ms = crate::model::now_ms();
+        let (traces, _alerts) = collect_agent_traces(&self.projects, now_ms);
+        let active_tid = self.current_thread().map(|t| t.id as u64);
 
-        let kpi_strip = row()
-            .w_full()
-            .py(px(2.))
-            .child(self.kpi_col(
-                colors,
-                MonitorSort::Cpu,
-                false,
-                "CPU",
-                cpu_num,
-                cpu_unit,
-                &snap.cpu_history,
-                false,
-                cx,
-            ))
-            .child(self.kpi_col(
-                colors,
-                MonitorSort::Memory,
-                true,
-                "MEMORY",
-                mem_num,
-                mem_unit,
-                &snap.mem_history,
-                true,
-                cx,
-            ));
+        let selected_key = self
+            .monitor_trace_selected
+            .filter(|k| traces.iter().any(|t| (t.thread_id, t.turn_index) == *k))
+            .or_else(|| {
+                active_tid.and_then(|tid| {
+                    traces
+                        .iter()
+                        .find(|t| t.thread_id == tid)
+                        .map(|t| (t.thread_id, t.turn_index))
+                })
+            })
+            .or_else(|| traces.first().map(|t| (t.thread_id, t.turn_index)));
 
-        // 4. Hairline-framed Agents / Processes list
-        let list_box = self.rex_list_section(colors, snap, sort, view_mode, cx);
+        let waterfall_card = selected_key
+            .and_then(|k| traces.iter().find(|t| (t.thread_id, t.turn_index) == k))
+            .map(|tr| {
+                let mut span_rows = col().gap(px(4.));
+                let max_est_tokens = tr
+                    .spans
+                    .iter()
+                    .map(|s| s.est_tokens)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
 
-        // 5. Hairline-framed Selected Inspector + 60-second stepped chart
-        let inspector = self.rex_inspector_section(colors, snap, sort, view_mode);
+                // Top-level LLM turn span
+                span_rows = span_rows.child(waterfall_row(
+                    colors,
+                    &tr.model,
+                    "llm",
+                    0.0,
+                    1.0,
+                    if tr.is_error() { colors.red } else { cyan },
+                    format_duration_ms(tr.duration_ms),
+                ));
 
-        // 6. Hairline-framed Live EVENTS feed (deduplicated)
-        let events = self.rex_events_section(colors, snap);
+                for sp in &tr.spans {
+                    let frac = (sp.est_tokens as f32 / max_est_tokens as f32).clamp(0.06, 1.0);
+                    let bar_color = if sp.denied > 0 {
+                        colors.red
+                    } else if sp.running > 0 {
+                        cyan
+                    } else if sp.tag == "think" {
+                        if colors.dark { 0x8e8cff } else { colors.blue }
+                    } else if sp.tag == "out" {
+                        if colors.dark { 0x9ca3af } else { colors.muted }
+                    } else if sp.est_tokens >= 2_000 {
+                        colors.amber
+                    } else if colors.dark {
+                        0x4de09d
+                    } else {
+                        colors.green
+                    };
+                    let tok_label = if sp.est_tokens > 0 {
+                        format!("~{}", format_compact_tokens(sp.est_tokens))
+                    } else {
+                        String::new()
+                    };
+                    let meta = if sp.denied > 0 {
+                        if tok_label.is_empty() {
+                            "err".to_string()
+                        } else {
+                            format!("{tok_label} err")
+                        }
+                    } else if sp.running > 0 {
+                        if tok_label.is_empty() {
+                            "live".to_string()
+                        } else {
+                            format!("{tok_label} ·")
+                        }
+                    } else if !tok_label.is_empty() {
+                        tok_label
+                    } else if sp.calls > 1 {
+                        format!("{}x", sp.calls)
+                    } else {
+                        "ok".to_string()
+                    };
+                    let short_name = compact_span_label(&sp.kind);
+                    span_rows = span_rows.child(waterfall_row(
+                        colors,
+                        &short_name,
+                        sp.tag,
+                        0.0,
+                        frac,
+                        bar_color,
+                        meta,
+                    ));
+                }
 
-        // 7. Clean footer with timestamp only
-        let footer = row()
-            .w_full()
-            .pt(px(2.))
-            .items_center()
-            .justify_end()
-            .font_family(crate::theme::mono())
-            .text_size(px(crate::theme::scaled_ui(9.)))
-            .text_color(rgb(colors.quiet))
-            .child(snap.sampled_at.clone());
+                let copy_payload = format_trace_for_copy(tr);
+                let copied = self.trace_copied_at.is_some();
+                col()
+                    .w_full()
+                    .min_w_0()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(8.))
+                    .gap(px(6.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(colors.row_border))
+                    .bg(rgb(colors.panel))
+                    .overflow_hidden()
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .pb(px(6.))
+                            .border_b_1()
+                            .border_color(rgb(colors.row_border))
+                            .justify_between()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::scaled_ui(9.5)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(cyan))
+                                    .child(format!("SPANS · #{}", tr.turn_index + 1)),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono())
+                                            .text_size(px(crate::theme::scaled_ui(9.)))
+                                            .text_color(rgb(colors.quiet))
+                                            .child(format!(
+                                                "{} · ${:.3} · {}",
+                                                format_compact_tokens(tr.tokens),
+                                                tr.cost,
+                                                tr.stop
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trace-copy-btn")
+                                            .size(px(20.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(colors.corner(4.)))
+                                            .cursor_pointer()
+                                            .text_color(rgb(if copied {
+                                                colors.green
+                                            } else {
+                                                colors.muted
+                                            }))
+                                            .hover(|h| {
+                                                h.bg(rgb(colors.hover)).text_color(rgb(if copied {
+                                                    colors.green
+                                                } else {
+                                                    colors.text
+                                                }))
+                                            })
+                                            .tooltip(move |w, cx| {
+                                                gpui_component::tooltip::Tooltip::new(if copied {
+                                                    "Copied trace"
+                                                } else {
+                                                    "Copy trace"
+                                                })
+                                                .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_payload.clone(),
+                                                ));
+                                                let copied_at = Instant::now();
+                                                s.trace_copied_at = Some(copied_at);
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_millis(1800))
+                                                        .await;
+                                                    let _ = this.update(cx, |s, cx| {
+                                                        if s.trace_copied_at == Some(copied_at) {
+                                                            s.trace_copied_at = None;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child(
+                                                icon(if copied {
+                                                    gpui_component::IconName::Check
+                                                } else {
+                                                    gpui_component::IconName::Copy
+                                                })
+                                                .size(px(12.)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("span-waterfall-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .overflow_x_hidden()
+                                    .track_scroll(&self.side_scroll)
+                                    .child(span_rows),
+                            )
+                            .slim_vertical_scrollbar(&self.side_scroll),
+                    )
+            });
+
+        let body = waterfall_card.unwrap_or_else(|| {
+            col()
+                .w_full()
+                .min_w_0()
+                .flex_1()
+                .p(px(12.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .bg(rgb(colors.panel))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .font_family(crate::theme::mono())
+                        .text_size(px(crate::theme::scaled_ui(10.)))
+                        .text_color(rgb(colors.quiet))
+                        .child("Click a dot in chat to inspect that turn's spans."),
+                )
+        });
 
         col()
-            .w_full()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
             .px(px(10.))
             .py(px(8.))
             .gap(px(9.))
-            .child(header)
-            .child(token_bar)
-            .child(kpi_strip)
-            .child(list_box)
-            .children(inspector)
-            .child(events)
-            .child(footer)
-            .children(self.usage_card(true, cx))
+            .child(header.w_full().min_w_0().flex_shrink_0())
+            .child(self.context_combined_top(cx).w_full().min_w_0().flex_shrink_0())
+            .child(body)
     }
 
     fn rex_token_budget_section(&self, colors: Palette, _cx: &mut Context<Self>) -> Div {
@@ -1779,5 +1979,570 @@ fn proc_history(p: &ProcSample, sort: MonitorSort) -> &[f64] {
         MonitorSort::Cpu | MonitorSort::Power => &p.cpu_history,
         MonitorSort::Memory => &p.mem_history,
         MonitorSort::Disk => &p.disk_history,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraceSpan {
+    kind: String,
+    tag: &'static str,
+    calls: u32,
+    denied: u32,
+    running: u32,
+    est_tokens: u64,
+}
+
+fn est_tokens_from_chars(chars: usize) -> u64 {
+    if chars == 0 {
+        0
+    } else {
+        ((chars as u64) + 3) / 4
+    }
+}
+
+fn short_tool_tag(kind: &'static str) -> &'static str {
+    match kind {
+        "Read" => "read",
+        "Edit" => "edit",
+        "Delete" => "del",
+        "Move" => "move",
+        "Search" => "srch",
+        "Run" | "Execute" => "run",
+        "Fetch" => "web",
+        "Think" => "think",
+        _ => "tool",
+    }
+}
+
+fn build_step_spans(blocks: &[crate::model::Block]) -> (Vec<TraceSpan>, u32) {
+    let mut spans = Vec::new();
+    let mut failed_count: u32 = 0;
+    for block in blocks {
+        match block {
+            crate::model::Block::Thought(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    spans.push(TraceSpan {
+                        kind: "Thinking".to_string(),
+                        tag: "think",
+                        calls: 1,
+                        denied: 0,
+                        running: 0,
+                        est_tokens: est_tokens_from_chars(trimmed.len()),
+                    });
+                }
+            }
+            crate::model::Block::Tool(t) => {
+                let kind_label = crate::model::kind_name(t.kind);
+                let title = if t.title.trim().is_empty() {
+                    kind_label.to_string()
+                } else {
+                    let mut lines = t.title.lines().map(str::trim).filter(|l| !l.is_empty());
+                    match (lines.next(), lines.next()) {
+                        (Some(first), Some(_)) => format!("{first} …"),
+                        (Some(first), None) => first.to_string(),
+                        (None, _) => kind_label.to_string(),
+                    }
+                };
+                let is_failed = t.status == crate::agent::Status::Failed;
+                let is_running = matches!(
+                    t.status,
+                    crate::agent::Status::Pending | crate::agent::Status::Running
+                );
+                if is_failed {
+                    failed_count += 1;
+                }
+                let diff_chars: usize = t
+                    .diffs
+                    .iter()
+                    .map(|d| d.new.len() + d.old.as_deref().map_or(0, str::len))
+                    .sum();
+                let est = est_tokens_from_chars(title.len() + t.output.len() + diff_chars);
+                spans.push(TraceSpan {
+                    kind: title,
+                    tag: short_tool_tag(kind_label),
+                    calls: 1,
+                    denied: u32::from(is_failed),
+                    running: u32::from(is_running),
+                    est_tokens: est,
+                });
+            }
+            crate::model::Block::Text(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    spans.push(TraceSpan {
+                        kind: "Response".to_string(),
+                        tag: "out",
+                        calls: 1,
+                        denied: 0,
+                        running: 0,
+                        est_tokens: est_tokens_from_chars(trimmed.len()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (spans, failed_count)
+}
+
+fn split_completed_turn_blocks(blocks: &[crate::model::Block]) -> Vec<&[crate::model::Block]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (i, b) in blocks.iter().enumerate() {
+        if matches!(b, crate::model::Block::TurnEnded { .. }) {
+            chunks.push(&blocks[start..i]);
+            start = i + 1;
+        }
+    }
+    chunks
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TraceSummary {
+    thread_id: u64,
+    turn_index: usize,
+    thread_title: String,
+    model: String,
+    started_at: i64,
+    duration_ms: u64,
+    tokens: u64,
+    cost: f64,
+    denied: u32,
+    stop: &'static str,
+    is_live: bool,
+    spans: Vec<TraceSpan>,
+}
+
+impl TraceSummary {
+    fn is_error(&self) -> bool {
+        matches!(self.stop, "failed" | "refused" | "limit")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlertLevel {
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraceAlert {
+    level: AlertLevel,
+    subject: String,
+    message: String,
+}
+
+fn collect_agent_traces(
+    projects: &[crate::model::Project],
+    now_ms: i64,
+) -> (Vec<TraceSummary>, Vec<TraceAlert>) {
+    let mut traces = Vec::new();
+    for proj in projects {
+        for thread in &proj.threads {
+            let title = if thread.title.trim().is_empty() {
+                "Untitled".to_string()
+            } else {
+                thread.title.to_string()
+            };
+            let thread_model = thread
+                .settings
+                .iter()
+                .find(|s| s.id == "model")
+                .map(|s| s.current.clone())
+                .unwrap_or_else(|| "model".to_string());
+
+            let turn_chunks = if !thread.unloaded {
+                split_completed_turn_blocks(&thread.blocks)
+            } else {
+                Vec::new()
+            };
+
+            for (idx, rec) in thread.turn_history.iter().enumerate() {
+                let model = rec
+                    .models
+                    .first()
+                    .map(|(m, _)| m.clone())
+                    .unwrap_or_else(|| thread_model.clone());
+                let duration_ms = rec.ended_at.saturating_sub(rec.started_at).max(0) as u64;
+                let spans = if let Some(chunk) = turn_chunks.get(idx) {
+                    let (step_spans, _) = build_step_spans(chunk);
+                    if step_spans.is_empty() {
+                        rec.tools
+                            .iter()
+                            .map(|(kind, calls, denied)| TraceSpan {
+                                kind: kind.clone(),
+                                tag: "tool",
+                                calls: *calls,
+                                denied: *denied,
+                                running: 0,
+                                est_tokens: 0,
+                            })
+                            .collect()
+                    } else {
+                        step_spans
+                    }
+                } else {
+                    rec.tools
+                        .iter()
+                        .map(|(kind, calls, denied)| TraceSpan {
+                            kind: kind.clone(),
+                            tag: "tool",
+                            calls: *calls,
+                            denied: *denied,
+                            running: 0,
+                            est_tokens: 0,
+                        })
+                        .collect()
+                };
+                traces.push(TraceSummary {
+                    thread_id: thread.id as u64,
+                    turn_index: idx,
+                    thread_title: title.clone(),
+                    model,
+                    started_at: rec.started_at,
+                    duration_ms,
+                    tokens: rec.tokens.total(),
+                    cost: rec.cost,
+                    denied: rec.denied,
+                    stop: rec.stop,
+                    is_live: false,
+                    spans,
+                });
+            }
+
+            // Include the currently running/waiting turn so the Traces view updates live.
+            if thread.state.busy() {
+                let turn_blocks = thread.current_turn_blocks();
+                let earliest_msg = turn_blocks.iter().find_map(|b| match b {
+                    crate::model::Block::User(m) => m.at,
+                    _ => None,
+                });
+                let (spans, failed_count) = build_step_spans(turn_blocks);
+                let started_at = earliest_msg
+                    .or(thread.active_at)
+                    .unwrap_or(now_ms);
+                let duration_ms = now_ms.saturating_sub(started_at).max(0) as u64;
+                let live_stop = match thread.state {
+                    crate::model::ThreadState::Waiting => "waiting",
+                    _ => "running",
+                };
+                traces.push(TraceSummary {
+                    thread_id: thread.id as u64,
+                    turn_index: thread.turn_history.len(),
+                    thread_title: title,
+                    model: thread_model,
+                    started_at,
+                    duration_ms,
+                    tokens: thread.usage.map_or(0, |(used, _)| used),
+                    cost: thread.cost.as_ref().map_or(0.0, |(c, _)| *c),
+                    denied: failed_count,
+                    stop: live_stop,
+                    is_live: true,
+                    spans,
+                });
+            }
+        }
+    }
+
+    traces.sort_by(|a, b| {
+        b.is_live
+            .cmp(&a.is_live)
+            .then_with(|| b.started_at.cmp(&a.started_at))
+    });
+
+    let baseline_cost = if traces.is_empty() {
+        0.0
+    } else {
+        let mut costs: Vec<f64> = traces.iter().map(|t| t.cost).collect();
+        costs.sort_by(|a, b| a.total_cmp(b));
+        costs[(costs.len() - 1) / 2]
+    };
+
+    let mut alerts = Vec::new();
+    for tr in traces.iter().take(25) {
+        let subject = format!("{} #{}", tr.thread_title, tr.turn_index + 1);
+        if tr.is_error() {
+            alerts.push(TraceAlert {
+                level: AlertLevel::Error,
+                subject: subject.clone(),
+                message: format!("turn {}", tr.stop),
+            });
+        }
+        if tr.denied > 0 {
+            alerts.push(TraceAlert {
+                level: AlertLevel::Error,
+                subject: subject.clone(),
+                message: format!("{} tool call(s) denied", tr.denied),
+            });
+        }
+        if tr.cost >= 0.05 && (baseline_cost <= 0.0 || tr.cost >= baseline_cost * 2.0) {
+            alerts.push(TraceAlert {
+                level: AlertLevel::Warn,
+                subject: subject.clone(),
+                message: format!("cost spike ${:.3}", tr.cost),
+            });
+        }
+        if tr.duration_ms >= 60_000 {
+            alerts.push(TraceAlert {
+                level: AlertLevel::Warn,
+                subject: subject.clone(),
+                message: format!("slow turn {}", format_duration_ms(tr.duration_ms)),
+            });
+        }
+        let mut tag_counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        for sp in &tr.spans {
+            if sp.tag != "think" && sp.tag != "out" {
+                let entry = tag_counts.entry(sp.tag).or_insert(0);
+                *entry += sp.calls;
+            }
+        }
+        for (tag, count) in tag_counts {
+            if count >= 4 {
+                alerts.push(TraceAlert {
+                    level: AlertLevel::Warn,
+                    subject: subject.clone(),
+                    message: format!("possible loop: {tag} ×{count}"),
+                });
+            }
+        }
+    }
+
+    (traces, alerts)
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Strip leading `VAR=val` env assignments (including simple `$(...)` wrappers)
+/// and shorten absolute file paths to basenames so command names stand out.
+fn compact_span_label(raw: &str) -> String {
+    let mut s = raw.trim();
+    // Strip "File /abs/path/to/foo.rs" -> "foo.rs"
+    if let Some(rest) = s.strip_prefix("File ") {
+        if let Some(name) = std::path::Path::new(rest.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            return name.to_string();
+        }
+    }
+    // Strip leading VAR=... assignments (respecting balanced parentheses).
+    loop {
+        let eq = s.find('=');
+        let first_space = s.find(char::is_whitespace);
+        let Some(eq_pos) = eq else { break };
+        if first_space.is_some_and(|sp| sp < eq_pos) {
+            break;
+        }
+        let key = &s[..eq_pos];
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            break;
+        }
+        let rest = &s[eq_pos + 1..];
+        let mut depth = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut end = rest.len();
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                '(' if !in_single && !in_double => depth += 1,
+                ')' if !in_single && !in_double && depth > 0 => depth -= 1,
+                c if c.is_whitespace() && !in_single && !in_double && depth == 0 => {
+                    end = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let after = rest[end..].trim_start();
+        if after.is_empty() {
+            break;
+        }
+        s = after;
+    }
+    s.to_string()
+}
+
+/// Export a turn's trace and every step as structured Markdown for analysis.
+fn format_trace_for_copy(tr: &TraceSummary) -> String {
+    let mut out = format!(
+        "# Turn #{} — {}\n- Model: {}\n- Status: {}\n- Duration: {}\n- Tokens (turn): {}\n- Cost: ${:.3}\n\n| # | Kind | Est. Tokens | Status | Step |\n|---|------|-------------|--------|------|\n",
+        tr.turn_index + 1,
+        tr.thread_title,
+        tr.model,
+        tr.stop,
+        format_duration_ms(tr.duration_ms),
+        format_compact_tokens(tr.tokens),
+        tr.cost,
+    );
+    for (i, sp) in tr.spans.iter().enumerate() {
+        let status = if sp.denied > 0 {
+            "err"
+        } else if sp.running > 0 {
+            "live"
+        } else {
+            "ok"
+        };
+        let step = sp.kind.replace('|', "\\|");
+        out.push_str(&format!(
+            "| {} | {} | ~{} | {} | `{}` |\n",
+            i + 1,
+            sp.tag,
+            sp.est_tokens,
+            status,
+            step
+        ));
+    }
+    out
+}
+
+fn waterfall_row(
+    colors: Palette,
+    name: &str,
+    tag: &'static str,
+    start_frac: f32,
+    width_frac: f32,
+    bar_color: u32,
+    meta: String,
+) -> Div {
+    row()
+        .w_full()
+        .gap(px(6.))
+        .items_center()
+        .font_family(crate::theme::mono())
+        .text_size(px(crate::theme::scaled_ui(9.5)))
+        .child(
+            div()
+                .w(px(110.))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(rgb(colors.text))
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .w(px(30.))
+                .flex_shrink_0()
+                .text_size(px(crate::theme::scaled_ui(8.)))
+                .text_color(rgb(colors.quiet))
+                .child(tag),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .h(px(6.))
+                .rounded(px(2.))
+                .bg(rgb(colors.row_border))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(start_frac.clamp(0.0, 0.94)))
+                        .w(relative(width_frac.clamp(0.06, 1.0)))
+                        .rounded(px(2.))
+                        .bg(rgb(bar_color)),
+                ),
+        )
+        .child(
+            div()
+                .w(px(48.))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(crate::theme::scaled_ui(8.5)))
+                .text_color(rgb(colors.muted))
+                .child(meta),
+        )
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    use crate::model::{Project, Thread, TurnRecord};
+
+    #[::core::prelude::v1::test]
+    fn collect_agent_traces_flags_errors_loops_slow_turns_and_cost_spikes() {
+        let mut proj = Project::chats();
+        let mut t = Thread::new(10, 0);
+        t.title = "Debug loop".into();
+        t.turn_history.push(TurnRecord {
+            started_at: 1_000,
+            ended_at: 5_000,
+            cost: 0.01,
+            stop: "finished",
+            tools: vec![("read".into(), 1, 0)],
+            ..TurnRecord::default()
+        });
+        t.turn_history.push(TurnRecord {
+            started_at: 10_000,
+            ended_at: 80_000,
+            cost: 0.25,
+            denied: 1,
+            stop: "failed",
+            tools: vec![("shell".into(), 5, 1)],
+            ..TurnRecord::default()
+        });
+        proj.threads.push(t);
+
+        let (traces, alerts) = collect_agent_traces(&[proj], 100_000);
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[0].turn_index, 1);
+        assert!(traces[0].is_error());
+        assert_eq!(traces[0].duration_ms, 70_000);
+        assert!(alerts.iter().any(|a| a.message.contains("turn failed")));
+        assert!(alerts.iter().any(|a| a.message.contains("denied")));
+        assert!(alerts.iter().any(|a| a.message.contains("cost spike")));
+        assert!(alerts.iter().any(|a| a.message.contains("slow turn")));
+        assert!(alerts.iter().any(|a| a.message.contains("possible loop")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_helpers_produce_compact_labels() {
+        assert_eq!(format_duration_ms(450), "450ms");
+        assert_eq!(format_duration_ms(2_400), "2.4s");
+        assert_eq!(format_duration_ms(125_000), "2m 5s");
+        assert_eq!(format_compact_tokens(950), "950");
+        assert_eq!(format_compact_tokens(12_400), "12.4k");
+        assert_eq!(format_compact_tokens(1_500_000), "1.5M");
+        assert_eq!(
+            compact_span_label("PGPASS_PROD=$(kubectl get secret -o go-template) psql -h db"),
+            "psql -h db"
+        );
+        assert_eq!(
+            compact_span_label("KUBECONFIG=/Users/TT/.kube/cfg kubectl get pods"),
+            "kubectl get pods"
+        );
+        assert_eq!(
+            compact_span_label("File /Users/TT/Documents/app/src/main.rs"),
+            "main.rs"
+        );
     }
 }

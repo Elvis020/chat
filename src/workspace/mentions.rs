@@ -190,7 +190,14 @@ fn query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
 
 /// The `$skill` being typed before the cursor: where its `$` is, and the query.
 fn skill_query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
-    prefix_query_at(text, cursor, '$')
+    let slash = prefix_query_at(text, cursor, '/');
+    let dollar = prefix_query_at(text, cursor, '$');
+    match (slash, dollar) {
+        (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn prefix_query_at(text: &str, cursor: usize, prefix: char) -> Option<(usize, &str)> {
@@ -484,6 +491,92 @@ fn score(query: &[char], item: &Candidate) -> Option<i32> {
     Some(score - item.search.len() as i32 / 8 - item.depth as i32)
 }
 
+/// Built-in Antigravity slash perks offered when typing `/` in the composer.
+fn antigravity_perks() -> Vec<Candidate> {
+    const PERKS: &[(&str, &str)] = &[
+        ("plan", "Step-by-step plan before execution"),
+        ("goal", "Thorough mode until the goal is fully achieved"),
+        ("boost", "Deep thinking, strategic planning & verification"),
+        ("grill-me", "Interactive interview to align on design decisions"),
+        ("learn", "Persist a correction or lesson for future tasks"),
+        ("compact", "Compact or summarize context to free window"),
+        ("browser", "Web browsing & live UI interaction"),
+        ("teamwork", "Coordinate multiple autonomous agents"),
+        ("schedule", "Recurring schedule or one-time timer"),
+    ];
+    PERKS
+        .iter()
+        .map(|&(name, desc)| Candidate {
+            sent: format!("/{name}"),
+            label: format!("/{name}"),
+            detail: desc.to_string(),
+            path: PathBuf::new(),
+            kind: Kind::Skill,
+            search: name.to_string(),
+            base: 0,
+            depth: 0,
+        })
+        .collect()
+}
+
+fn skill_matches_from(
+    query: &str,
+    prefix: char,
+    app_skills: &[crate::model::SkillDoc],
+    include_perks: bool,
+) -> Vec<Candidate> {
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+
+    if include_perks {
+        for perk in antigravity_perks() {
+            seen.insert(perk.search.clone());
+            items.push(perk);
+        }
+    }
+
+    for sk in app_skills {
+        let key = sk.name.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        items.push(Candidate {
+            sent: format!("{prefix}{}", sk.name),
+            label: format!("{prefix}{}", sk.name),
+            detail: if sk.description.is_empty() {
+                sk.scope.to_string()
+            } else {
+                sk.description.clone()
+            },
+            path: sk.path.clone(),
+            kind: Kind::Skill,
+            search: key,
+            base: 0,
+            depth: 0,
+        });
+    }
+
+    for mut c in codex_skills() {
+        if !seen.insert(c.search.clone()) {
+            continue;
+        }
+        c.sent = format!("{prefix}{}", c.label);
+        c.label = format!("{prefix}{}", c.label);
+        items.push(c);
+    }
+
+    let query: Vec<char> = query.to_lowercase().chars().collect();
+    if query.is_empty() {
+        return items;
+    }
+    let mut ranked: Vec<(i32, Candidate)> = items
+        .into_iter()
+        .filter_map(|c| score(&query, &c).map(|s| (s, c)))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.search.cmp(&b.1.search)));
+    ranked.into_iter().map(|(_, c)| c).collect()
+}
+
 impl Workspace {
     pub(super) fn observe_mention_draft(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.clone();
@@ -587,25 +680,29 @@ impl Workspace {
         ranked.into_iter().take(limit).map(|(_, c)| c).collect()
     }
 
-    fn skill_matches(&self, query: &str) -> Vec<Candidate> {
-        let items = codex_skills();
-        let query: Vec<char> = query.to_lowercase().chars().collect();
-        if query.is_empty() {
-            return items;
-        }
-        let mut ranked: Vec<(i32, Candidate)> = items
-            .into_iter()
-            .filter_map(|c| score(&query, &c).map(|s| (s, c)))
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.search.cmp(&b.1.search)));
-        ranked.into_iter().map(|(_, c)| c).collect()
+    fn skill_matches(&self, query: &str, prefix: char) -> Vec<Candidate> {
+        let app_skills = self
+            .skills
+            .get(&self.current_project().path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        skill_matches_from(query, prefix, app_skills, prefix == '/')
     }
 
     pub(super) fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.activate_pending_draft(window, cx);
         let Some((trigger, at, query)) = self.mention_query(window, cx) else { return false };
         if trigger == MentionTrigger::Skill {
-            let matches = self.skill_matches(&query);
+            let prefix = self
+                .composer
+                .read(cx)
+                .value()
+                .as_bytes()
+                .get(at)
+                .copied()
+                .map(|b| if b == b'/' { '/' } else { '$' })
+                .unwrap_or('/');
+            let matches = self.skill_matches(&query, prefix);
             let Some(item) = matches.get(pick.unwrap_or(self.mention_selected).min(matches.len().saturating_sub(1))) else {
                 return false;
             };
@@ -791,13 +888,22 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }));
-        let Some((trigger, _, query)) = self.mention_query(window, cx) else {
+        let Some((trigger, at, query)) = self.mention_query(window, cx) else {
             return composer;
         };
         let owned_skills;
         let matches: Vec<&Candidate> = match trigger {
             MentionTrigger::Skill => {
-                owned_skills = self.skill_matches(&query);
+                let prefix = self
+                    .composer
+                    .read(cx)
+                    .value()
+                    .as_bytes()
+                    .get(at)
+                    .copied()
+                    .map(|b| if b == b'/' { '/' } else { '$' })
+                    .unwrap_or('/');
+                owned_skills = self.skill_matches(&query, prefix);
                 owned_skills.iter().collect()
             }
             MentionTrigger::File => self.mention_matches(&query),
@@ -808,7 +914,7 @@ impl Workspace {
             rows = rows.child(
                 row().h(px(28.)).px_2().gap_2().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).map(|s| {
                     if trigger == MentionTrigger::Skill {
-                        s.child("No matching skills in ~/.codex/skills")
+                        s.child("No matching commands or skills")
                     } else if self.mention_index.as_ref().is_none_or(|i| i.project != self.current_project().path) {
                         s.child(spinner(colors)).child("Indexing files…")
                     } else {

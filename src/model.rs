@@ -1726,6 +1726,12 @@ impl Thread {
         self.created_at
     }
 
+    /// Blocks belonging to the currently active turn.
+    pub(crate) fn current_turn_blocks(&self) -> &[Block] {
+        let start = self.turn_start.min(self.blocks.len());
+        &self.blocks[start..]
+    }
+
     /// When anything last happened here, in ms since the epoch: now while a turn
     /// runs, else the latest message sent or turn ended. `None` for a thread
     /// with no times to go on.
