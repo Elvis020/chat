@@ -6,12 +6,14 @@ use crate::voice::{Probe, VoiceError, VoiceEvent, VoiceSession, dictation::Dicta
 use gpui_component::RopeExt as _;
 use std::collections::VecDeque;
 
-/// Level readings kept for the waveform.
-const LEVELS: usize = 48;
+/// Level readings kept for the waveform (wide enough to span full composer width).
+const LEVELS: usize = 180;
 /// How long `NothingHeard` and `Failed` stay up.
 const NOTICE_FOR: Duration = Duration::from_secs(4);
-/// How long a stopped helper gets to send its last words and `done`.
+/// How long a stopped Apple Speech helper gets to send its last words and `done`.
 const DONE_WAIT: Duration = Duration::from_secs(2);
+/// Batch local models (e.g. Qwen3-ASR) can take a few seconds after stop.
+const HANDY_DONE_WAIT: Duration = Duration::from_secs(8);
 /// At most one repaint per frame for level readings alone.
 const REPAINT: Duration = Duration::from_millis(16);
 /// A recording ends on its own after this, as a tick.
@@ -41,6 +43,8 @@ pub(crate) struct VoiceState {
     pub(crate) session: VoiceSession,
     pub(crate) dictation: Dictation,
     pub(crate) phase: VoicePhase,
+    pub(crate) preparing_progress: Option<f32>,
+    pub(crate) using_handy: bool,
     /// Reached Listening; stopped before it, silence is not news.
     listened: bool,
     pub(crate) started: Instant,
@@ -107,6 +111,28 @@ impl Workspace {
         }
     }
 
+    fn voice_project_vocab(&self) -> Vec<String> {
+        let mut vocab = Vec::new();
+        let proj_name = self.current_project().name.trim();
+        if !proj_name.is_empty() && proj_name != "Chats" {
+            vocab.push(proj_name.to_string());
+        }
+        if let Some(index) = &self.mention_index {
+            for item in &index.items {
+                let label = item.label.trim();
+                let distinctive = label.contains(['.', '_', '-', '/'])
+                    || label.chars().skip(1).any(char::is_uppercase);
+                if label.len() >= 4 && label.len() <= 48 && distinctive {
+                    vocab.push(label.to_string());
+                    if vocab.len() >= 160 {
+                        break;
+                    }
+                }
+            }
+        }
+        vocab
+    }
+
     fn start_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.voice_notice = None;
         if !self.voice_available(cx) {
@@ -122,10 +148,29 @@ impl Workspace {
             let text = input.text();
             (input.value(), text.offset_utf16_to_offset(range.start)..text.offset_utf16_to_offset(range.end))
         });
-        let (session, mut rx) = match VoiceSession::start(&helper, &[]) {
-            Ok(started) => started,
-            Err(_) => return self.show_voice_notice(VoiceNotice::Failed, thread, cx),
+
+        let try_handy = !cfg!(test)
+            && matches!(
+                self.settings.voice_engine,
+                crate::settings::VoiceEngine::Auto | crate::settings::VoiceEngine::Handy
+            );
+        let handy_started = if try_handy
+            && crate::voice::handy::is_available()
+            && let Some(handy_bin) = crate::voice::handy::find_handy_binary()
+        {
+            VoiceSession::start_handy(&helper, &handy_bin, self.settings.voice_handy_model.clone()).ok()
+        } else {
+            None
         };
+
+        let (using_handy, session, mut rx) = match handy_started {
+            Some((session, rx)) => (true, session, rx),
+            None => match VoiceSession::start(&helper, &[]) {
+                Ok((session, rx)) => (false, session, rx),
+                Err(_) => return self.show_voice_notice(VoiceNotice::Failed, thread, cx),
+            },
+        };
+        let vocab = self.voice_project_vocab();
         self.voice_sessions += 1;
         let generation = self.voice_sessions;
         let cap = self.voice_cap;
@@ -150,11 +195,13 @@ impl Workspace {
         .detach();
         self.voice = Some(VoiceState {
             thread,
-            dictation: Dictation::begin(&original, selection),
+            dictation: Dictation::begin_with_vocab(&original, selection, vocab),
             composer,
             original,
             session,
             phase: VoicePhase::Preparing,
+            preparing_progress: None,
+            using_handy,
             listened: false,
             started: Instant::now(),
             levels: VecDeque::with_capacity(LEVELS),
@@ -171,9 +218,14 @@ impl Workspace {
         let Some(voice) = self.voice.as_mut().filter(|v| v.phase != VoicePhase::Finishing) else {
             return;
         };
+        let wait = if voice.using_handy { HANDY_DONE_WAIT } else { DONE_WAIT };
+        let play_stop = voice.listened;
         voice.phase = VoicePhase::Finishing;
         voice.session.stop();
-        voice.session.kill_after(DONE_WAIT);
+        voice.session.kill_after(wait);
+        if play_stop && let Some(wav) = self.settings.voice_sound.stop_wav() {
+            crate::notify::play_wav(wav);
+        }
         cx.notify();
     }
 
@@ -201,6 +253,7 @@ impl Workspace {
     }
 
     fn voice_events(&mut self, generation: u64, events: Vec<VoiceEvent>, window: &mut Window, cx: &mut Context<Self>) {
+        let start_wav = self.settings.voice_sound.start_wav();
         let Some(voice) = self.voice.as_mut().filter(|v| v.generation == generation) else {
             return;
         };
@@ -210,11 +263,18 @@ impl Workspace {
                 VoiceEvent::Ready => {
                     if voice.phase == VoicePhase::Preparing {
                         voice.phase = VoicePhase::Listening;
+                        voice.preparing_progress = None;
                         voice.listened = true;
+                        if let Some(wav) = start_wav {
+                            crate::notify::play_wav(wav);
+                        }
                     }
                     continue;
                 }
-                VoiceEvent::Preparing(_) => continue,
+                VoiceEvent::Preparing(progress) => {
+                    voice.preparing_progress = *progress;
+                    continue;
+                }
                 VoiceEvent::Level(level) => {
                     if voice.levels.len() == LEVELS {
                         voice.levels.pop_front();
@@ -222,7 +282,7 @@ impl Workspace {
                     voice.levels.push_back(*level);
                     continue;
                 }
-                VoiceEvent::Volatile(_) | VoiceEvent::Final(_) => {
+                VoiceEvent::Volatile(_) | VoiceEvent::Final(_) | VoiceEvent::Replace { .. } => {
                     voice.dictation.apply(&event);
                     continue;
                 }

@@ -2174,6 +2174,148 @@ impl Workspace {
         cx.notify();
     }
 
+    fn voice_engine_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current = self.settings.voice_engine;
+        let dropdown = self.popover_trigger(
+            "pref-voice-engine",
+            picker(
+                colors,
+                "pref-voice-engine-button",
+                crate::theme::ui_font(),
+                current.label().into(),
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::settings::VoiceEngine::ALL
+                    .iter()
+                    .map(|&engine| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(
+                            Item::new(engine.label())
+                                .checked(s.settings.voice_engine == engine)
+                                .on_click(move |_, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.settings.voice_engine = engine;
+                                        let _ = s.settings.save();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+            cx,
+        );
+        row().items_center().child(dropdown)
+    }
+
+    fn voice_sound_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current = self.settings.voice_sound;
+        let dropdown = self.popover_trigger(
+            "pref-voice-sound",
+            picker(
+                colors,
+                "pref-voice-sound-button",
+                crate::theme::ui_font(),
+                current.label().into(),
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::settings::VoiceSoundTheme::ALL
+                    .iter()
+                    .map(|&theme| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(
+                            Item::new(theme.label())
+                                .checked(s.settings.voice_sound == theme)
+                                .on_click(move |_, cx| {
+                                    if let Some(wav) = theme.start_wav() {
+                                        crate::notify::play_wav(wav);
+                                    }
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.settings.voice_sound = theme;
+                                        let _ = s.settings.save();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
+                    .collect()
+            },
+            cx,
+        );
+        row().items_center().child(dropdown)
+    }
+
+    fn voice_handy_model_picker(&self, models: Vec<crate::voice::handy::HandyModel>, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current_label: SharedString = match self.settings.voice_handy_model.as_deref() {
+            Some(name) => models
+                .iter()
+                .find(|m| m.filename == name)
+                .map_or_else(|| name.to_string(), |m| m.display_name())
+                .into(),
+            None => "Auto (best streaming)".into(),
+        };
+        let dropdown = self.popover_trigger(
+            "pref-voice-handy-model",
+            picker(
+                colors,
+                "pref-voice-handy-model-button",
+                crate::theme::ui_font(),
+                current_label,
+            ),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            move |s, weak, _| {
+                let mut entries = Vec::with_capacity(models.len() + 1);
+                let weak_auto = weak.clone();
+                entries.push(MenuEntry::Item(
+                    Item::new("Auto (best streaming)")
+                        .checked(s.settings.voice_handy_model.is_none())
+                        .on_click(move |_, cx| {
+                            let _ = weak_auto.update(cx, |s, cx| {
+                                s.settings.voice_handy_model = None;
+                                let _ = s.settings.save();
+                                cx.notify();
+                            });
+                        }),
+                ));
+                for m in &models {
+                    let fname = m.filename.clone();
+                    let label = if m.streaming_hint {
+                        format!("{} (streaming)", m.display_name())
+                    } else {
+                        m.display_name()
+                    };
+                    let weak = weak.clone();
+                    entries.push(MenuEntry::Item(
+                        Item::new(label)
+                            .checked(s.settings.voice_handy_model.as_deref() == Some(fname.as_str()))
+                            .on_click(move |_, cx| {
+                                let fname = fname.clone();
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.settings.voice_handy_model = Some(fname);
+                                    let _ = s.settings.save();
+                                    cx.notify();
+                                });
+                            }),
+                    ));
+                }
+                entries
+            },
+            cx,
+        );
+        row().items_center().child(dropdown)
+    }
+
     fn confetti_picker(&self, cx: &mut Context<Self>) -> Div {
         const CHOICES: [(Confetti, &str); 3] = [
             (Confetti::Window, "Whole window"),
@@ -3071,6 +3213,46 @@ impl Workspace {
                     cx,
                 )
                 .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Suggestions",
+                "Auto-send next-step suggestions",
+                "Clicking a suggestion pill sends it immediately. Turn off to fill the composer without submitting (⌥-click or right-click always toggles).",
+                self.token_efficiency_switch(
+                    "pref-next-step-auto-submit",
+                    self.settings.next_step_auto_submit,
+                    |s, on| s.next_step_auto_submit = on,
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Voice",
+                "Speech-to-text engine",
+                if crate::voice::handy::is_available() {
+                    "Use Handy's local Metal engine (reusing downloaded Parakeet/Qwen3 models) or macOS Apple Speech."
+                } else {
+                    "Uses macOS Apple Speech. Install Handy and download a model to unlock local Metal models."
+                },
+                self.voice_engine_picker(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Voice",
+                "Handy model",
+                "Which downloaded Handy GGUF model to run when using Handy Local. Auto prefers live streaming models (e.g. Parakeet).",
+                self.voice_handy_model_picker(crate::voice::handy::discover_models(), cx)
+                    .into_any_element(),
+            ),
+            row(
+                Chat,
+                "Voice",
+                "Dictation start & stop chime",
+                "Play Handy's crisp audio cue when voice dictation starts and finishes.",
+                self.voice_sound_picker(cx).into_any_element(),
             ),
             row(
                 Chat,

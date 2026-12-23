@@ -251,7 +251,10 @@ fn assistant_turn_markdown(blocks: &[Block], start: usize, end: usize) -> String
     blocks[start..end]
         .iter()
         .filter_map(|block| match block {
-            Block::Text(text) => Some(text.as_str()),
+            Block::Text(text) => {
+                let clean = super::next_steps::strip_next_steps_for_display(text, false);
+                (!clean.is_empty()).then_some(clean)
+            }
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -1434,7 +1437,13 @@ impl Workspace {
             let Some(index) = row.block() else { continue };
             let source = match thread.blocks.get(index) {
                 Some(Block::User(message)) => Some((message.text.as_ref(), false)),
-                Some(Block::Text(text)) => Some((text.trim(), false)),
+                Some(Block::Text(text)) => {
+                    let streaming = thread.state.busy() && index + 1 == thread.blocks.len();
+                    Some((
+                        super::next_steps::strip_next_steps_for_display(text, streaming).trim(),
+                        false,
+                    ))
+                }
                 Some(Block::SignIn {
                     command: Some(command),
                     ..
@@ -1579,9 +1588,9 @@ impl Workspace {
                     }
                     Block::Text(text) => {
                         let id = SharedString::from(format!("md-{}-{index}", thread.id));
-                        let source = text.trim();
                         // Only the reply still arriving paces and fades in.
                         let streaming = thread.state.busy() && index + 1 == thread.blocks.len();
+                        let source = super::next_steps::strip_next_steps_for_display(text, streaming).trim();
                         let reveal_at = std::time::Instant::now();
                         let body = match super::reveal::frame(&id, source, streaming, reveal_at) {
                             Some(frame) => {
@@ -1783,70 +1792,235 @@ impl Workspace {
         }
     }
 
-    /// Minimal inline execution status strip docked flush above the composer divider,
-    /// replacing the heavy floating "Working / esc to interrupt" card. Keeps
-    /// `chat-plan-toggle` compact and functional whenever a plan checklist exists.
-    fn shadow_verify_bar(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
-        if thread.state.busy() {
+    /// Single quiet pill row docked directly above the composer: absorbs the
+    /// shadow verifier status/Auto-Fix pill and surfaces 0..=3 high-signal next
+    /// steps. Automatically hides while busy, dictating, or once the user types.
+    fn next_steps_bar(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
+        use super::next_steps::{NextStepAction, NextStepTone, compute_next_steps};
+
+        if thread.state.busy() || self.voice_on(thread.id).is_some() {
             return None;
         }
-        let res = self.shadow_results.get(&thread.id)?;
-        let bar = match &res.status {
-            crate::shadow_verifier::ShadowVerifyStatus::Passed => row()
-                .id(("shadow-verify-passed", thread.id))
-                .h(px(24.))
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded_full()
-                .bg(rgb(colors.green_tint))
-                .text_size(px(crate::theme::scaled_ui(11.5)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.green))
-                .child("Verified ✓")
-                .child(
-                    div()
-                        .text_size(px(crate::theme::scaled_ui(11.)))
-                        .text_color(rgb(colors.muted))
-                        .child(format!("{} · {}ms", res.check_name, res.duration_ms)),
-                )
-                .into_any_element(),
-            crate::shadow_verifier::ShadowVerifyStatus::Failed {
-                error_count,
-                repair_prompt,
-                ..
-            } => {
-                let repair = repair_prompt.clone();
+        let composer_has_input = !self.composer.read(cx).value().trim().is_empty()
+            || !self.composer_images.is_empty();
+        if composer_has_input {
+            return None;
+        }
+
+        let shadow = self.shadow_results.get(&thread.id);
+        let token_cap = self.settings.effective_auto_handoff_tokens();
+        let has_project_root = !self.current_project().roots().is_empty();
+        let steps = compute_next_steps(thread, shadow, token_cap, has_project_root);
+
+        let passed_badge = shadow.and_then(|res| match &res.status {
+            crate::shadow_verifier::ShadowVerifyStatus::Passed => Some(
                 row()
-                    .id(("shadow-verify-failed", thread.id))
+                    .id(("shadow-verify-passed", thread.id))
                     .h(px(24.))
                     .px(px(10.))
                     .gap(px(6.))
                     .rounded_full()
-                    .bg(rgb(colors.red_tint))
-                    .border_1()
-                    .border_color(rgb(colors.red))
-                    .cursor_pointer()
+                    .bg(rgb(colors.green_tint))
                     .text_size(px(crate::theme::scaled_ui(11.5)))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(colors.red))
-                    .hover(|s| s.opacity(0.9))
-                    .on_click(cx.listener(move |s, _, window, cx| {
-                        s.apply_shadow_fix(repair.clone(), window, cx);
-                    }))
-                    .child(format!(
-                        "Shadow check ({}): {} errors · Auto-Fix",
-                        res.check_name, error_count
-                    ))
-                    .into_any_element()
-            }
-        };
+                    .text_color(rgb(colors.green))
+                    .child("Verified ✓")
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(11.)))
+                            .text_color(rgb(colors.muted))
+                            .child(format!("{} · {}ms", res.check_name, res.duration_ms)),
+                    )
+                    .into_any_element(),
+            ),
+            crate::shadow_verifier::ShadowVerifyStatus::Failed { .. } => None,
+        });
+
+        if passed_badge.is_none() && steps.is_empty() {
+            return None;
+        }
+
+        let auto_submit = self.settings.next_step_auto_submit;
+        let has_prompt_pills = steps
+            .iter()
+            .any(|s| matches!(s.action, NextStepAction::Prompt(_)));
+
+        let mut bar_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
+
+        if let Some(badge) = passed_badge {
+            bar_row = bar_row.child(badge);
+        }
+
+        for (idx, step) in steps.into_iter().enumerate() {
+            let tip = match &step.action {
+                NextStepAction::Prompt(_) => {
+                    let hint = if auto_submit {
+                        "Click to send · ⌥Click or right-click to edit"
+                    } else {
+                        "Click to fill composer · ⌥Click to send now"
+                    };
+                    format!("{}\n{hint}", step.tooltip)
+                }
+                _ => step.tooltip.clone(),
+            };
+
+            let pill: AnyElement = match step.tone {
+                NextStepTone::Alert => {
+                    let repair = match step.action {
+                        NextStepAction::ShadowFix(p) => p,
+                        _ => String::new(),
+                    };
+                    row()
+                        .id(("shadow-verify-failed", thread.id))
+                        .h(px(24.))
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .rounded_full()
+                        .bg(rgb(colors.red_tint))
+                        .border_1()
+                        .border_color(rgb(colors.red))
+                        .cursor_pointer()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.red))
+                        .hover(|s| s.opacity(0.9))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            s.apply_shadow_fix(repair.clone(), window, cx);
+                        }))
+                        .child(step.label)
+                        .into_any_element()
+                }
+                NextStepTone::Local => {
+                    let glyph = match step.action {
+                        NextStepAction::OpenChanges => Glyph::FileDiff,
+                        NextStepAction::FreshHandoff => Glyph::Compose,
+                        _ => Glyph::Sparkle,
+                    };
+                    let action = step.action;
+                    row()
+                        .id(("next-step-local", thread.id * 16 + idx))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(Hsla::from(rgb(colors.blue_tint)).opacity(if colors.dark {
+                            0.42
+                        } else {
+                            0.55
+                        }))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(colors.blue)).opacity(0.3))
+                        .cursor_pointer()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.blue))
+                        .hover(|s| s.bg(rgb(colors.blue_tint)))
+                        .active(|s| s.opacity(0.85))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, window, cx| match &action {
+                            NextStepAction::OpenChanges => s.open_changes_side_panel(cx),
+                            NextStepAction::FreshHandoff => {
+                                s.request_fresh_handoff(false, window, cx)
+                            }
+                            _ => {}
+                        }))
+                        .child(icon(glyph).size(px(11.)))
+                        .child(step.label)
+                        .into_any_element()
+                }
+                NextStepTone::Prompt => {
+                    let prompt = match step.action {
+                        NextStepAction::Prompt(p) => p,
+                        _ => String::new(),
+                    };
+                    let prompt_right = prompt.clone();
+                    row()
+                        .id(("next-step-prompt", thread.id * 16 + idx))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(Hsla::from(rgb(colors.panel)).opacity(if colors.dark {
+                            0.65
+                        } else {
+                            0.85
+                        }))
+                        .border_1()
+                        .border_color(rgb(colors.row_border))
+                        .cursor_pointer()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.muted))
+                        .hover(|s| {
+                            s.bg(rgb(colors.hover))
+                                .border_color(rgb(colors.border))
+                                .text_color(rgb(colors.text))
+                        })
+                        .active(|s| s.opacity(0.85))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, _, window, cx| {
+                                cx.stop_propagation();
+                                s.trigger_next_step_prompt(prompt_right.clone(), false, window, cx);
+                            }),
+                        )
+                        .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                            let invert = e.modifiers().alt
+                                || e.modifiers().platform
+                                || e.modifiers().shift;
+                            let send = s.settings.next_step_auto_submit ^ invert;
+                            s.trigger_next_step_prompt(prompt.clone(), send, window, cx);
+                        }))
+                        .child(
+                            icon(Glyph::Sparkle)
+                                .size(px(10.5))
+                                .text_color(Hsla::from(rgb(colors.blue)).opacity(0.8)),
+                        )
+                        .child(step.label)
+                        .into_any_element()
+                }
+            };
+            bar_row = bar_row.child(pill);
+        }
+
+        if has_prompt_pills {
+            let mode_tip = if auto_submit {
+                "Suggestions send on click · click to switch to Draft mode (or ⌥Click any pill)"
+            } else {
+                "Suggestions fill composer without sending · click to switch to Send mode"
+            };
+            bar_row = bar_row.child(
+                row()
+                    .id("next-step-mode-toggle")
+                    .ml_auto()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::scaled_ui(10.5)))
+                    .text_color(rgb(colors.quiet))
+                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                    .tooltip(move |w, cx| Tooltip::new(mode_tip).build(w, cx))
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_next_step_auto_submit(cx)))
+                    .child(
+                        icon(if auto_submit { Glyph::Zap } else { Glyph::Pencil }).size(px(10.)),
+                    )
+                    .child(if auto_submit { "Send" } else { "Draft" }),
+            );
+        }
+
         Some(
             div()
                 .flex_shrink_0()
                 .w_full()
                 .px_5()
-                .pb(px(4.))
-                .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(row().child(bar))),
+                .pb(px(5.))
+                .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(bar_row)),
         )
     }
 
@@ -1878,7 +2052,6 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        let has_live_files = !live_files.is_empty();
 
         let mut container = col().w_full().gap(px(6.));
 
@@ -2037,27 +2210,12 @@ impl Workspace {
             && turn_blocks.iter().any(is_activity);
 
         if has_live_transcript_activity {
-            if !has_plan && !has_live_files {
-                return None;
-            }
-            return Some(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .px_5()
-                    .pb(px(6.))
-                    .child(div().w_full().max_w(px(COLUMN)).mx_auto().child(container)),
-            );
+            // The live activity row in the transcript renders the plan checklist
+            // directly above its status header, so don't duplicate it here.
+            return None;
         }
 
-        let focus_left: AnyElement = if !has_plan && has_live_transcript_activity {
-            div()
-                .id("chat-plan-toggle")
-                .debug_selector(|| "chat-plan-toggle".into())
-                .flex_1()
-                .min_w_0()
-                .into_any_element()
-        } else {
+        let focus_left: AnyElement = {
             let mut left = row()
                 .id("chat-plan-toggle")
                 .debug_selector(|| "chat-plan-toggle".into())
@@ -2613,9 +2771,6 @@ impl Workspace {
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 s.insert_dropped_paths(paths.paths(), window, cx);
             }))
-            .when_some(self.chat_plan_card(colors, thread, cx), |c, card| {
-                c.child(card.pt(px(8.)))
-            })
             .child(div().relative().flex_1().min_h_0().child(transcript).children(top_scroll_fade).children(bottom_composer_blur).children(prompt_rail).children(scroll_to_latest).children(find_bar).when_some(selection_ends, |s, (start, end)| {
                 // Below the selection's last line; above its first when the end is
                 // scrolled away; in the transcript's corner when both are.
@@ -2637,7 +2792,8 @@ impl Workspace {
                     .with_priority(1),
                 )
             }))
-            .when_some(self.shadow_verify_bar(colors, thread, cx), |c, bar| c.child(bar))
+            .when_some(self.chat_plan_card(colors, thread, cx), |c, card| c.child(card))
+            .when_some(self.next_steps_bar(colors, thread, cx), |c, bar| c.child(bar))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
             .when(self.shooting_stars_on(), |c| {
                 c.child(super::stars::ShootingStarsField::new(colors))

@@ -27,6 +27,7 @@ mod mentions;
 mod mermaid;
 mod missions;
 mod monitor_view;
+mod next_steps;
 mod notifications;
 mod panes;
 mod particle_text;
@@ -6282,6 +6283,57 @@ impl Workspace {
         *gen_entry = gen_entry.wrapping_add(1);
         self.send_prompt_on_thread(project, index, "Auto-Fix".to_string(), repair_prompt, cx);
         self.composer.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Execute or stage a post-turn next-step suggestion prompt.
+    pub(super) fn trigger_next_step_prompt(
+        &mut self,
+        prompt: String,
+        submit_immediately: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if submit_immediately {
+            let (project, index) = (self.project, self.thread);
+            if self
+                .projects
+                .get(project)
+                .and_then(|p| p.threads.get(index))
+                .is_some()
+            {
+                self.send_prompt_on_thread(project, index, trimmed.to_string(), trimmed.to_string(), cx);
+                self.composer.update(cx, |input, cx| input.focus(window, cx));
+            }
+        } else {
+            let text = trimmed.to_string();
+            let end = text.len();
+            self.composer.update(cx, |input, cx| {
+                use gpui_component::RopeExt as _;
+                input.set_value(text, window, cx);
+                input.set_cursor_position(input.text().offset_to_position(end), window, cx);
+                input.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    /// Open the right-hand Changes side tab directly (0-token local action).
+    pub(super) fn open_changes_side_panel(&mut self, cx: &mut Context<Self>) {
+        self.side = Side::Changes;
+        self.set_side_open(true, true, cx);
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    /// Toggle whether clicking a next-step suggestion submits immediately or fills the composer.
+    pub(super) fn toggle_next_step_auto_submit(&mut self, cx: &mut Context<Self>) {
+        self.settings.next_step_auto_submit = !self.settings.next_step_auto_submit;
+        let _ = self.settings.save();
+        cx.notify();
     }
 
     pub(super) fn purge_dead_context(&mut self, cx: &mut Context<Self>) {

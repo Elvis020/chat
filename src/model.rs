@@ -1732,14 +1732,21 @@ impl Thread {
         &self.blocks[start..]
     }
 
+    /// When anything last happened here, in ms since the epoch: `now_ms` while
+    /// a turn runs, else the latest message sent or turn ended. `None` for a
+    /// thread with no times to go on.
+    pub fn last_active_at(&self, now_ms: i64) -> Option<i64> {
+        if self.state.busy() {
+            return Some(now_ms);
+        }
+        self.active_at
+    }
+
     /// When anything last happened here, in ms since the epoch: now while a turn
     /// runs, else the latest message sent or turn ended. `None` for a thread
     /// with no times to go on.
     pub fn last_active(&self) -> Option<i64> {
-        if self.state.busy() {
-            return Some(now_ms());
-        }
-        self.active_at
+        self.last_active_at(now_ms())
     }
 
     /// Bring a thread read from disk to rest: nothing can still be running in a

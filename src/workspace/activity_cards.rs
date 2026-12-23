@@ -1136,13 +1136,14 @@ impl Workspace {
             .iter()
             .rposition(|b| matches!(b, Block::User(_)))
             .map_or(0, |i| i + 1);
+        let show_live_plan = live && !thread.plan.is_empty();
         let show_turn_plan = !live
             && !thread.plan.is_empty()
             && start >= turn_start
             && !thread.blocks[end..]
                 .iter()
                 .any(|b| matches!(b, Block::Thought(_) | Block::Tool(_)));
-        let plan_counts = ((show_turn_plan || live) && !thread.plan.is_empty()).then(|| {
+        let plan_counts = ((show_turn_plan || show_live_plan) && !thread.plan.is_empty()).then(|| {
             let total = thread.plan.len();
             let done = thread
                 .plan
@@ -1301,6 +1302,11 @@ impl Workspace {
                 }));
         }
 
+        let live_checklist = show_live_plan.then(|| {
+            Self::plan_checklist(colors, thread_id, "activity-plan-step", &thread.plan, true)
+                .debug_selector(|| "chat-plan-toggle".into())
+        });
+
         if !expanded {
             // Collapsed: on finished runs, keep edited file chips visible right under the line.
             const CHIPS: usize = 5;
@@ -1327,7 +1333,12 @@ impl Workspace {
                 }
                 chips_row
             });
-            return col().my(px(2.)).child(header).children(chips);
+            return col()
+                .my(px(2.))
+                .gap(px(4.))
+                .children(live_checklist)
+                .child(header)
+                .children(chips);
         }
 
         let feed = self.activity_timeline_feed(window, colors, thread, start, end, live, cx);
@@ -1346,14 +1357,16 @@ impl Workspace {
             feed.into_any_element()
         };
 
-        let checklist = show_turn_plan.then(|| {
-            Self::plan_checklist(
-                colors,
-                thread_id,
-                "activity-plan-step",
-                &thread.plan,
-                false,
-            )
+        let checklist = live_checklist.or_else(|| {
+            show_turn_plan.then(|| {
+                Self::plan_checklist(
+                    colors,
+                    thread_id,
+                    "activity-plan-step",
+                    &thread.plan,
+                    false,
+                )
+            })
         });
 
         let summary_key = (thread_id, start);

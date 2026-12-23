@@ -464,6 +464,70 @@ impl NotificationSound {
     }
 }
 
+/// Audio feedback chimes played when voice dictation starts and stops (borrowed from Handy).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceSoundTheme {
+    #[default]
+    Marimba,
+    Pop,
+    Off,
+}
+
+impl VoiceSoundTheme {
+    pub const ALL: [Self; 3] = [Self::Marimba, Self::Pop, Self::Off];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Marimba => "Marimba",
+            Self::Pop => "Pop",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn start_wav(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Marimba => Some(include_bytes!("../assets/sounds/marimba_start.wav")),
+            Self::Pop => Some(include_bytes!("../assets/sounds/pop_start.wav")),
+            Self::Off => None,
+        }
+    }
+
+    pub const fn stop_wav(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Marimba => Some(include_bytes!("../assets/sounds/marimba_stop.wav")),
+            Self::Pop => Some(include_bytes!("../assets/sounds/pop_stop.wav")),
+            Self::Off => None,
+        }
+    }
+}
+
+/// Speech-to-text backend used for voice dictation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceEngine {
+    /// Use Handy's local Metal engine when available with a downloaded model,
+    /// otherwise fall back seamlessly to Apple's on-device SpeechAnalyzer.
+    #[default]
+    Auto,
+    /// Handy's local `--transcribe-worker` (Parakeet / Qwen3 / Fluid GGUF).
+    Handy,
+    /// Apple's on-device SpeechAnalyzer (`chat-voice`).
+    Apple,
+}
+
+impl VoiceEngine {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Handy, Self::Apple];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Handy → Apple)",
+            Self::Handy => "Handy Local",
+            Self::Apple => "Apple Speech",
+        }
+    }
+}
+
 /// Preset skill filter profiles that trim a project's catalog to relevant skills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkillProfile {
@@ -786,6 +850,18 @@ pub struct Settings {
     /// Run zero-token post-edit verification checks automatically.
     #[serde(default = "default_true")]
     pub shadow_verifier: bool,
+    /// Clicking a next-step suggestion pill submits it immediately (off = fill composer only).
+    #[serde(default = "default_true")]
+    pub next_step_auto_submit: bool,
+    /// Speech-to-text backend for dictation (`auto`, `handy`, or `apple`).
+    #[serde(default)]
+    pub voice_engine: VoiceEngine,
+    /// Start/stop audio cue theme for voice dictation (`marimba`, `pop`, or `off`).
+    #[serde(default)]
+    pub voice_sound: VoiceSoundTheme,
+    /// Optional Handy GGUF model filename override (None = prefer streaming Parakeet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_handy_model: Option<String>,
     /// Per-project MCP server names disabled for threads in that project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disabled_mcp_servers: BTreeMap<PathBuf, Vec<String>>,
@@ -875,6 +951,10 @@ impl Default for Settings {
             spill_firewall: true,
             surgical_preflight: true,
             shadow_verifier: true,
+            next_step_auto_submit: true,
+            voice_engine: VoiceEngine::default(),
+            voice_sound: VoiceSoundTheme::default(),
+            voice_handy_model: None,
             disabled_mcp_servers: BTreeMap::new(),
             last_active_thread: None,
             last_active_project: None,

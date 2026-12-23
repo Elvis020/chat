@@ -595,6 +595,114 @@ impl Workspace {
                     ));
                 }
 
+                let mut thread_turns: Vec<usize> = traces
+                    .iter()
+                    .filter(|t| t.thread_id == tr.thread_id)
+                    .map(|t| t.turn_index)
+                    .collect();
+                thread_turns.sort_unstable();
+                let turn_pos = thread_turns.iter().position(|&idx| idx == tr.turn_index);
+                let prev_turn = turn_pos
+                    .and_then(|p| p.checked_sub(1))
+                    .map(|p| thread_turns[p]);
+                let next_turn = turn_pos.and_then(|p| thread_turns.get(p + 1).copied());
+                let total_turns = thread_turns.len();
+                let tid = tr.thread_id;
+
+                let turn_pill = {
+                    let mut pill = row()
+                        .items_center()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(colors.row_border))
+                        .overflow_hidden();
+
+                    if total_turns > 1 {
+                        let prev_btn = div()
+                            .id("trace-turn-prev")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(9.5)))
+                            .when_some(prev_turn, |d, idx| {
+                                d.cursor_pointer()
+                                    .text_color(rgb(colors.muted))
+                                    .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                    .tooltip(move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(format!(
+                                            "Previous turn (#{})",
+                                            idx + 1
+                                        ))
+                                        .build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.monitor_trace_selected = Some((tid, idx));
+                                        cx.notify();
+                                    }))
+                            })
+                            .when(prev_turn.is_none(), |d| {
+                                d.text_color(rgb(colors.quiet)).opacity(0.4)
+                            })
+                            .child("‹");
+
+                        let next_btn = div()
+                            .id("trace-turn-next")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::scaled_ui(9.5)))
+                            .when_some(next_turn, |d, idx| {
+                                d.cursor_pointer()
+                                    .text_color(rgb(colors.muted))
+                                    .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                    .tooltip(move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(format!(
+                                            "Next turn (#{})",
+                                            idx + 1
+                                        ))
+                                        .build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.monitor_trace_selected = Some((tid, idx));
+                                        cx.notify();
+                                    }))
+                            })
+                            .when(next_turn.is_none(), |d| {
+                                d.text_color(rgb(colors.quiet)).opacity(0.4)
+                            })
+                            .child("›");
+
+                        pill = pill
+                            .child(prev_btn)
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .border_x_1()
+                                    .border_color(rgb(colors.row_border))
+                                    .font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::scaled_ui(9.)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(cyan))
+                                    .child(format!("#{}/{}", tr.turn_index + 1, total_turns)),
+                            )
+                            .child(next_btn);
+                    } else {
+                        pill = pill.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::scaled_ui(9.)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(cyan))
+                                .child(format!("#{}", tr.turn_index + 1)),
+                        );
+                    }
+
+                    pill
+                };
+
                 let copy_payload = format_trace_for_copy(tr);
                 let copied = self.trace_copied_at.is_some();
                 col()
@@ -619,12 +727,18 @@ impl Workspace {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                div()
-                                    .font_family(crate::theme::mono())
-                                    .text_size(px(crate::theme::scaled_ui(9.5)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(cyan))
-                                    .child(format!("SPANS · #{}", tr.turn_index + 1)),
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono())
+                                            .text_size(px(crate::theme::scaled_ui(9.5)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(cyan))
+                                            .child("SPANS"),
+                                    )
+                                    .child(turn_pill),
                             )
                             .child(
                                 row()
@@ -2000,6 +2114,43 @@ fn est_tokens_from_chars(chars: usize) -> u64 {
     }
 }
 
+fn changed_diff_chars(old: Option<&str>, new: &str) -> usize {
+    let Some(old) = old else {
+        return new.len();
+    };
+    if old == new {
+        return 0;
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem = &old_lines[prefix..];
+    let new_rem = &new_lines[prefix..];
+    let suffix = old_rem
+        .iter()
+        .rev()
+        .zip(new_rem.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_mid = &old_rem[..old_rem.len() - suffix];
+    let new_mid = &new_rem[..new_rem.len() - suffix];
+    if old_mid.is_empty() {
+        return new_mid.iter().map(|l| l.len() + 1).sum();
+    }
+    if new_mid.is_empty() {
+        return old_mid.iter().map(|l| l.len() + 1).sum();
+    }
+    similar::TextDiff::from_slices(old_mid, new_mid)
+        .iter_all_changes()
+        .filter(|c| c.tag() != similar::ChangeTag::Equal)
+        .map(|c| c.value().len() + 1)
+        .sum()
+}
+
 fn short_tool_tag(kind: &'static str) -> &'static str {
     match kind {
         "Read" => "read",
@@ -2055,7 +2206,7 @@ fn build_step_spans(blocks: &[crate::model::Block]) -> (Vec<TraceSpan>, u32) {
                 let diff_chars: usize = t
                     .diffs
                     .iter()
-                    .map(|d| d.new.len() + d.old.as_deref().map_or(0, str::len))
+                    .map(|d| changed_diff_chars(d.old.as_deref(), &d.new))
                     .sum();
                 let est = est_tokens_from_chars(title.len() + t.output.len() + diff_chars);
                 spans.push(TraceSpan {
@@ -2107,6 +2258,7 @@ struct TraceSummary {
     started_at: i64,
     duration_ms: u64,
     tokens: u64,
+    token_breakdown: Option<crate::agent::Tokens>,
     cost: f64,
     denied: u32,
     stop: &'static str,
@@ -2203,6 +2355,7 @@ fn collect_agent_traces(
                     started_at: rec.started_at,
                     duration_ms,
                     tokens: rec.tokens.total(),
+                    token_breakdown: Some(rec.tokens),
                     cost: rec.cost,
                     denied: rec.denied,
                     stop: rec.stop,
@@ -2235,6 +2388,7 @@ fn collect_agent_traces(
                     started_at,
                     duration_ms,
                     tokens: thread.usage.map_or(0, |(used, _)| used),
+                    token_breakdown: None,
                     cost: thread.cost.as_ref().map_or(0.0, |(c, _)| *c),
                     denied: failed_count,
                     stop: live_stop,
@@ -2390,6 +2544,17 @@ fn compact_span_label(raw: &str) -> String {
 
 /// Export a turn's trace and every step as structured Markdown for analysis.
 fn format_trace_for_copy(tr: &TraceSummary) -> String {
+    let tokens_line = match tr.token_breakdown.filter(|tb| tb.total() > 0) {
+        Some(tb) => format!(
+            "{} (in {}, out {}, cache read {}, cache write {})",
+            format_compact_tokens(tr.tokens),
+            format_compact_tokens(tb.input),
+            format_compact_tokens(tb.output),
+            format_compact_tokens(tb.cache_read),
+            format_compact_tokens(tb.cache_write),
+        ),
+        None => format_compact_tokens(tr.tokens),
+    };
     let mut out = format!(
         "# Turn #{} — {}\n- Model: {}\n- Status: {}\n- Duration: {}\n- Tokens (turn): {}\n- Cost: ${:.3}\n\n| # | Kind | Est. Tokens | Status | Step |\n|---|------|-------------|--------|------|\n",
         tr.turn_index + 1,
@@ -2397,7 +2562,7 @@ fn format_trace_for_copy(tr: &TraceSummary) -> String {
         tr.model,
         tr.stop,
         format_duration_ms(tr.duration_ms),
-        format_compact_tokens(tr.tokens),
+        tokens_line,
         tr.cost,
     );
     for (i, sp) in tr.spans.iter().enumerate() {
@@ -2544,5 +2709,48 @@ mod trace_tests {
             compact_span_label("File /Users/TT/Documents/app/src/main.rs"),
             "main.rs"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn changed_diff_chars_counts_only_modified_lines() {
+        assert_eq!(changed_diff_chars(None, "hello\nworld"), 11);
+        assert_eq!(changed_diff_chars(Some("same\nfile"), "same\nfile"), 0);
+
+        let prefix = "unchanged line\n".repeat(100);
+        let old = format!("{prefix}let x = 1;\n{prefix}");
+        let new = format!("{prefix}let x = 2;\n{prefix}");
+        let full_len = old.len() + new.len();
+        let changed = changed_diff_chars(Some(&old), &new);
+        assert!(changed < 40, "expected only changed lines, got {changed}");
+        assert!(changed < full_len / 50);
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_trace_for_copy_includes_token_breakdown_when_present() {
+        let tb = crate::agent::Tokens {
+            input: 12_400,
+            output: 4_200,
+            cache_read: 1_400_000,
+            cache_write: 38_100,
+        };
+        let tr = TraceSummary {
+            thread_id: 1,
+            turn_index: 28,
+            thread_title: "Test".to_string(),
+            model: "Gemini Hydrogen".to_string(),
+            started_at: 0,
+            duration_ms: 35_000,
+            tokens: tb.total(),
+            token_breakdown: Some(tb),
+            cost: 0.0,
+            denied: 0,
+            stop: "finished",
+            is_live: false,
+            spans: vec![],
+        };
+        let md = format_trace_for_copy(&tr);
+        assert!(md.contains(
+            "- Tokens (turn): 1.5M (in 12.4k, out 4.2k, cache read 1.4M, cache write 38.1k)"
+        ));
     }
 }

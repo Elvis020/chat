@@ -52,6 +52,14 @@ pub fn play_sound(sound: NotificationSound) {
     let _ = sound;
 }
 
+/// Play an embedded WAV cue directly via cached `NSSound` (used for voice start/stop chimes).
+pub fn play_wav(wav: &'static [u8]) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    mac::play_wav(wav);
+    #[cfg(any(not(target_os = "macos"), test))]
+    let _ = wav;
+}
+
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostedNotification {

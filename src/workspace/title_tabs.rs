@@ -861,14 +861,26 @@ impl Workspace {
             let track = if colors.dark { 0x30363d } else { colors.border };
             row()
                 .items_center()
-                .gap(px(1.5))
-                .children((0..ticks).map(|i| {
+                .gap(px(5.))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(1.5))
+                        .children((0..ticks).map(|i| {
+                            div()
+                                .w(px(2.5))
+                                .h(px(8.))
+                                .rounded(px(0.75))
+                                .bg(rgb(if i < filled { bar_color } else { track }))
+                        })),
+                )
+                .child(
                     div()
-                        .w(px(2.5))
-                        .h(px(8.))
-                        .rounded(px(0.75))
-                        .bg(rgb(if i < filled { bar_color } else { track }))
-                }))
+                        .font_family(mono())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(bar_color))
+                        .child(format!("{pct}%")),
+                )
         });
         Some(
             self.anchor(

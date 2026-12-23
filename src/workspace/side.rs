@@ -372,15 +372,20 @@ impl Workspace {
                 } else {
                     colors.green
                 };
-                let tip = if indexing_docs {
-                    "Updating codebase index docs in background…".to_string()
+                let (tip_title, tip_detail) = if indexing_docs {
+                    (
+                        "Updating codebase index docs…".to_string(),
+                        None,
+                    )
                 } else if changed_count == 0 {
-                    format!(
-                        "{docs_count} index docs fresh (0/{threshold} files changed) · reaches 100% when re-index is needed"
+                    (
+                        format!("{docs_count} index docs fresh (0/{threshold} changed)"),
+                        Some("Reaches 100% when re-index is needed.".to_string()),
                     )
                 } else {
-                    format!(
-                        "{changed_count} of {threshold} source files changed ({drift_pct}% drift) · agent verifies changed files on disk; re-index needed at 100%"
+                    (
+                        format!("{changed_count}/{threshold} files changed ({drift_pct}% drift)"),
+                        Some("Changed files are read live; re-index needed at 100%.".to_string()),
                     )
                 };
                 let fill_ratio = (drift_pct as f32 / 100.).clamp(0., 1.);
@@ -415,6 +420,7 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.muted))
                         .hover(|h| h.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                        .tooltip(|w, cx| Tooltip::new("Re-index codebase").build(w, cx))
                         .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
                             s.open_codebase_reindex_menu(ev.position(), window, cx);
                         }))
@@ -433,40 +439,74 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(colors.row_border))
                     })
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .child(
                         row()
                             .w_full()
                             .gap(px(6.))
                             .items_center()
                             .child(
-                                div()
-                                    .size(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(rgb(bar_color)),
-                            )
-                            .child(
-                                div()
+                                row()
+                                    .id("codebase-index-fresh-info")
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(crate::theme::scaled_ui(10.5)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.text))
-                                    .child(if indexing_docs {
-                                        "Indexing codebase…".to_string()
-                                    } else {
-                                        format!("Codebase indexed · {docs_count} docs")
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(mono())
-                                    .text_size(px(crate::theme::scaled_ui(10.)))
-                                    .text_color(rgb(if warming { colors.amber } else { colors.muted }))
-                                    .child(format!("{drift_pct}%")),
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .tooltip(move |w, cx| {
+                                        let title = tip_title.clone();
+                                        let detail = tip_detail.clone();
+                                        Tooltip::element(move |_, _| {
+                                            col()
+                                                .max_w(px(220.))
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                                        .line_height(px(15.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(colors.text))
+                                                        .child(title.clone()),
+                                                )
+                                                .when_some(detail.clone(), |c, d| {
+                                                    c.child(
+                                                        div()
+                                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                                            .line_height(px(14.5))
+                                                            .text_color(rgb(colors.muted))
+                                                            .child(d),
+                                                    )
+                                                })
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(bar_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text))
+                                            .child(if indexing_docs {
+                                                "Indexing codebase…".to_string()
+                                            } else {
+                                                format!("Codebase indexed · {docs_count} docs")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono())
+                                            .text_size(px(crate::theme::scaled_ui(10.)))
+                                            .text_color(rgb(if warming { colors.amber } else { colors.muted }))
+                                            .child(format!("{drift_pct}%")),
+                                    ),
                             )
                             .child(action_pill),
                     )
@@ -492,11 +532,14 @@ impl Workspace {
                 docs_count,
                 changed_files,
             } => {
-                let tip = if indexing_docs {
-                    "Updating codebase index docs in background…".to_string()
+                let (tip_title, tip_detail) = if indexing_docs {
+                    ("Updating codebase index docs…".to_string(), None)
                 } else {
-                    format!(
-                        "{changed_files} source files changed (100% of {threshold}-file drift budget) · {docs_count} stale docs paused until re-indexed to prevent hallucinations"
+                    (
+                        format!("{changed_files} files changed ({threshold}-file drift budget)"),
+                        Some(format!(
+                            "{docs_count} stale docs paused until re-indexed."
+                        )),
                     )
                 };
                 let action_pill = if indexing_docs {
@@ -530,6 +573,7 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.amber))
                         .hover(|h| h.bg(rgb(colors.hover)))
+                        .tooltip(|w, cx| Tooltip::new("Re-index codebase").build(w, cx))
                         .on_click(cx.listener(|s, ev: &ClickEvent, window, cx| {
                             s.open_codebase_reindex_menu(ev.position(), window, cx);
                         }))
@@ -545,7 +589,6 @@ impl Workspace {
                     .bg(rgb(colors.amber_tint))
                     .border_1()
                     .border_color(rgb(colors.row_border))
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .child(
                         row()
                             .w_full()
@@ -554,10 +597,38 @@ impl Workspace {
                             .justify_between()
                             .child(
                                 row()
+                                    .id("codebase-index-stale-info")
                                     .flex_1()
                                     .min_w_0()
                                     .gap(px(6.))
                                     .items_center()
+                                    .tooltip(move |w, cx| {
+                                        let title = tip_title.clone();
+                                        let detail = tip_detail.clone();
+                                        Tooltip::element(move |_, _| {
+                                            col()
+                                                .max_w(px(220.))
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                                                        .line_height(px(15.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(colors.text))
+                                                        .child(title.clone()),
+                                                )
+                                                .when_some(detail.clone(), |c, d| {
+                                                    c.child(
+                                                        div()
+                                                            .text_size(px(crate::theme::scaled_ui(11.)))
+                                                            .line_height(px(14.5))
+                                                            .text_color(rgb(colors.muted))
+                                                            .child(d),
+                                                    )
+                                                })
+                                        })
+                                        .build(w, cx)
+                                    })
                                     .child(
                                         div()
                                             .size(px(6.))

@@ -13,6 +13,7 @@ use std::{
 };
 
 pub mod dictation;
+pub mod handy;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceError {
@@ -31,6 +32,11 @@ pub enum VoiceEvent {
     Level(f32),
     Volatile(String),
     Final(String),
+    /// Cumulative replacement emitted by streaming engines (e.g. Handy Parakeet).
+    Replace {
+        settled: String,
+        volatile: String,
+    },
     Error {
         code: VoiceError,
         message: String,
@@ -126,6 +132,7 @@ pub fn helper_path() -> Option<PathBuf> {
 pub struct VoiceSession {
     child: Arc<Mutex<Child>>,
     stdin: Option<ChildStdin>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl VoiceSession {
@@ -146,8 +153,27 @@ impl VoiceSession {
         let session = VoiceSession {
             child: Arc::new(Mutex::new(child)),
             stdin,
+            cancelled: None,
         };
         Ok((session, rx))
+    }
+
+    /// Start a voice session backed by Handy's local `--transcribe-worker` using
+    /// `helper --pcm` for mic capture.
+    pub fn start_handy(
+        helper: &Path,
+        handy_bin: &Path,
+        preferred_model: Option<String>,
+    ) -> io::Result<(VoiceSession, UnboundedReceiver<VoiceEvent>)> {
+        let (handle, rx) = handy::start_session(helper, handy_bin, preferred_model)?;
+        Ok((
+            VoiceSession {
+                child: handle.mic_child,
+                stdin: handle.mic_stdin,
+                cancelled: Some(handle.cancelled),
+            },
+            rx,
+        ))
     }
 
     /// Asks the helper to finish: it sends the last results, then `Done`.
@@ -158,6 +184,9 @@ impl VoiceSession {
     }
 
     pub fn cancel(&mut self) {
+        if let Some(flag) = &self.cancelled {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.stdin = None;
         let _ = self.child.lock().map(|mut child| child.kill());
     }

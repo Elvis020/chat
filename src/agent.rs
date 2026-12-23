@@ -1054,6 +1054,13 @@ pub const MANUAL_GIT_GUIDANCE: &str = "Manual git workflow in Chat: This work fo
 when the user explicitly asks, but NEVER run `git push` or `gh pr` directly. \
 After committing locally, provide a copy-pasteable `sh` command block for `git push` if the user wants to push manually.";
 
+/// Optional zero-round-trip hint format for concrete post-turn next-step pills.
+pub const NEXT_STEPS_GUIDANCE: &str = "Optional next-step chips: Only when there is a concrete, high-signal, non-obvious next action \
+tied to a specific file, symbol, bug, or choice you offered (0 to 2 items max), append a single hidden HTML comment on the very last line of your reply: \
+<!-- next: [{\"label\":\"2-5 word chip\",\"prompt\":\"Specific executable prompt naming the file or symbol\"}] -->. \
+Omit this comment completely for simple Q&A, greetings, or completed tasks with no clear next step. \
+Never emit generic filler such as \"Explain more\", \"Summarize\", \"Add documentation\", \"Refactor for readability\", or \"Any other questions\".";
+
 fn contains_token(lower: &str, needle: &str) -> bool {
     let bytes = lower.as_bytes();
     let nbytes = needle.as_bytes();
@@ -1350,6 +1357,8 @@ fn session_meta_with_guidance(
     if spec.uses_claude_adapter() || spec.uses_antigravity_adapter() {
         let mut meta = serde_json::Map::new();
         let mut prompt = PLANNING_PROMPT.to_string();
+        prompt.push_str("\n\n");
+        prompt.push_str(NEXT_STEPS_GUIDANCE);
         if ztk_fallback_guidance
             && (spec.uses_claude_adapter() || spec.uses_antigravity_adapter())
         {
@@ -1929,6 +1938,11 @@ fn codex_config_with_guidance(
             &mut config,
             "You are running inside a chat app that shows your task list",
             PLANNING_PROMPT,
+        );
+        append_developer_instruction(
+            &mut config,
+            "Optional next-step chips:",
+            NEXT_STEPS_GUIDANCE,
         );
     }
     if ztk_enabled {

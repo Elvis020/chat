@@ -37,15 +37,27 @@ const STALE_THREAD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 const HEAVY_THREAD_TOKENS: u64 = 150_000;
 /// Context-window usage percentage at or above which a thread is considered heavy.
 const HEAVY_THREAD_PERCENT: u64 = 65;
+/// Number of recently active threads shown in the cross-project Recent tab.
+const RECENT_ACTIVE_LIMIT: usize = 8;
 
 /// Project-group scope for the sidebar filter pills.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SidebarThreadFilter {
     #[default]
     All,
+    Recent,
     Work,
     Personal,
     Archived,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SidebarFilterCounts {
+    all: usize,
+    recent: usize,
+    work: usize,
+    personal: usize,
+    archived: usize,
 }
 
 fn documents_subdir(name: &str) -> Option<PathBuf> {
@@ -67,12 +79,13 @@ fn is_personal_project(path: Option<&Path>) -> bool {
 }
 
 impl SidebarThreadFilter {
-    const WORK_PERSONAL: [Self; 3] = [Self::Work, Self::Personal, Self::Archived];
-    const DEFAULT_ONLY: [Self; 2] = [Self::All, Self::Archived];
+    const WORK_PERSONAL: [Self; 4] = [Self::Work, Self::Personal, Self::Recent, Self::Archived];
+    const DEFAULT_ONLY: [Self; 3] = [Self::All, Self::Recent, Self::Archived];
 
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Recent => "Recent",
             Self::Work => "Work",
             Self::Personal => "Personal",
             Self::Archived => "Archived",
@@ -82,6 +95,7 @@ impl SidebarThreadFilter {
     fn glyph(self) -> Glyph {
         match self {
             Self::All => Glyph::Rows,
+            Self::Recent => Glyph::Zap,
             Self::Work => Glyph::Package,
             Self::Personal => Glyph::Sparkle,
             Self::Archived => Glyph::Archive,
@@ -90,7 +104,7 @@ impl SidebarThreadFilter {
 
     pub(super) fn matches_project(self, path: Option<&Path>) -> bool {
         match self {
-            Self::All | Self::Archived => true,
+            Self::All | Self::Recent | Self::Archived => true,
             Self::Work => is_work_project(path),
             Self::Personal => !is_work_project(path),
         }
@@ -98,10 +112,45 @@ impl SidebarThreadFilter {
 
     pub(super) fn matches(self, t: &Thread) -> bool {
         match self {
-            Self::All | Self::Work | Self::Personal => !t.is_archived(),
+            Self::All | Self::Recent | Self::Work | Self::Personal => !t.is_archived(),
             Self::Archived => t.is_archived(),
         }
     }
+}
+
+/// Whether a thread belongs in the cross-project Recently Active list.
+fn is_recent_candidate(t: &Thread) -> bool {
+    !t.is_archived() && (!t.is_blank() || t.state.busy())
+}
+
+/// Top `limit` recently active non-archived threads across `project_indices`
+/// (spanning both Work and Personal), ordered with running threads first and
+/// then most recently active using a single `now_ms` snapshot.
+fn collect_recent_active_threads(
+    projects: &[Project],
+    project_indices: &[usize],
+    now_ms: i64,
+    limit: usize,
+) -> Vec<(usize, usize)> {
+    let mut ranked: Vec<((bool, Option<i64>), usize, usize)> = Vec::new();
+    for &proj_idx in project_indices {
+        let Some(p) = projects.get(proj_idx) else {
+            continue;
+        };
+        for (ti, t) in p.threads.iter().enumerate() {
+            if !is_recent_candidate(t) {
+                continue;
+            }
+            let at = t.last_active_at(now_ms).or(t.created_at);
+            ranked.push(((t.state.busy(), at), proj_idx, ti));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, pi, ti)| (pi, ti))
+        .collect()
 }
 
 /// Returns true when a thread's latest audit meets the heavy-context threshold.
@@ -194,14 +243,16 @@ pub(super) fn partition_project_threads(
 /// times to go on goes last, among the older ones. Ties keep the stored order.
 pub(super) fn thread_order(threads: &[Thread], sort: ThreadSort, now: chrono::DateTime<chrono::Local>) -> Vec<(Day, usize)> {
     use chrono::TimeZone;
+    let now_ms = now.timestamp_millis();
     let key = |t: &Thread| {
         if t.is_blank() {
-            return Some(now.timestamp_millis());
+            return (true, Some(now_ms));
         }
-        match sort {
-            ThreadSort::LastActive => t.last_active(),
+        let at = match sort {
+            ThreadSort::LastActive => t.last_active_at(now_ms),
             ThreadSort::Created => t.started(),
-        }
+        };
+        (false, at)
     };
     let today = now.date_naive();
     let day = |at: Option<i64>| {
@@ -216,10 +267,10 @@ pub(super) fn thread_order(threads: &[Thread], sort: ThreadSort, now: chrono::Da
             Day::Older
         }
     };
-    let mut order: Vec<(Option<i64>, usize)> = threads.iter().enumerate().map(|(i, t)| (key(t), i)).collect();
-    // `None` sorts below every time.
+    let mut order: Vec<((bool, Option<i64>), usize)> = threads.iter().enumerate().map(|(i, t)| (key(t), i)).collect();
+    // Blank new threads lead; `None` sorts below every time; ties keep stored order.
     order.sort_by(|a, b| b.0.cmp(&a.0));
-    order.into_iter().map(|(at, i)| (day(at), i)).collect()
+    order.into_iter().map(|((_, at), i)| (day(at), i)).collect()
 }
 
 fn state_mark(colors: Palette, state: ThreadState, unread: bool) -> AnyElement {
@@ -1208,8 +1259,8 @@ impl Workspace {
         let visible_project_count = visible_projects.len();
         let active_filter = self.active_sidebar_filter();
         let filter_counts = self.sidebar_filter_counts();
-        let archived_count = filter_counts[3];
-        let pinned_count = visible_projects
+        let _archived_count = filter_counts.archived;
+        let _pinned_count = visible_projects
             .iter()
             .filter(|&&pi| active_filter.matches_project(self.projects[pi].path.as_deref()))
             .flat_map(|&pi| self.projects[pi].threads.iter())
@@ -2388,28 +2439,32 @@ impl Workspace {
         }
     }
 
-    fn sidebar_filter_counts(&self) -> [usize; 4] {
-        let mut counts = [0usize; 4]; // [all, work, personal, archived]
+    fn sidebar_filter_counts(&self) -> SidebarFilterCounts {
+        let mut counts = SidebarFilterCounts::default();
         for proj_idx in self.visible_project_indices() {
             let p = &self.projects[proj_idx];
             let is_work = is_work_project(p.path.as_deref());
             for t in &p.threads {
                 if t.is_archived() {
-                    counts[3] += 1;
+                    counts.archived += 1;
                 } else {
-                    counts[0] += 1;
+                    counts.all += 1;
+                    if is_recent_candidate(t) {
+                        counts.recent += 1;
+                    }
                     if is_work {
-                        counts[1] += 1;
+                        counts.work += 1;
                     } else {
-                        counts[2] += 1;
+                        counts.personal += 1;
                     }
                 }
             }
         }
+        counts.recent = counts.recent.min(RECENT_ACTIVE_LIMIT);
         counts
     }
 
-    fn render_sidebar_filter_pills(&self, colors: Palette, counts: [usize; 4], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_filter_pills(&self, colors: Palette, counts: SidebarFilterCounts, cx: &mut Context<Self>) -> impl IntoElement {
         let track_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.35 } else { 0.45 });
         let active_bg = if colors.dark { colors.selected } else { colors.panel };
         let count_bg = Hsla::from(rgb(colors.border)).opacity(if colors.dark { 0.65 } else { 0.55 });
@@ -2443,13 +2498,15 @@ impl Workspace {
                     .children(filters.iter().enumerate().map(|(i, &filter)| {
                         let active = active_filter == filter;
                         let count = match filter {
-                            SidebarThreadFilter::All => counts[0],
-                            SidebarThreadFilter::Work => counts[1],
-                            SidebarThreadFilter::Personal => counts[2],
-                            SidebarThreadFilter::Archived => counts[3],
+                            SidebarThreadFilter::All => counts.all,
+                            SidebarThreadFilter::Recent => counts.recent,
+                            SidebarThreadFilter::Work => counts.work,
+                            SidebarThreadFilter::Personal => counts.personal,
+                            SidebarThreadFilter::Archived => counts.archived,
                         };
                         let accent = match filter {
                             SidebarThreadFilter::All => colors.blue,
+                            SidebarThreadFilter::Recent => colors.amber,
                             SidebarThreadFilter::Work => colors.blue,
                             SidebarThreadFilter::Personal => colors.green,
                             SidebarThreadFilter::Archived => colors.muted,
@@ -2530,7 +2587,7 @@ impl Workspace {
         let visible_project_count = visible_projects.len();
         let active_filter = self.active_sidebar_filter();
         let filter_counts = self.sidebar_filter_counts();
-        let archived_count = filter_counts[3];
+        let archived_count = filter_counts.archived;
         let pinned_count = visible_projects
             .iter()
             .filter(|&&pi| active_filter.matches_project(self.projects[pi].path.as_deref()))
@@ -3318,6 +3375,7 @@ impl Workspace {
         } else if filter_active && !any_search_match {
             let empty_msg = match active_filter {
                 SidebarThreadFilter::All => "No threads",
+                SidebarThreadFilter::Recent => "No recently active threads",
                 SidebarThreadFilter::Work => "No work projects",
                 SidebarThreadFilter::Personal => "No personal projects",
                 SidebarThreadFilter::Archived => "No archived threads",
@@ -3434,13 +3492,325 @@ impl Workspace {
                 )
         });
 
-        let sidebar_body = col()
-            .size_full()
-            .child(self.render_sidebar_filter_pills(colors, filter_counts, cx))
-            .children(archived_bar)
-            .child(pinned_section)
-            .child(projects_header)
-            .child(projects_scroll_body);
+        let sidebar_body = if active_filter == SidebarThreadFilter::Recent {
+            let show_group_tags = self.has_work_personal_groups();
+            let mut recent_list = col().px(px(8.)).pb(px(8.)).gap(px(2.));
+            let all_recent = collect_recent_active_threads(
+                &self.projects,
+                &visible_projects,
+                now_ms,
+                if q.is_empty() {
+                    RECENT_ACTIVE_LIMIT
+                } else {
+                    usize::MAX
+                },
+            );
+            let mut matched: Vec<(usize, usize)> = Vec::new();
+            for (proj_idx, ti) in all_recent {
+                let p = &self.projects[proj_idx];
+                let t = &p.threads[ti];
+                if !q.is_empty() {
+                    let content_hit = self.project == proj_idx && hits.and_then(|h| h.get(t.id)).is_some();
+                    if !content_hit
+                        && search::find(&t.title, &q).is_empty()
+                        && search::find(&p.name, &q).is_empty()
+                    {
+                        continue;
+                    }
+                }
+                matched.push((proj_idx, ti));
+                if matched.len() >= RECENT_ACTIVE_LIMIT {
+                    break;
+                }
+            }
+
+            if matched.is_empty() {
+                recent_list = recent_list.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .text_color(rgb(colors.quiet))
+                        .child(if q.is_empty() {
+                            "No recently active threads"
+                        } else {
+                            "No matches"
+                        }),
+                );
+            } else {
+                for (proj_idx, ti) in matched {
+                    let p = &self.projects[proj_idx];
+                    let t = &p.threads[ti];
+                    let active = self.project == proj_idx && self.thread == ti;
+                    let pinned = t.is_pinned();
+                    let can_pin = !t.is_archived() && (!self.thread_reached_context_limit(t) || pinned);
+                    let pin_limit_reached = !pinned && pinned_count >= 5;
+                    let proj_label = if p.path.is_some() { p.name.as_str() } else { "Chats" };
+                    let group_tag = show_group_tags.then(|| {
+                        if is_work_project(p.path.as_deref()) {
+                            "Work"
+                        } else {
+                            "Personal"
+                        }
+                    });
+                    let proj_dot_color = match p.path.as_deref() {
+                        Some(path) => project_hue(colors, path),
+                        None => colors.blue,
+                    };
+                    let state_label = match t.state {
+                        ThreadState::Running => "Working",
+                        ThreadState::Waiting => "Waiting for your answer",
+                        ThreadState::Done => "Finished",
+                        ThreadState::Failed => "Failed",
+                        ThreadState::Idle => "Idle",
+                    };
+                    let tip = format!("{} · {} · {}", proj_label, self.agent_name(t), state_label);
+                    let age = (!t.state.busy())
+                        .then(|| t.last_active_at(now_ms).or(t.created_at))
+                        .flatten()
+                        .map(|at| short_age(at, now_ms));
+                    let token_badge = t
+                        .latest_audit
+                        .as_ref()
+                        .and_then(|audit| format_token_badge(audit.used_tokens));
+                    let sub_label = match group_tag {
+                        Some(tag) => format!("{proj_label} · {tag}"),
+                        None => proj_label.to_string(),
+                    };
+
+                    let row_el = row()
+                        .id(("recent-thread", (proj_idx * 100_000) + ti))
+                        .debug_selector(move || format!("recent-thread-{proj_idx}-{ti}"))
+                        .group("thread-row")
+                        .relative()
+                        .h(px(42.))
+                        .px(px(8.))
+                        .gap(px(7.))
+                        .items_center()
+                        .rounded(px(colors.corner(7.)))
+                        .cursor_pointer()
+                        .text_color(rgb(if active { colors.text } else { colors.muted }))
+                        .when(active, |s| s.bg(rgb(active_row_bg)).font_weight(FontWeight::MEDIUM))
+                        .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(18.))
+                                .h(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(crate::theme::scaled_ui(13.)))
+                                .line_height(px(18.))
+                                .child(p.emoji.clone()),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    one_line(t.title.clone(), 17.)
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(crate::theme::scaled_ui(13.))),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(rgb(proj_dot_color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(crate::theme::scaled_ui(10.5)))
+                                                .line_height(px(13.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(rgb(colors.quiet))
+                                                .child(sub_label),
+                                        ),
+                                ),
+                        )
+                        .when_some(token_badge, |s, badge| {
+                            s.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(Hsla::from(rgb(colors.border)).opacity(0.45))
+                                    .text_size(px(crate::theme::scaled_ui(10.)))
+                                    .line_height(px(13.))
+                                    .text_color(rgb(colors.quiet))
+                                    .child(badge),
+                            )
+                        })
+                        .when_some((age.is_some() || can_pin).then_some(age), |s, age| {
+                            let mut slot = div()
+                                .relative()
+                                .flex_shrink_0()
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_end();
+                            if let Some(age_text) = age {
+                                let mut age_el = div()
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_mono(10.5)))
+                                    .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
+                                    .child(age_text);
+                                if can_pin {
+                                    age_el = age_el.group_hover("thread-row", |s| s.opacity(0.));
+                                }
+                                slot = slot.child(age_el);
+                            } else if can_pin {
+                                slot = slot.w(px(20.));
+                            }
+                            if can_pin {
+                                slot = slot.child(
+                                    div()
+                                        .absolute()
+                                        .right_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            compact_icon_button(
+                                                colors,
+                                                ("recent-pin-thread-btn", (proj_idx * 100_000) + ti),
+                                                Glyph::Pin,
+                                                if pinned {
+                                                    "Unpin thread"
+                                                } else if pin_limit_reached {
+                                                    "Pin limit (5/5) · click to replace one"
+                                                } else {
+                                                    "Pin thread"
+                                                },
+                                            )
+                                            .opacity(0.)
+                                            .group_hover("thread-row", |s| {
+                                                s.opacity(if pin_limit_reached { 0.75 } else { 1. })
+                                            })
+                                            .when(pinned, |s| s.text_color(rgb(colors.blue)))
+                                            .on_click(cx.listener(
+                                                move |s, e: &ClickEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    if !pinned && pin_limit_reached {
+                                                        s.open_pin_replace_menu(
+                                                            proj_idx,
+                                                            ti,
+                                                            e.position(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        s.toggle_pin_thread(proj_idx, ti, cx);
+                                                    }
+                                                },
+                                            )),
+                                        ),
+                                );
+                            }
+                            s.child(slot)
+                        })
+                        .map(|s| {
+                            if t.state == ThreadState::Running {
+                                s.child(working_dots(("sidebar-recent-live-dot", t.id), colors.blue))
+                            } else if t.state == ThreadState::Waiting {
+                                s.child(pulsating_dot(("sidebar-recent-wait-dot", t.id), colors.blue))
+                            } else if t.unread && !active {
+                                s.child(
+                                    div()
+                                        .size(px(7.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(colors.green)),
+                                )
+                            } else {
+                                s
+                            }
+                        })
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                s.thread_menu(proj_idx, ti, e.position, window, cx);
+                            }),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.project != proj_idx {
+                                s.select_project(proj_idx, cx);
+                            }
+                            s.select_thread(ti, cx);
+                        }));
+
+                    recent_list = recent_list.child(row_el);
+                }
+            }
+
+            let recent_header = row()
+                .flex_shrink_0()
+                .px(px(14.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.quiet))
+                        .child("Recently active"),
+                )
+                .when(show_group_tags, |s| {
+                    s.child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(10.5)))
+                            .text_color(Hsla::from(rgb(colors.quiet)).opacity(0.75))
+                            .child("Work & Personal"),
+                    )
+                });
+
+            let recent_scroll = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("sidebar-recent-scroll")
+                        .debug_selector(|| "sidebar-recent-list".into())
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.project_scroll)
+                        .child(recent_list),
+                )
+                .slim_vertical_scrollbar(&self.project_scroll);
+
+            col()
+                .size_full()
+                .child(self.render_sidebar_filter_pills(colors, filter_counts, cx))
+                .child(recent_header)
+                .child(recent_scroll)
+        } else {
+            col()
+                .size_full()
+                .child(self.render_sidebar_filter_pills(colors, filter_counts, cx))
+                .children(archived_bar)
+                .child(pinned_section)
+                .child(projects_header)
+                .child(projects_scroll_body)
+        };
 
         col()
             .size_full()
@@ -3532,6 +3902,23 @@ mod thread_order_tests {
     }
 
     #[test]
+    fn blank_new_thread_stays_above_running_thread_without_clock_race() {
+        let now = chrono::Local.with_ymd_and_hms(2026, 11, 21, 15, 0, 0).unwrap();
+        let at = chrono::Local.with_ymd_and_hms(2026, 11, 21, 14, 0, 0).unwrap().timestamp_millis();
+        let mut running = thread(1, &[at]);
+        running.state = crate::model::ThreadState::Running;
+        let blank = Thread::new(2, 0);
+        // Even if `now` is behind wall-clock `now_ms()` and the running thread is stored first,
+        // the blank new thread must stay stably at index 0 rather than swapping with the busy thread.
+        let threads = vec![running, blank];
+        let ids = thread_order(&threads, ThreadSort::LastActive, now)
+            .into_iter()
+            .map(|(d, i)| (d, threads[i].id))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [(Day::Today, 2), (Day::Today, 1)]);
+    }
+
+    #[test]
     fn short_age_changes_units_at_each_boundary() {
         let now = 10 * 7 * 24 * 60 * 60 * 1000_i64;
         assert_eq!(short_age(now, now), "now");
@@ -3583,11 +3970,13 @@ mod thread_order_tests {
         archived.archive(2_000);
 
         assert!(SidebarThreadFilter::All.matches(&normal));
+        assert!(SidebarThreadFilter::Recent.matches(&normal));
         assert!(SidebarThreadFilter::Work.matches(&normal));
         assert!(SidebarThreadFilter::Personal.matches(&normal));
         assert!(!SidebarThreadFilter::Archived.matches(&normal));
 
         assert!(!SidebarThreadFilter::All.matches(&archived));
+        assert!(!SidebarThreadFilter::Recent.matches(&archived));
         assert!(!SidebarThreadFilter::Work.matches(&archived));
         assert!(!SidebarThreadFilter::Personal.matches(&archived));
         assert!(SidebarThreadFilter::Archived.matches(&archived));
@@ -3603,6 +3992,10 @@ mod thread_order_tests {
             assert!(SidebarThreadFilter::All.matches_project(Some(&personal)));
             assert!(SidebarThreadFilter::All.matches_project(None));
 
+            assert!(SidebarThreadFilter::Recent.matches_project(Some(&work)));
+            assert!(SidebarThreadFilter::Recent.matches_project(Some(&personal)));
+            assert!(SidebarThreadFilter::Recent.matches_project(None));
+
             assert!(SidebarThreadFilter::Work.matches_project(Some(&work)));
             assert!(SidebarThreadFilter::Work.matches_project(Some(&work_root)));
             assert!(!SidebarThreadFilter::Work.matches_project(Some(&personal)));
@@ -3614,6 +4007,43 @@ mod thread_order_tests {
             assert!(SidebarThreadFilter::Personal.matches_project(Some(&other)));
             assert!(SidebarThreadFilter::Personal.matches_project(None));
         }
+    }
+
+    #[test]
+    fn recent_active_threads_spans_projects_caps_at_8_and_prioritizes_running() {
+        use super::{RECENT_ACTIVE_LIMIT, collect_recent_active_threads};
+        use crate::model::{Project, ThreadState};
+
+        let mut work_proj = Project::chats();
+        work_proj.name = "work-api".into();
+        let mut personal_proj = Project::chats();
+        personal_proj.name = "afriyie_hair".into();
+
+        for i in 1..=6 {
+            work_proj.threads.push(thread(i, &[1_000 * i as i64]));
+        }
+        let mut archived = thread(90, &[999_999]);
+        archived.archive(999_999);
+        work_proj.threads.push(archived);
+        work_proj.threads.push(Thread::new(91, 0));
+
+        for i in 1..=5 {
+            personal_proj
+                .threads
+                .push(thread(100 + i, &[1_000 * i as i64 + 500]));
+        }
+        let mut running = thread(200, &[100]);
+        running.state = ThreadState::Running;
+        personal_proj.threads.push(running);
+
+        let projects = vec![work_proj, personal_proj];
+        let picked = collect_recent_active_threads(&projects, &[0, 1], 50_000, RECENT_ACTIVE_LIMIT);
+        let ids: Vec<usize> = picked
+            .iter()
+            .map(|&(pi, ti)| projects[pi].threads[ti].id)
+            .collect();
+        assert_eq!(ids.len(), 8);
+        assert_eq!(ids, vec![200, 6, 105, 5, 104, 4, 103, 3]);
     }
 
     #[test]

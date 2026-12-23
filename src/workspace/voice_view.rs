@@ -10,13 +10,31 @@ use std::ops::Range;
 
 const MIC_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 const SPEECH_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition";
-/// One bar per level reading kept, newest on the right.
-const BARS: usize = 48;
+/// Ambient noise floor below which heard readings rest as a quiet dot.
+const NOISE_FLOOR: f32 = 0.08;
+/// Bar width and spacing for the full-width canvas waveform track.
+const BAR_WIDTH: f32 = 2.0;
+const BAR_GAP: f32 = 3.0;
 /// The composer input's line height in rems (gpui-component's `Input`), and
 /// the lines it grows between (`auto_grow(2, 12)`).
 const LINE: f32 = 1.25;
 const MIN_LINES: f32 = 2.;
 const MAX_LINES: f32 = 12.;
+
+/// Compute `(height_px, opacity, is_accent)` for one slot on the dotted waveform track.
+fn voice_bar_metrics(level: Option<f32>, reduced_motion: bool, edge_fade: f32, dark: bool) -> (f32, f32, bool) {
+    let Some(raw) = level.filter(|_| !reduced_motion) else {
+        return (2.0, if dark { 0.30 } else { 0.35 }, false);
+    };
+    let clamped = raw.clamp(0.0, 1.0);
+    if clamped <= NOISE_FLOOR {
+        return (2.0, 0.42 * edge_fade, true);
+    }
+    let norm = ((clamped - NOISE_FLOOR) / (1.0 - NOISE_FLOOR)).powf(0.85);
+    let height = 2.0 + 14.0 * norm;
+    let alpha = (0.58 + 0.42 * norm) * edge_fade;
+    (height, alpha, true)
+}
 
 /// The live element's text, and the range of it still settling.
 pub(super) fn live_text(dictation: &Dictation) -> (String, Range<usize>) {
@@ -75,39 +93,76 @@ impl Workspace {
             .into_any_element()
         };
         let label = match voice.phase {
-            VoicePhase::Preparing => "Getting speech ready…",
-            VoicePhase::Listening | VoicePhase::Finishing => "Listening",
+            VoicePhase::Preparing => match voice.preparing_progress {
+                Some(p) => format!("Loading speech model · {}%", (p.clamp(0., 1.) * 100.).round() as u32),
+                None if voice.using_handy => "Loading Handy…".to_string(),
+                None => "Getting speech ready…".to_string(),
+            },
+            VoicePhase::Listening => "Listening".to_string(),
+            VoicePhase::Finishing => "Transcribing…".to_string(),
         };
-        // Bars not yet heard, and every bar under Reduce Motion, rest as a still track.
-        let unheard = BARS.saturating_sub(voice.levels.len());
-        let bars = std::iter::repeat_n(None, unheard).chain(voice.levels.iter().map(|l| (!still).then_some(*l)));
-        let wave = row()
-            .w(px(BARS as f32 * 4. - 2.))
+        // Dynamically fill the entire available width with dots/bars (no inner box).
+        let levels: Vec<f32> = voice.levels.iter().copied().collect();
+        let accent = Hsla::from(rgb(colors.blue));
+        let track = Hsla::from(rgb(colors.quiet));
+        let dark = colors.dark;
+        let wave = div()
+            .flex_1()
             .min_w_0()
-            .h(px(18.))
-            .gap(px(2.))
-            .justify_end()
-            .overflow_hidden()
-            .children(bars.map(|level| {
-                let bar_color = match level {
-                    Some(v) if v > 0.35 => colors.blue,
-                    Some(_) => colors.text,
-                    None => colors.row_border,
-                };
-                div()
-                    .w(px(2.))
-                    .flex_shrink_0()
-                    .h(px(2. + 14. * level.unwrap_or(0.).clamp(0., 1.)))
-                    .rounded(px(1.))
-                    .bg(rgb(bar_color))
-            }));
+            .h(px(22.))
+            .mx(px(4.))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let width = f32::from(bounds.size.width);
+                        let height = f32::from(bounds.size.height);
+                        let stride = BAR_WIDTH + BAR_GAP;
+                        let slots = ((width + BAR_GAP) / stride).floor().max(1.0) as usize;
+                        let used_w = slots as f32 * stride - BAR_GAP;
+                        let start_x = f32::from(bounds.origin.x) + ((width - used_w) * 0.5).max(0.0);
+                        let mid_y = f32::from(bounds.origin.y) + height * 0.5;
+                        let scrolling = levels.len() > slots;
+                        let visible: &[f32] = if scrolling {
+                            &levels[levels.len() - slots..]
+                        } else {
+                            &levels
+                        };
+                        for idx in 0..slots {
+                            let level = visible.get(idx).copied();
+                            let edge_fade = if scrolling && idx < 6 {
+                                ((idx + 1) as f32 / 7.0).clamp(0.2, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let (bar_h, alpha, is_accent) =
+                                voice_bar_metrics(level, still, edge_fade, dark);
+                            let color = if is_accent {
+                                accent.opacity(alpha)
+                            } else {
+                                track.opacity(alpha)
+                            };
+                            let x = start_x + idx as f32 * stride;
+                            let y = mid_y - bar_h * 0.5;
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(point(px(x), px(y)), size(px(BAR_WIDTH), px(bar_h))),
+                                    color,
+                                )
+                                .corner_radii(px(BAR_WIDTH * 0.5)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            );
         row()
             .id("voice-row")
             .debug_selector(|| "voice-row".into())
             .h(px(42.))
             .px(px(14.))
             .pb(px(8.))
-            .gap(px(6.))
+            .gap(px(8.))
             .items_center()
             .child(
                 row()
@@ -134,7 +189,6 @@ impl Workspace {
                     .child(label),
             )
             .child(wave)
-            .child(div().flex_1())
             .child(
                 div()
                     .flex_shrink_0()
@@ -153,7 +207,8 @@ impl Workspace {
                     .bg(Hsla::from(rgb(colors.text)).opacity(if colors.dark { 0.92 } else { 0.94 }))
                     .text_color(rgb(colors.background))
                     .cursor_pointer()
-                    .active(|s| s.pt(px(1.)).opacity(0.85))
+                    .hover(|s| s.opacity(0.85))
+                    .active(|s| s.pt(px(1.)).opacity(0.8))
                     .child(icon(IconName::Check).size(px(14.)))
                     .tooltip(|w, cx| Tooltip::new("Insert dictation · ↵").build(w, cx))
                     .on_click(cx.listener(|s, _, window, cx| s.toggle_voice(&ToggleVoice, window, cx))),
@@ -224,5 +279,32 @@ impl Workspace {
                         .on_click(move |_, _, cx| cx.open_url(url))
                 })),
         )
+    }
+}
+
+#[cfg(test)]
+mod voice_wave_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn voice_bar_metrics_separates_dots_ambient_and_speech() {
+        let (h_unheard, _, accent_unheard) = voice_bar_metrics(None, false, 1.0, true);
+        assert_eq!(h_unheard, 2.0);
+        assert!(!accent_unheard);
+
+        let (h_floor, _, accent_floor) = voice_bar_metrics(Some(0.05), false, 1.0, true);
+        assert_eq!(h_floor, 2.0);
+        assert!(accent_floor);
+
+        let (h_mid, a_mid, accent_mid) = voice_bar_metrics(Some(0.5), false, 1.0, true);
+        let (h_peak, a_peak, _) = voice_bar_metrics(Some(1.0), false, 1.0, true);
+        assert!(accent_mid);
+        assert!(h_mid > 2.0 && h_mid < h_peak);
+        assert_eq!(h_peak, 16.0);
+        assert!(a_peak > a_mid);
+
+        let (h_still, _, accent_still) = voice_bar_metrics(Some(0.9), true, 1.0, true);
+        assert_eq!(h_still, 2.0);
+        assert!(!accent_still);
     }
 }
