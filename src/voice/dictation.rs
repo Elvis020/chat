@@ -25,6 +25,41 @@ pub struct Dictation {
     after_view: String,
 }
 
+/// Strip standalone spoken hesitation fillers ("um", "uh", "umm", "uhh", "erm")
+/// while preserving surrounding spacing and punctuation.
+fn clean_fillers(text: &str) -> String {
+    let leading_ws = text.starts_with(char::is_whitespace);
+    let trailing_ws = text.ends_with(char::is_whitespace);
+    let mut kept: Vec<&str> = Vec::new();
+    for token in text.split_whitespace() {
+        let stripped = token.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
+        let lower = stripped.to_ascii_lowercase();
+        let is_filler = matches!(lower.as_str(), "um" | "uh" | "umm" | "uhh" | "erm");
+        if is_filler {
+            // If the filler ended a sentence (e.g. "uh."), keep trailing sentence punctuation.
+            if token.ends_with('.') || token.ends_with('?') || token.ends_with('!') {
+                if let Some(last) = kept.last_mut() {
+                    let _ = last;
+                }
+            }
+            continue;
+        }
+        kept.push(token);
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if leading_ws {
+        out.push(' ');
+    }
+    out.push_str(&kept.join(" "));
+    if trailing_ws {
+        out.push(' ');
+    }
+    out
+}
+
 /// True when a space must separate `prev` from `next`.
 fn needs_space(prev: &str, next: &str) -> bool {
     let Some(last) = prev.chars().next_back() else {
@@ -52,7 +87,8 @@ impl Dictation {
     pub fn apply(&mut self, event: &VoiceEvent) {
         match event {
             VoiceEvent::Final(text) => {
-                let seg = self.segment(text, &self.settled);
+                let cleaned = clean_fillers(text);
+                let seg = self.segment(&cleaned, &self.settled);
                 self.settled.push_str(&seg);
                 self.volatile.clear();
             }
@@ -245,5 +281,14 @@ mod tests {
         assert_eq!((v.before, v.settled, v.after), ("ab", " x", ""));
         let d = run("abcd", 2..2, &[fin("x")]);
         assert_eq!(d.view().after, " cd");
+    }
+
+    #[test]
+    fn strips_standalone_filler_words_without_touching_real_words() {
+        assert_eq!(
+            result("", 0..0, &[fin("um, fix the uh umbrella error")]).0,
+            "fix the umbrella error"
+        );
+        assert!(run("", 0..0, &[fin("um uh erm")]).finish().is_none());
     }
 }

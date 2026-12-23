@@ -59,11 +59,11 @@ impl Workspace {
         })
     }
 
-    /// In place of the chips: cancel, the red dot and its label, the waveform,
-    /// the timer and the tick.
+    /// In place of the chips: cancel, the pulsing accent dot and its label, the
+    /// waveform, the timer and the tick.
     pub(super) fn voice_row(&self, voice: &VoiceState, colors: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let still = crate::motion::reduced();
-        let dot = div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgb(colors.red));
+        let dot = div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgb(colors.blue));
         let dot = if still {
             dot.into_any_element()
         } else {
@@ -89,12 +89,17 @@ impl Workspace {
             .justify_end()
             .overflow_hidden()
             .children(bars.map(|level| {
+                let bar_color = match level {
+                    Some(v) if v > 0.35 => colors.blue,
+                    Some(_) => colors.text,
+                    None => colors.row_border,
+                };
                 div()
                     .w(px(2.))
                     .flex_shrink_0()
                     .h(px(2. + 14. * level.unwrap_or(0.).clamp(0., 1.)))
                     .rounded(px(1.))
-                    .bg(rgb(if level.is_some() { colors.text } else { colors.quiet }))
+                    .bg(rgb(bar_color))
             }));
         row()
             .id("voice-row")
@@ -116,6 +121,7 @@ impl Workspace {
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .active(|s| s.pt(px(1.)).opacity(0.85))
                     .child(icon(IconName::Close).size(px(13.)))
+                    .tooltip(|w, cx| Tooltip::new("Cancel · esc").build(w, cx))
                     .on_click(cx.listener(|s, _, _, cx| s.cancel_voice(cx))),
             )
             .child(
@@ -144,11 +150,12 @@ impl Workspace {
                     .flex_shrink_0()
                     .justify_center()
                     .rounded_full()
-                    .bg(rgb(colors.blue))
-                    .text_color(rgb(colors.primary_text))
+                    .bg(Hsla::from(rgb(colors.text)).opacity(if colors.dark { 0.92 } else { 0.94 }))
+                    .text_color(rgb(colors.background))
                     .cursor_pointer()
                     .active(|s| s.pt(px(1.)).opacity(0.85))
                     .child(icon(IconName::Check).size(px(14.)))
+                    .tooltip(|w, cx| Tooltip::new("Insert dictation · ↵").build(w, cx))
                     .on_click(cx.listener(|s, _, window, cx| s.toggle_voice(&ToggleVoice, window, cx))),
             )
     }
