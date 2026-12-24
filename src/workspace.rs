@@ -4486,12 +4486,14 @@ impl Workspace {
             }
         }
         let token_cap = self.settings.effective_auto_handoff_tokens();
+        let auto_handoff = self.settings.auto_handoff_enabled();
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
         };
-        if thread
-            .context_handoff_limit(token_cap)
-            .is_some_and(|(used, _, limit)| used >= limit)
+        if (auto_handoff
+            && thread
+                .context_handoff_limit(token_cap)
+                .is_some_and(|(used, _, limit)| used >= limit))
             || thread.usage.is_some_and(|(used, window)| window > 0 && used >= window)
         {
             thread.archive(crate::model::now_ms());

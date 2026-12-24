@@ -4130,6 +4130,8 @@ fn context_kill_switch_auto_hands_off_at_turn_end_and_on_submit(cx: &mut TestApp
     d.cx.simulate_resize(gpui::size(px(1000.), px(700.)));
     d.settle();
 
+    assert!(!d.read(|s| s.auto_handoff_on()));
+    d.act(|s, cx| s.set_auto_handoff(true, cx));
     assert!(d.read(|s| s.auto_handoff_on()));
     let old_id = d.read(|s| s.current_thread().unwrap().id);
     d.act(|s, cx| {
