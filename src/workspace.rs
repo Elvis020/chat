@@ -643,6 +643,14 @@ pub struct Workspace {
     ztk_error: Option<String>,
     /// Local Revisit UI & Animation Library MCP server status.
     revisit_status: crate::revisit::RevisitStatus,
+    /// Measured Cargo cache sizes (bytes) for Debug, Local, and Release profiles.
+    build_cache_sizes: [Option<u64>; 3],
+    /// Whether a build cache clear is currently running per profile.
+    build_cache_busy: [bool; 3],
+    /// Two-click inline confirmation arming per profile.
+    build_cache_armed: [bool; 3],
+    /// Last build cache error, if any.
+    build_cache_error: Option<String>,
     /// Tool calls opened to show their full command and output, by thread and block.
     open_tools: HashSet<(usize, usize)>,
     /// Pointer-opened tool details get a one-shot reveal; keyboard disclosure is instant.
@@ -1220,6 +1228,10 @@ impl Workspace {
             ztk_status: crate::ztk::detect(None),
             ztk_error: None,
             revisit_status,
+            build_cache_sizes: [None; 3],
+            build_cache_busy: [false; 3],
+            build_cache_armed: [false; 3],
+            build_cache_error: None,
             open_tools: HashSet::new(),
             tool_detail_motion: HashMap::new(),
             open_summaries: HashSet::new(),
