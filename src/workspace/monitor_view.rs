@@ -813,9 +813,8 @@ impl Workspace {
                                             .text_size(px(crate::theme::scaled_ui(9.)))
                                             .text_color(rgb(colors.quiet))
                                             .child(format!(
-                                                "{} · ${:.3} · {}",
+                                                "{} · {}",
                                                 format_compact_tokens(tr.tokens),
-                                                tr.cost,
                                                 tr.stop
                                             )),
                                     )
