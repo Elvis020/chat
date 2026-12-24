@@ -757,7 +757,7 @@ impl Workspace {
                     repeated_tag: {
                         let mut counts = std::collections::HashMap::<&str, u32>::new();
                         for sp in &tr.spans {
-                            if sp.tag != "think" && sp.tag != "out" {
+                            if crate::trace_learning::is_loop_guard_tag(sp.tag) {
                                 *counts.entry(sp.tag).or_insert(0) += sp.calls;
                             }
                         }

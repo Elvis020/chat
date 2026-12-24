@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Minimum thread depth before cumulative token/duration budgets trigger
+/// auto-handoff. Early turns (e.g. a big turn #1 feature build) have no stale
+/// multi-turn history to drop, and most of their total is repeated cache reads.
+pub const HEAVY_TURN_MIN_DEPTH: usize = 10;
 /// Total turn tokens (including cache reads) that trigger heavy-turn auto-handoff.
 pub const HEAVY_TURN_TOKENS: u64 = 1_000_000;
 /// Duration threshold (ms) paired with [`LONG_TURN_TOKENS`] for auto-handoff.
@@ -173,6 +177,12 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
+/// True for tool tags that indicate potential edit/command thrashing rather
+/// than normal read-only exploration (`read`, `srch`, `web`, `think`, `out`).
+pub fn is_loop_guard_tag(tag: &str) -> bool {
+    matches!(tag, "edit" | "run" | "del" | "move")
+}
+
 /// Build [`TurnMetrics`] from a completed `TurnRecord` and its step spans.
 pub fn metrics_from_record_and_spans(
     thread_title: &str,
@@ -198,7 +208,7 @@ pub fn metrics_from_record_and_spans(
         if kind.contains("/scratch/") || kind.contains("\\scratch\\") {
             has_scratch_artifact = true;
         }
-        if *tag != "think" && *tag != "out" {
+        if is_loop_guard_tag(tag) {
             *tag_counts.entry(*tag).or_insert(0) += *calls;
         }
     }
@@ -277,6 +287,7 @@ pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
     }
 
     if let Some((ref tag, count)) = m.repeated_tag
+        && is_loop_guard_tag(tag)
         && count >= 6
     {
         needs_attention = true;
@@ -292,7 +303,7 @@ pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
         );
     }
 
-    if m.tokens_total >= HEAVY_TURN_TOKENS {
+    if m.turn_number >= HEAVY_TURN_MIN_DEPTH && m.tokens_total >= HEAVY_TURN_TOKENS {
         reasons.push(format!(
             "turn #{} used {} tokens (cache read {})",
             m.turn_number,
@@ -307,7 +318,10 @@ pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
                 "Run fast, targeted checks first instead of dumping full build logs.".to_string(),
             );
         }
-    } else if m.duration_ms >= LONG_TURN_MS && m.tokens_total >= LONG_TURN_TOKENS {
+    } else if m.turn_number >= HEAVY_TURN_MIN_DEPTH
+        && m.duration_ms >= LONG_TURN_MS
+        && m.tokens_total >= LONG_TURN_TOKENS
+    {
         reasons.push(format!(
             "turn #{} took {} and used {} tokens",
             m.turn_number,
@@ -693,6 +707,36 @@ mod tests {
         let lt = evaluate_heavy_turn(&looped).expect("stuck tool loop should hand off");
         assert!(lt.needs_attention);
         assert!(lt.format_guidance().contains("loop"));
+
+        let exploration = TurnMetrics {
+            turn_number: 1,
+            duration_ms: 63_000,
+            tokens_total: 306_000,
+            cache_read: 241_000,
+            repeated_tag: Some(("read".into(), 14)),
+            stop: "finished".into(),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_heavy_turn(&exploration).is_none(),
+            "read-only exploration should not trigger a loop auto-handoff"
+        );
+
+        let big_turn_one = TurnMetrics {
+            turn_number: 1,
+            duration_ms: 465_000,
+            tokens_total: 3_700_000,
+            tokens_input: 150_000,
+            tokens_output: 50_000,
+            cache_read: 3_500_000,
+            repeated_tag: Some(("read".into(), 47)),
+            stop: "finished".into(),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_heavy_turn(&big_turn_one).is_none(),
+            "big healthy turn #1 with high cache reads should not auto-handoff"
+        );
     }
 
     #[test]
