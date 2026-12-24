@@ -814,7 +814,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_approve_read_only: Option<bool>,
     /// Automatically hand off to a fresh thread with a compact digest when
-    /// context usage reaches `auto_handoff_tokens` or 75% of the window; unset means enabled.
+    /// context usage reaches `auto_handoff_tokens` or 75% of the window; unset means disabled.
     pub auto_handoff: Option<bool>,
     /// Token cap for the context kill switch / auto-handoff; unset means 500,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1051,7 +1051,7 @@ impl Settings {
 
     /// Whether the turn-boundary context kill switch / auto-handoff is enabled.
     pub fn auto_handoff_enabled(&self) -> bool {
-        self.auto_handoff != Some(false)
+        self.auto_handoff == Some(true)
     }
 
     /// Configured token cap for the context kill switch / auto-handoff.
@@ -1552,9 +1552,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_handoff_defaults_to_enabled_and_scales_with_window() {
+    fn auto_handoff_defaults_to_disabled_and_scales_with_window() {
         let old: Settings = serde_json::from_str("{}").unwrap();
-        assert!(old.auto_handoff_enabled());
+        assert!(!old.auto_handoff_enabled());
         assert_eq!(old.effective_auto_handoff_tokens(), DEFAULT_AUTO_HANDOFF_TOKENS);
         assert_eq!(old.context_handoff_limit_for(1_048_576), 500_000);
         assert_eq!(old.context_handoff_limit_for(1_000_000), 500_000);
@@ -1580,14 +1580,14 @@ mod tests {
         };
         assert_eq!(explicit_high.context_handoff_limit_for(1_000_000), 750_000);
 
-        let disabled = Settings {
-            auto_handoff: Some(false),
+        let enabled = Settings {
+            auto_handoff: Some(true),
             auto_handoff_tokens: Some(180_000),
             ..Default::default()
         };
         let restored: Settings =
-            serde_json::from_slice(&serde_json::to_vec(&disabled).unwrap()).unwrap();
-        assert!(!restored.auto_handoff_enabled());
+            serde_json::from_slice(&serde_json::to_vec(&enabled).unwrap()).unwrap();
+        assert!(restored.auto_handoff_enabled());
         assert_eq!(restored.effective_auto_handoff_tokens(), 180_000);
         assert_eq!(restored.context_handoff_limit_for(1_000_000), 180_000);
     }
