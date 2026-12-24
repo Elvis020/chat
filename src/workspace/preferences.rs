@@ -2793,7 +2793,7 @@ impl Workspace {
     }
 
     pub(super) fn set_auto_handoff(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.auto_handoff = (!on).then_some(false);
+        self.settings.auto_handoff = on.then_some(true);
         let _ = self.settings.save();
         cx.notify();
     }
