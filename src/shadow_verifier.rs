@@ -430,7 +430,8 @@ fn build_failure_result(
     let mut failing_lines = Vec::new();
 
     if let Some((raw, failed)) = command_output {
-        failing_lines.extend(extract_failing_lines(raw, failed));
+        let distilled = crate::codebase_index::distill_log_output(raw, 200);
+        failing_lines.extend(extract_failing_lines(&distilled, failed));
     }
 
     for err in lsp_errors {

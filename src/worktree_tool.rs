@@ -21,6 +21,9 @@ const TITLE_TOOL: &str = "set_title";
 const PROTOTYPE_CREATE_TOOL: &str = "prototype_create";
 const PROTOTYPE_OPEN_TOOL: &str = "prototype_open";
 const QUERY_CODEBASE_TOOL: &str = "query_codebase";
+const QUERY_INDEX_SQL_TOOL: &str = "query_index_sql";
+const GET_MACHINE_IR_TOOL: &str = "get_machine_ir";
+const SLICE_BYTES_TOOL: &str = "slice_bytes";
 const AST_SLICE_TOOL: &str = "ast_slice";
 const READ_SPILL_TOOL: &str = "read_spill";
 /// Longer titles are cut here; the thread list shows far less anyway.
@@ -400,6 +403,113 @@ fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, St
     }
 }
 
+fn describe_query_index_sql() -> Value {
+    json!({
+        "name": QUERY_INDEX_SQL_TOOL,
+        "description": "Run a read-only SQL query (SELECT/WITH) over the primary project's SQLite codebase index and return compact TOON tabular rows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sql": {
+                    "type": "string",
+                    "description": "Read-only SQL SELECT or WITH query to run against the project's index.db."
+                },
+                "max_rows": {
+                    "type": "integer",
+                    "description": "Optional maximum number of rows to return (default 50, clamped to 1..=100)."
+                }
+            },
+            "required": ["sql"]
+        }
+    })
+}
+
+fn handle_query_index_sql(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
+    let Some(root) = folders.first() else {
+        return Err("No project folder is open for this thread.".to_owned());
+    };
+    let sql = args
+        .get("sql")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`sql` is required.".to_owned())?;
+    let max_rows = args
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(50);
+    crate::codebase_index::query_index_sql(root, sql, max_rows)
+}
+
+fn describe_get_machine_ir() -> Value {
+    json!({
+        "name": GET_MACHINE_IR_TOOL,
+        "description": "Export the primary project's deterministic #IR1 Machine IR map (@F files, @E import edges, @S symbols with byte_start+byte_len) after an incremental index sync.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }
+    })
+}
+
+fn handle_get_machine_ir(folders: &[PathBuf]) -> Result<String, String> {
+    let Some(root) = folders.first() else {
+        return Err("No project folder is open for this thread.".to_owned());
+    };
+    crate::codebase_index::export_machine_ir(root)
+}
+
+fn describe_slice_bytes() -> Value {
+    json!({
+        "name": SLICE_BYTES_TOOL,
+        "description": "O(1) byte-range slice of a file inside the primary project root (capped at 16 KB). Pairs with @S byte_start+byte_len entries from get_machine_ir.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Project-relative file path."
+                },
+                "byte_start": {
+                    "type": "integer",
+                    "description": "0-based byte offset to start reading from."
+                },
+                "byte_len": {
+                    "type": "integer",
+                    "description": "Number of bytes to read (capped at 16384)."
+                }
+            },
+            "required": ["path", "byte_start", "byte_len"]
+        }
+    })
+}
+
+fn handle_slice_bytes(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
+    let Some(root) = folders.first() else {
+        return Err("No project folder is open for this thread.".to_owned());
+    };
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`path` is required.".to_owned())?;
+    let byte_start = args
+        .get("byte_start")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "`byte_start` must be a non-negative integer.".to_owned())?;
+    let byte_len = args
+        .get("byte_len")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .ok_or_else(|| "`byte_len` must be a non-negative integer.".to_owned())?;
+    let out = crate::codebase_index::slice_by_bytes(root, path, byte_start, byte_len)?;
+    crate::codebase_index::record_telemetry_access(root, path, "read", None, None);
+    Ok(out)
+}
+
 const AST_SLICE_MAX_LINES: usize = 160;
 const AST_SLICE_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -642,6 +752,9 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
                 tools.push(describe());
                 tools.extend(describe_prototypes());
                 tools.push(describe_query_codebase());
+                tools.push(describe_query_index_sql());
+                tools.push(describe_get_machine_ir());
+                tools.push(describe_slice_bytes());
                 tools.push(describe_ast_slice());
             }
             tools.push(describe_read_spill());
@@ -660,6 +773,18 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
         }
         "tools/call" if message["params"]["name"] == QUERY_CODEBASE_TOOL => {
             let outcome = handle_query_codebase(&message["params"]["arguments"], folders);
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == QUERY_INDEX_SQL_TOOL => {
+            let outcome = handle_query_index_sql(&message["params"]["arguments"], folders);
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == GET_MACHINE_IR_TOOL => {
+            let outcome = handle_get_machine_ir(folders);
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == SLICE_BYTES_TOOL => {
+            let outcome = handle_slice_bytes(&message["params"]["arguments"], folders);
             tool_result(outcome)
         }
         "tools/call"
@@ -867,6 +992,9 @@ mod tests {
                 PROTOTYPE_CREATE_TOOL,
                 PROTOTYPE_OPEN_TOOL,
                 QUERY_CODEBASE_TOOL,
+                QUERY_INDEX_SQL_TOOL,
+                GET_MACHINE_IR_TOOL,
+                SLICE_BYTES_TOOL,
                 AST_SLICE_TOOL,
                 READ_SPILL_TOOL,
             ]
