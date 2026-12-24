@@ -518,6 +518,1091 @@ fn read_telemetry_boosts_at(db_path: &Path) -> HashMap<String, f64> {
     boosts
 }
 
+fn escape_toon_cell(value: &str) -> String {
+    value
+        .replace('\r', "")
+        .replace('\n', "\\n")
+        .replace(',', "\\,")
+}
+
+/// Summary counters returned by [`sync_index_db`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexSyncStats {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub total_files: usize,
+    pub total_symbols: usize,
+}
+
+#[derive(Clone, Debug)]
+struct IndexedSymbol {
+    name: String,
+    kind: &'static str,
+    start_line: usize,
+    end_line: usize,
+    signature: String,
+    body: String,
+    byte_start: usize,
+    byte_len: usize,
+}
+
+const MAX_SLICE_BYTES: usize = 16 * 1024;
+const MAX_INDEX_SYMBOL_BODY_BYTES: usize = 4 * 1024;
+
+fn ensure_index_schema(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE IF NOT EXISTS files (
+             path TEXT PRIMARY KEY,
+             sha256 TEXT NOT NULL,
+             raw_tokens INTEGER NOT NULL,
+             l0_text TEXT NOT NULL,
+             pagerank REAL NOT NULL DEFAULT 0.0
+         );
+         CREATE TABLE IF NOT EXISTS symbols (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             file_path TEXT NOT NULL,
+             name TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             start_line INTEGER NOT NULL,
+             end_line INTEGER NOT NULL,
+             signature TEXT NOT NULL,
+             body TEXT NOT NULL,
+             byte_start INTEGER NOT NULL DEFAULT 0,
+             byte_len INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
+         CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+         CREATE TABLE IF NOT EXISTS edges (
+             src TEXT NOT NULL,
+             dst TEXT NOT NULL,
+             PRIMARY KEY (src, dst)
+         );
+         CREATE TABLE IF NOT EXISTS access_log (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             file_path TEXT NOT NULL,
+             symbol_name TEXT,
+             action TEXT NOT NULL,
+             query TEXT,
+             ts REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_access_log_file ON access_log(file_path);",
+    )?;
+
+    // Upgrade older index.db files created before byte_start/byte_len existed.
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(symbols)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows.flatten() {
+            existing_cols.insert(col);
+        }
+    }
+    if !existing_cols.contains("byte_start") {
+        conn.execute(
+            "ALTER TABLE symbols ADD COLUMN byte_start INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("byte_len") {
+        conn.execute(
+            "ALTER TABLE symbols ADD COLUMN byte_len INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn classify_symbol_kind(trimmed: &str) -> (&'static str, Option<String>) {
+    let mut rest = trimmed;
+    loop {
+        if let Some(after) = strip_pub_prefix(rest) {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = strip_word(rest, "export") {
+            rest = strip_word(after, "default").unwrap_or(after);
+            continue;
+        }
+        if let Some(after) = strip_word(rest, "extern") {
+            rest = after
+                .strip_prefix("\"C\"")
+                .map(str::trim_start)
+                .unwrap_or(after);
+            continue;
+        }
+        let mut stripped = false;
+        for kw in [
+            "declare", "public", "private", "protected", "internal", "open", "fileprivate",
+            "async", "unsafe", "static", "final", "abstract", "override", "suspend", "mutating",
+            "nonmutating",
+        ] {
+            if let Some(after) = strip_word(rest, kw) {
+                rest = after;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    for (kw, kind) in [
+        ("fn", "function"),
+        ("func", "function"),
+        ("function", "function"),
+        ("def", "function"),
+        ("class", "class"),
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("trait", "trait"),
+        ("interface", "interface"),
+        ("impl", "impl"),
+        ("type", "type"),
+        ("protocol", "protocol"),
+    ] {
+        if let Some(after) = strip_word(rest, kw) {
+            let name = if kw == "impl" {
+                after
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
+                    .find(|tok| !tok.is_empty() && !matches!(*tok, "for" | "where"))
+                    .map(str::to_string)
+            } else {
+                extract_ident(after).map(str::to_string)
+            };
+            return (kind, name);
+        }
+    }
+    ("type", None)
+}
+
+fn find_symbol_end_line(lines: &[&str], start_idx: usize, is_python: bool) -> usize {
+    if is_python {
+        let base_indent = lines[start_idx]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let mut last_non_empty = start_idx;
+        for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            if indent <= base_indent {
+                break;
+            }
+            last_non_empty = idx;
+        }
+        return last_non_empty;
+    }
+
+    let mut brace_depth = 0i32;
+    let mut saw_brace = false;
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
+        let trimmed = line.trim();
+        if is_comment_line(trimmed) {
+            continue;
+        }
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                saw_brace = true;
+            } else if ch == '}' {
+                brace_depth -= 1;
+                if saw_brace && brace_depth <= 0 {
+                    return idx;
+                }
+            }
+        }
+        if !saw_brace && trimmed.ends_with(';') {
+            return idx;
+        }
+    }
+    start_idx
+}
+
+fn extract_symbols_for_index(rel_path: &str, code: &str) -> Vec<IndexedSymbol> {
+    let is_python = rel_path.ends_with(".py");
+    let lines: Vec<&str> = code.split('\n').collect();
+    let mut line_starts: Vec<usize> = Vec::with_capacity(lines.len() + 1);
+    let mut offset = 0usize;
+    for line in &lines {
+        line_starts.push(offset);
+        offset += line.len() + 1;
+    }
+    line_starts.push(code.len());
+
+    let mut out = Vec::new();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || is_comment_line(trimmed) || is_import_line(trimmed) {
+            continue;
+        }
+        let Some(signature) = parse_decl(trimmed) else {
+            continue;
+        };
+        let (kind, Some(name)) = classify_symbol_kind(trimmed) else {
+            continue;
+        };
+        let end_idx = find_symbol_end_line(&lines, idx, is_python).min(lines.len().saturating_sub(1));
+        let byte_start = line_starts[idx];
+        let raw_end = if end_idx + 1 < line_starts.len() {
+            line_starts[end_idx + 1].min(code.len())
+        } else {
+            code.len()
+        };
+        let byte_len = raw_end.saturating_sub(byte_start);
+        let full_slice = &code[byte_start..byte_start + byte_len];
+        let body = truncate_utf8(full_slice, MAX_INDEX_SYMBOL_BODY_BYTES).to_string();
+
+        out.push(IndexedSymbol {
+            name,
+            kind,
+            start_line: idx + 1,
+            end_line: end_idx + 1,
+            signature,
+            body,
+            byte_start,
+            byte_len,
+        });
+    }
+    out
+}
+
+fn extract_import_edges(
+    rel_path: &str,
+    code: &str,
+    known_paths: &HashSet<String>,
+    stem_index: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut dsts = HashSet::new();
+    let parent_dir = Path::new(rel_path).parent().unwrap_or_else(|| Path::new(""));
+
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if !is_import_line(trimmed) {
+            continue;
+        }
+        // Rust: `use crate::foo::bar;` / `use super::baz;`
+        if let Some(rest) = trimmed.strip_prefix("use ") {
+            let clean = rest
+                .trim_start_matches("crate::")
+                .trim_start_matches("super::")
+                .trim_start_matches("self::");
+            if let Some(seg) = clean.split("::").next() {
+                let stem = seg.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                if let Some(matches) = stem_index.get(stem) {
+                    for m in matches {
+                        if m != rel_path {
+                            dsts.insert(m.clone());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // JS/TS/Python relative imports: `'./foo'`, `"../bar"`, `from .baz import`
+        for quote in ['\'', '"'] {
+            if let Some(start) = trimmed.find(quote)
+                && let Some(end_rel) = trimmed[start + 1..].find(quote)
+            {
+                let spec = &trimmed[start + 1..start + 1 + end_rel];
+                if spec.starts_with('.') {
+                    let base = parent_dir.join(spec);
+                    let candidates = [
+                        base.to_string_lossy().replace('\\', "/"),
+                        format!("{}.ts", base.to_string_lossy().replace('\\', "/")),
+                        format!("{}.tsx", base.to_string_lossy().replace('\\', "/")),
+                        format!("{}.js", base.to_string_lossy().replace('\\', "/")),
+                        format!("{}.py", base.to_string_lossy().replace('\\', "/")),
+                        format!("{}/index.ts", base.to_string_lossy().replace('\\', "/")),
+                    ];
+                    for cand in candidates {
+                        let norm = normalize_rel_path(&cand);
+                        if known_paths.contains(&norm) && norm != rel_path {
+                            dsts.insert(norm);
+                        }
+                    }
+                } else if let Some(stem) = spec.rsplit('/').next()
+                    && let Some(matches) = stem_index.get(stem)
+                {
+                    for m in matches {
+                        if m != rel_path {
+                            dsts.insert(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<String> = dsts.into_iter().collect();
+    out.sort();
+    out
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn recompute_pagerank(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    let mut files = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT path FROM files ORDER BY path")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for r in rows.flatten() {
+            files.push(r);
+        }
+    }
+    let n = files.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let index: HashMap<String, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.clone(), i))
+        .collect();
+    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    {
+        let mut stmt = conn.prepare("SELECT src, dst FROM edges")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for (src, dst) in rows.flatten() {
+            if let (Some(&s), Some(&d)) = (index.get(&src), index.get(&dst)) {
+                out_edges[s].push(d);
+            }
+        }
+    }
+
+    let damping = 0.85_f64;
+    let base = (1.0 - damping) / (n as f64);
+    let mut rank = vec![1.0 / (n as f64); n];
+    let mut next = vec![base; n];
+    for _ in 0..20 {
+        next.fill(base);
+        let mut dangling = 0.0;
+        for (s, outs) in out_edges.iter().enumerate() {
+            if outs.is_empty() {
+                dangling += rank[s];
+            } else {
+                let share = damping * rank[s] / (outs.len() as f64);
+                for &d in outs {
+                    next[d] += share;
+                }
+            }
+        }
+        let dangling_share = damping * dangling / (n as f64);
+        for val in &mut next {
+            *val += dangling_share;
+        }
+        std::mem::swap(&mut rank, &mut next);
+    }
+
+    let mut stmt = conn.prepare("UPDATE files SET pagerank = ?1 WHERE path = ?2")?;
+    for (i, path) in files.iter().enumerate() {
+        stmt.execute(rusqlite::params![rank[i], path])?;
+    }
+    Ok(())
+}
+
+/// Incrementally synchronize `index.db` for `root` with schema parity matching
+/// `codebase-indexer/scripts/symbol_index.py`.
+///
+/// Unchanged files (matching SHA-256) are skipped. PageRank is recomputed only
+/// when files are added, updated, or removed.
+pub fn sync_index_db(root: &Path) -> Result<IndexSyncStats, String> {
+    let db_path = resolve_index_db(root);
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create index db dir {}: {e}", parent.display()))?;
+    }
+
+    let mut conn = rusqlite::Connection::open(&db_path)
+        .map_err(|e| format!("Failed to open index db {}: {e}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    ensure_index_schema(&conn).map_err(|e| format!("Failed to ensure index schema: {e}"))?;
+
+    let mut existing: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT path, sha256 FROM files")
+            .map_err(|e| format!("Failed to read existing files: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query existing files: {e}"))?;
+        for (path, sha) in rows.flatten() {
+            existing.insert(path, sha);
+        }
+    }
+
+    let walked = walk_source_files(root);
+    let mut known_paths = HashSet::with_capacity(walked.len());
+    let mut stem_index: HashMap<String, Vec<String>> = HashMap::new();
+    for wf in &walked {
+        known_paths.insert(wf.rel_path.clone());
+        if let Some(stem) = Path::new(&wf.rel_path).file_stem().and_then(|s| s.to_str()) {
+            stem_index
+                .entry(stem.to_string())
+                .or_default()
+                .push(wf.rel_path.clone());
+        }
+    }
+
+    let mut stats = IndexSyncStats::default();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to begin index transaction: {e}"))?;
+
+    let mut changed_files: Vec<(String, String)> = Vec::new();
+    for wf in &walked {
+        let Ok(bytes) = fs::read(&wf.abs_path) else {
+            continue;
+        };
+        if bytes.len() as u64 > MAX_SOURCE_FILE_BYTES || bytes.contains(&0) {
+            continue;
+        }
+        let Ok(code) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let sha = sha256_hex(&bytes);
+        if let Some(prev_sha) = existing.remove(&wf.rel_path) {
+            if prev_sha == sha {
+                stats.unchanged += 1;
+                continue;
+            }
+            stats.updated += 1;
+        } else {
+            stats.added += 1;
+        }
+
+        let raw_tokens = estimate_tokens(code);
+        let l0_text = extract_l0(&wf.rel_path, code);
+        let symbols = extract_symbols_for_index(&wf.rel_path, code);
+
+        tx.execute(
+            "INSERT INTO files(path, sha256, raw_tokens, l0_text, pagerank)
+             VALUES (?1, ?2, ?3, ?4, 0.0)
+             ON CONFLICT(path) DO UPDATE SET
+                 sha256 = excluded.sha256,
+                 raw_tokens = excluded.raw_tokens,
+                 l0_text = excluded.l0_text",
+            rusqlite::params![wf.rel_path, sha, raw_tokens as i64, l0_text],
+        )
+        .map_err(|e| format!("Failed to upsert file {}: {e}", wf.rel_path))?;
+
+        tx.execute("DELETE FROM symbols WHERE file_path = ?1", [&wf.rel_path])
+            .map_err(|e| format!("Failed to clear symbols for {}: {e}", wf.rel_path))?;
+        {
+            let mut sym_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO symbols(file_path, name, kind, start_line, end_line, signature, body, byte_start, byte_len)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(|e| format!("Failed to prepare symbol insert: {e}"))?;
+            for sym in symbols {
+                sym_stmt
+                    .execute(rusqlite::params![
+                        wf.rel_path,
+                        sym.name,
+                        sym.kind,
+                        sym.start_line as i64,
+                        sym.end_line as i64,
+                        sym.signature,
+                        sym.body,
+                        sym.byte_start as i64,
+                        sym.byte_len as i64,
+                    ])
+                    .map_err(|e| format!("Failed to insert symbol {}: {e}", sym.name))?;
+            }
+        }
+
+        changed_files.push((wf.rel_path.clone(), code.to_string()));
+    }
+
+    // Recompute outgoing edges for changed files.
+    for (rel_path, code) in &changed_files {
+        tx.execute("DELETE FROM edges WHERE src = ?1", [rel_path])
+            .map_err(|e| format!("Failed to clear edges for {rel_path}: {e}"))?;
+        let dsts = extract_import_edges(rel_path, code, &known_paths, &stem_index);
+        let mut edge_stmt = tx
+            .prepare_cached("INSERT OR IGNORE INTO edges(src, dst) VALUES (?1, ?2)")
+            .map_err(|e| format!("Failed to prepare edge insert: {e}"))?;
+        for dst in dsts {
+            edge_stmt
+                .execute(rusqlite::params![rel_path, dst])
+                .map_err(|e| format!("Failed to insert edge {rel_path}->{dst}: {e}"))?;
+        }
+    }
+
+    // Remove deleted files and their symbols/edges.
+    for stale_path in existing.into_keys() {
+        tx.execute("DELETE FROM files WHERE path = ?1", [&stale_path])
+            .map_err(|e| format!("Failed to delete file {stale_path}: {e}"))?;
+        tx.execute("DELETE FROM symbols WHERE file_path = ?1", [&stale_path])
+            .map_err(|e| format!("Failed to delete symbols for {stale_path}: {e}"))?;
+        tx.execute(
+            "DELETE FROM edges WHERE src = ?1 OR dst = ?1",
+            [&stale_path],
+        )
+        .map_err(|e| format!("Failed to delete edges for {stale_path}: {e}"))?;
+        stats.removed += 1;
+    }
+
+    if stats.added > 0 || stats.updated > 0 || stats.removed > 0 {
+        recompute_pagerank(&tx).map_err(|e| format!("Failed to recompute pagerank: {e}"))?;
+    }
+
+    stats.total_files = tx
+        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize;
+    stats.total_symbols = tx
+        .query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize;
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit index sync: {e}"))?;
+    Ok(stats)
+}
+
+fn index_db_has_files(db_path: &Path) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+        .unwrap_or(-1);
+    count > 0
+}
+
+/// Export deterministic `#IR1` Machine IR for `root`, matching
+/// `codebase-indexer/scripts/machine_codec.py`.
+pub fn export_machine_ir(root: &Path) -> Result<String, String> {
+    sync_index_db(root)?;
+    let db_path = resolve_index_db(root);
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("Failed to open index db {}: {e}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+
+    let mut out = String::from("#IR1\n@F\n");
+    let mut path_to_id: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT path, raw_tokens, pagerank FROM files ORDER BY path ASC")
+            .map_err(|e| format!("Failed to query files: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to read files: {e}"))?;
+        for (i, row) in rows.flatten().enumerate() {
+            let id = i + 1;
+            path_to_id.insert(row.0.clone(), id);
+            out.push_str(&format!("{id}={}|{}|{:.4}\n", row.0, row.1, row.2));
+        }
+    }
+
+    out.push_str("@E\n");
+    let mut edge_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT src, dst FROM edges ORDER BY src ASC, dst ASC")
+            .map_err(|e| format!("Failed to query edges: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to read edges: {e}"))?;
+        for (src, dst) in rows.flatten() {
+            if let (Some(&s), Some(&d)) = (path_to_id.get(&src), path_to_id.get(&dst)) {
+                edge_map.entry(s).or_default().push(d);
+            }
+        }
+    }
+    for (src_id, mut dsts) in edge_map {
+        dsts.sort_unstable();
+        dsts.dedup();
+        let joined: Vec<String> = dsts.into_iter().map(|d| d.to_string()).collect();
+        out.push_str(&format!("{src_id}>{}\n", joined.join(",")));
+    }
+
+    out.push_str("@S\n");
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_path, kind, name, byte_start, byte_len FROM symbols ORDER BY file_path ASC, byte_start ASC, id ASC",
+            )
+            .map_err(|e| format!("Failed to query symbols: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to read symbols: {e}"))?;
+        for (file_path, kind, name, byte_start, byte_len) in rows.flatten() {
+            let Some(&fid) = path_to_id.get(&file_path) else {
+                continue;
+            };
+            let code = match kind.as_str() {
+                "function" | "fn" | "method" | "def" | "func" => 'F',
+                "class" | "struct" | "enum" | "trait" | "impl" | "interface" | "protocol" => 'C',
+                _ => 'T',
+            };
+            out.push_str(&format!("{fid}:{code}:{name}@{byte_start}+{byte_len}\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// O(1) byte-range file slice inside `root` with canonical path-traversal check
+/// and a 16 KB output cap.
+pub fn slice_by_bytes(
+    root: &Path,
+    rel_path: &str,
+    byte_start: u64,
+    byte_len: usize,
+) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let rel = rel_path.trim();
+    if rel.is_empty() {
+        return Err("`path` must not be empty.".to_owned());
+    }
+    let rel_p = Path::new(rel);
+    if rel_p.is_absolute()
+        || rel_p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Path traversal outside project root is not allowed.".to_owned());
+    }
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve project root: {e}"))?;
+    let canon_target = canon_root
+        .join(rel_p)
+        .canonicalize()
+        .map_err(|e| format!("File not found or unreadable ({rel}): {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("Path resolves outside project root.".to_owned());
+    }
+
+    let capped_len = byte_len.min(MAX_SLICE_BYTES);
+    let mut file = fs::File::open(&canon_target)
+        .map_err(|e| format!("Failed to open {rel}: {e}"))?;
+    file.seek(SeekFrom::Start(byte_start))
+        .map_err(|e| format!("Failed to seek {rel} to byte {byte_start}: {e}"))?;
+    let mut buf = Vec::with_capacity(capped_len);
+    file.take(capped_len as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read {rel}: {e}"))?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn normalize_log_signature(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push('#');
+            continue;
+        }
+        if b.is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'-') {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= 7 {
+                out.push_str("<hex>");
+            } else {
+                out.push_str(&line[start..i]);
+            }
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_preserved_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("panic")
+        || lower.contains("assert")
+        || lower.contains("warning")
+        || lower.contains("failed")
+        || lower.contains("exception")
+        || lower.contains("traceback")
+    {
+        return true;
+    }
+    // Preserve `file:line` pointers (e.g. `src/main.rs:42` or `foo.ts:10:3`).
+    let bytes = line.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i] == b':' && bytes[i + 1].is_ascii_digit() && bytes[i - 1] != b' ' {
+            let prefix_end = i;
+            let prefix_start = bytes[..prefix_end]
+                .iter()
+                .rposition(|b| b.is_ascii_whitespace() || *b == b'(')
+                .map_or(0, |p| p + 1);
+            let token = &line[prefix_start..prefix_end];
+            if token.contains('.') && !token.starts_with("http") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Distill noisy command/build/test logs by stripping ANSI escapes and `\r`
+/// overwrites, folding consecutive structurally-identical lines, and always
+/// preserving error/panic/assert/warning lines and `file:line` pointers verbatim.
+pub fn distill_log_output(text: &str, max_lines: usize) -> String {
+    if text.is_empty() || max_lines == 0 {
+        return String::new();
+    }
+    let mut folded: Vec<(String, bool)> = Vec::new();
+    let mut last_sig: Option<String> = None;
+    let mut run_sample: String = String::new();
+    let mut run_count: usize = 0;
+
+    let flush_run = |out: &mut Vec<(String, bool)>, sample: &mut String, count: &mut usize| {
+        if *count == 0 {
+            return;
+        }
+        if *count == 1 {
+            out.push((std::mem::take(sample), false));
+        } else {
+            let line = format!("{} [... repeated {}x]", sample.trim_end(), *count);
+            sample.clear();
+            out.push((line, false));
+        }
+        *count = 0;
+    };
+
+    for raw_line in text.split('\n') {
+        let overwritten = raw_line.rsplit('\r').next().unwrap_or(raw_line);
+        let cleaned = strip_ansi_codes(overwritten);
+        let trimmed = cleaned.trim_end();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        if is_preserved_log_line(trimmed) {
+            flush_run(&mut folded, &mut run_sample, &mut run_count);
+            last_sig = None;
+            folded.push((trimmed.to_string(), true));
+            continue;
+        }
+        let sig = normalize_log_signature(trimmed);
+        if last_sig.as_deref() == Some(sig.as_str()) {
+            run_count += 1;
+        } else {
+            flush_run(&mut folded, &mut run_sample, &mut run_count);
+            last_sig = Some(sig);
+            run_sample = trimmed.to_string();
+            run_count = 1;
+        }
+    }
+    flush_run(&mut folded, &mut run_sample, &mut run_count);
+
+    if folded.len() <= max_lines {
+        return folded
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // Prioritize preserved error lines when over `max_lines`.
+    let mut kept_indices = HashSet::new();
+    for (idx, (_, important)) in folded.iter().enumerate() {
+        if *important && kept_indices.len() < max_lines {
+            kept_indices.insert(idx);
+        }
+    }
+    let head = (max_lines / 4).min(folded.len());
+    for idx in 0..head {
+        if kept_indices.len() >= max_lines {
+            break;
+        }
+        kept_indices.insert(idx);
+    }
+    for idx in (0..folded.len()).rev() {
+        if kept_indices.len() >= max_lines {
+            break;
+        }
+        kept_indices.insert(idx);
+    }
+
+    let mut result = Vec::with_capacity(kept_indices.len());
+    let mut skipped = 0usize;
+    for (idx, (line, _)) in folded.into_iter().enumerate() {
+        if kept_indices.contains(&idx) {
+            if skipped > 0 {
+                result.push(format!("... ({skipped} lines omitted) ..."));
+                skipped = 0;
+            }
+            result.push(line);
+        } else {
+            skipped += 1;
+        }
+    }
+    if skipped > 0 {
+        result.push(format!("... ({skipped} lines omitted) ..."));
+    }
+    result.join("\n")
+}
+
+/// Lightweight LongCodeZip-style (`L2P`) code pruner: keeps signatures, imports,
+/// control-flow lines, and query hits while collapsing low-signal interior runs
+/// into `// ... pruned L<start>-L<end> ...`.
+pub fn prune_code_for_query(code: &str, query: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || code.is_empty() {
+        return String::new();
+    }
+    if estimate_tokens(code) <= max_tokens {
+        return code.to_string();
+    }
+    let terms = tokenize_query(query);
+    let lines: Vec<&str> = code.lines().collect();
+    let mut keep = vec![false; lines.len()];
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_hit = !terms.is_empty() && terms.iter().any(|t| lower.contains(t));
+        let is_ctrl = lower.starts_with("if ")
+            || lower.starts_with("else")
+            || lower.starts_with("match ")
+            || lower.starts_with("return")
+            || lower.starts_with("for ")
+            || lower.starts_with("while ")
+            || lower.starts_with("loop")
+            || lower.starts_with("try")
+            || lower.starts_with("catch")
+            || lower.starts_with("throw");
+        if is_import_line(trimmed) || parse_decl(trimmed).is_some() || is_ctrl || is_hit {
+            keep[idx] = true;
+            if is_hit {
+                if idx > 0 {
+                    keep[idx - 1] = true;
+                }
+                if idx + 1 < lines.len() {
+                    keep[idx + 1] = true;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        if keep[idx] {
+            out.push(lines[idx].to_string());
+            idx += 1;
+        } else {
+            let start = idx;
+            while idx < lines.len() && !keep[idx] {
+                idx += 1;
+            }
+            if idx - start == 1 && lines[start].trim().is_empty() {
+                out.push(String::new());
+            } else {
+                out.push(format!("// ... pruned L{}-L{} ...", start + 1, idx));
+            }
+        }
+    }
+    let pruned = out.join("\n");
+    if estimate_tokens(&pruned) <= max_tokens {
+        pruned
+    } else {
+        // Hard-clip lines if even pruned output exceeds `max_tokens`.
+        let mut clipped = String::new();
+        for line in out {
+            let next_len = clipped.len() + line.len() + 1;
+            if next_len > max_tokens * 4 {
+                break;
+            }
+            if !clipped.is_empty() {
+                clipped.push('\n');
+            }
+            clipped.push_str(&line);
+        }
+        clipped
+    }
+}
+
+/// Execute a read-only SQL (`SELECT` / `WITH`) query against the project's SQLite `index.db`
+/// and return results formatted in compact TOON tabular syntax.
+pub fn query_index_sql(root: &Path, sql: &str, max_rows: usize) -> Result<String, String> {
+    const FORBIDDEN_SQL_KEYWORDS: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "ATTACH", "DETACH", "PRAGMA", "VACUUM",
+        "REPLACE", "CREATE",
+    ];
+
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err("SQL query must not be empty.".to_owned());
+    }
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if body.is_empty() {
+        return Err("SQL query must not be empty.".to_owned());
+    }
+    if body.contains(';') {
+        return Err("Multi-statement SQL queries are not allowed.".to_owned());
+    }
+
+    let tokens: Vec<String> = body
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_uppercase())
+        .collect();
+    if !body.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !matches!(tokens.first().map(String::as_str), Some("SELECT" | "WITH"))
+    {
+        return Err("Only read-only SELECT or WITH queries are allowed.".to_owned());
+    }
+    for tok in &tokens {
+        if FORBIDDEN_SQL_KEYWORDS.contains(&tok.as_str()) {
+            return Err(format!(
+                "Disallowed SQL keyword `{tok}`: only read-only SELECT/WITH queries are allowed."
+            ));
+        }
+    }
+
+    let db_path = resolve_index_db(root);
+    if !index_db_has_files(&db_path) {
+        let _ = sync_index_db(root);
+    }
+    if !db_path.is_file() {
+        return Err(format!(
+            "Index database not found at {}. Build the codebase index first.",
+            db_path.display()
+        ));
+    }
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("Failed to open index database at {}: {e}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(|e| format!("Failed to enable query_only mode: {e}"))?;
+
+    let limit = if max_rows == 0 {
+        50
+    } else {
+        max_rows.clamp(1, 100)
+    };
+    let mut stmt = conn
+        .prepare(body)
+        .map_err(|e| format!("SQL prepare error: {e}"))?;
+    let col_count = stmt.column_count();
+    let col_names: Vec<String> = (0..col_count)
+        .map(|i| stmt.column_name(i).unwrap_or("?").to_owned())
+        .collect();
+
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("SQL execution error: {e}"))?;
+    let mut collected: Vec<Vec<String>> = Vec::new();
+    let mut truncated = false;
+    while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
+        if collected.len() == limit {
+            truncated = true;
+            break;
+        }
+        let mut cells = Vec::with_capacity(col_count);
+        for i in 0..col_count {
+            let cell = match row.get_ref(i).map_err(|e| format!("SQL column error: {e}"))? {
+                rusqlite::types::ValueRef::Null => "null".to_owned(),
+                rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    escape_toon_cell(&String::from_utf8_lossy(bytes))
+                }
+                rusqlite::types::ValueRef::Blob(bytes) => format!("<blob {}B>", bytes.len()),
+            };
+            cells.push(cell);
+        }
+        collected.push(cells);
+    }
+
+    let mut out = format!("rows[{}]{{{}}}:", collected.len(), col_names.join(","));
+    if truncated {
+        out.push_str(" truncated=true");
+    }
+    for row in &collected {
+        out.push('\n');
+        out.push_str(&row.join(","));
+    }
+    Ok(out)
+}
+
 /// Zero-token source scan metrics for a project root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectStats {
@@ -1657,6 +2742,10 @@ pub fn warm_l0_index(root: &Path) -> usize {
             indexed += 1;
         }
     }
+    let root_bg = root.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = sync_index_db(&root_bg);
+    });
     indexed
 }
 
@@ -2064,6 +3153,26 @@ pub fn pack_context_with_lens(
         if estimate_tokens(&candidate_out) <= token_budget {
             entries[idx].layer = "L1";
             entries[idx].text = l1;
+        } else {
+            let pruned = prune_code_for_query(&entries[idx].code, query, token_budget / entries.len().max(1));
+            if !pruned.is_empty() {
+                let pruned_views: Vec<(&'static str, &str, &str)> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        if i == idx {
+                            ("L2P", e.rel_path.as_str(), pruned.as_str())
+                        } else {
+                            (e.layer, e.rel_path.as_str(), e.text.as_str())
+                        }
+                    })
+                    .collect();
+                let pruned_out = render_packed_entries(&pruned_views);
+                if estimate_tokens(&pruned_out) <= token_budget {
+                    entries[idx].layer = "L2P";
+                    entries[idx].text = pruned;
+                }
+            }
         }
     }
 
@@ -4356,5 +5465,159 @@ pub fn bar<'a, 'b>(
             .position(|p| p == "tests/integration_flow.rs")
             .unwrap();
         assert!(exact_pos < loose_pos);
+    }
+
+    #[test]
+    fn query_index_sql_returns_toon_and_rejects_unsafe_queries() {
+        let dir = TempDir::new("query-index-sql");
+        let idx_dir = dir.path().join(".codebase-indexer");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let db_path = idx_dir.join("index.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE symbols (name TEXT, kind TEXT, line INTEGER, note TEXT);
+             INSERT INTO symbols VALUES ('parse', 'fn', 12, 'a,b');
+             INSERT INTO symbols VALUES ('Token', 'struct', 30, NULL);
+             INSERT INTO symbols VALUES ('render', 'fn', 44, 'line1\nline2');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let toon = query_index_sql(
+            dir.path(),
+            "SELECT name, kind, line, note FROM symbols ORDER BY line ASC;",
+            2,
+        )
+        .expect("valid SELECT should succeed");
+        assert_eq!(
+            toon,
+            "rows[2]{name,kind,line,note}: truncated=true\nparse,fn,12,a\\,b\nToken,struct,30,null"
+        );
+
+        let with_cte = query_index_sql(
+            dir.path(),
+            "WITH fns AS (SELECT name, note FROM symbols WHERE kind = 'fn') SELECT name, note FROM fns ORDER BY name",
+            0,
+        )
+        .expect("valid WITH query should succeed");
+        assert_eq!(
+            with_cte,
+            "rows[2]{name,note}:\nparse,a\\,b\nrender,line1\\nline2"
+        );
+
+        assert!(query_index_sql(dir.path(), "", 10).is_err());
+        assert!(query_index_sql(dir.path(), "DROP TABLE symbols", 10).is_err());
+        assert!(query_index_sql(dir.path(), "DELETE FROM symbols", 10).is_err());
+        assert!(
+            query_index_sql(dir.path(), "SELECT * FROM symbols; DROP TABLE symbols", 10).is_err()
+        );
+        assert!(query_index_sql(dir.path(), "SELECT 1; SELECT 2", 10).is_err());
+        assert!(query_index_sql(dir.path(), "PRAGMA table_info(symbols)", 10).is_err());
+    }
+
+    #[test]
+    fn sync_index_db_incremental_skip_byte_offsets_and_lazy_query() {
+        let dir = TempDir::new("sync-index-db");
+        fs::create_dir_all(dir.path().join(".codebase-indexer")).unwrap();
+        let src = concat!(
+            "use crate::util;\n\n",
+            "pub fn alpha(x: i32) -> i32 {\n",
+            "    x + 1\n",
+            "}\n\n",
+            "pub struct Beta {\n",
+            "    pub v: i32,\n",
+            "}\n"
+        );
+        dir.write("src/lib.rs", src);
+        dir.write("src/util.rs", "pub fn helper() -> i32 { 7 }\n");
+
+        // Lazy query_index_sql initializes a fresh repo automatically.
+        let lazy = query_index_sql(
+            dir.path(),
+            "SELECT name, byte_start, byte_len FROM symbols WHERE file_path = 'src/lib.rs' ORDER BY byte_start ASC",
+            10,
+        )
+        .expect("lazy query on fresh repo should succeed");
+        assert!(lazy.contains("alpha"));
+        assert!(lazy.contains("Beta"));
+
+        // Second sync skips unchanged files via SHA-256.
+        let second = sync_index_db(dir.path()).expect("second sync should succeed");
+        assert_eq!(second.added, 0);
+        assert_eq!(second.updated, 0);
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.unchanged, 2);
+
+        // Verify byte_start/byte_len slice the exact symbol body.
+        let db = resolve_index_db(dir.path());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (byte_start, byte_len): (i64, i64) = conn
+            .query_row(
+                "SELECT byte_start, byte_len FROM symbols WHERE name = 'alpha'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let sliced = slice_by_bytes(dir.path(), "src/lib.rs", byte_start as u64, byte_len as usize)
+            .expect("slice should succeed");
+        assert!(sliced.starts_with("pub fn alpha(x: i32) -> i32 {"));
+        assert!(sliced.contains("x + 1"));
+    }
+
+    #[test]
+    fn export_machine_ir_round_trips_and_slice_rejects_traversal() {
+        let dir = TempDir::new("machine-ir");
+        fs::create_dir_all(dir.path().join(".codebase-indexer")).unwrap();
+        dir.write("src/a.rs", "use crate::b;\npub fn entry() { b::work(); }\n");
+        dir.write("src/b.rs", "pub fn work() -> usize { 42 }\n");
+
+        let ir = export_machine_ir(dir.path()).expect("export_machine_ir should succeed");
+        assert!(ir.starts_with("#IR1\n@F\n"));
+        assert!(ir.contains("1=src/a.rs|"));
+        assert!(ir.contains("2=src/b.rs|"));
+        assert!(ir.contains("\n@E\n1>2\n"));
+        assert!(ir.contains(":F:entry@"));
+        assert!(ir.contains(":F:work@"));
+
+        // Find `work@start+len` and round-trip through slice_by_bytes.
+        let work_line = ir
+            .lines()
+            .find(|l| l.contains(":F:work@"))
+            .expect("work symbol present in IR");
+        let loc = work_line.split('@').nth(1).unwrap();
+        let (s, l) = loc.split_once('+').unwrap();
+        let sliced = slice_by_bytes(
+            dir.path(),
+            "src/b.rs",
+            s.parse::<u64>().unwrap(),
+            l.parse::<usize>().unwrap(),
+        )
+        .unwrap();
+        assert!(sliced.contains("pub fn work() -> usize { 42 }"));
+
+        // Path traversal must be rejected.
+        assert!(slice_by_bytes(dir.path(), "../secret.txt", 0, 64).is_err());
+        assert!(slice_by_bytes(dir.path(), "/etc/passwd", 0, 64).is_err());
+    }
+
+    #[test]
+    fn distill_log_output_folds_noise_and_preserves_errors() {
+        let noisy = "\
+\x1b[32mCompiling foo v0.1.0\x1b[0m
+\rprogress 10%\rprogress 20%
+progress 30%
+progress 40%
+error[E0308]: mismatched types
+  --> src/lib.rs:12:5
+Checking bar v0.2.0
+Checking baz v0.3.0
+warning: unused variable x
+";
+        let distilled = distill_log_output(noisy, 20);
+        assert!(!distilled.contains("\x1b["));
+        assert!(distilled.contains("[... repeated 3x]"));
+        assert!(distilled.contains("error[E0308]: mismatched types"));
+        assert!(distilled.contains("src/lib.rs:12:5"));
+        assert!(distilled.contains("warning: unused variable x"));
     }
 }
