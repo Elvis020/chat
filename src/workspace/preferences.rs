@@ -219,6 +219,8 @@ impl Workspace {
         self.refresh_agent_auth();
         self.refresh_ztk_status();
         self.refresh_revisit_status();
+        self.refresh_build_caches(cx);
+        self.build_cache_armed = [false; 3];
         self.prefs_search.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -1384,6 +1386,106 @@ impl Workspace {
     pub(super) fn refresh_revisit_status(&mut self) {
         self.revisit_status =
             crate::revisit::detect(None, self.settings.revisit_ui_script.as_deref());
+    }
+
+    pub(super) fn refresh_build_caches(&mut self, cx: &mut Context<Self>) {
+        self.build_cache_error = None;
+        for profile in crate::build_cache::BuildProfile::ALL {
+            let idx = profile.index();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { crate::build_cache::measure(profile) })
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    match result {
+                        Ok(size) => s.build_cache_sizes[idx] = size,
+                        Err(err) => s.build_cache_error = Some(err.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn clear_build_cache_click(
+        &mut self,
+        profile: crate::build_cache::BuildProfile,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = profile.index();
+        if self.build_cache_busy[idx] {
+            return;
+        }
+        if !self.build_cache_armed[idx] {
+            self.build_cache_armed = [false; 3];
+            self.build_cache_armed[idx] = true;
+            self.build_cache_error = None;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.build_cache_armed[idx] && !s.build_cache_busy[idx] {
+                        s.build_cache_armed[idx] = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.build_cache_armed[idx] = false;
+        self.build_cache_busy[idx] = true;
+        self.build_cache_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::build_cache::clear(profile) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.build_cache_busy[idx] = false;
+                match result {
+                    Ok(size) => s.build_cache_sizes[idx] = size,
+                    Err(err) => {
+                        s.build_cache_error = Some(err.to_string());
+                        s.refresh_build_caches(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn build_cache_control(
+        &self,
+        profile: crate::build_cache::BuildProfile,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let idx = profile.index();
+        let bytes = self.build_cache_sizes[idx].unwrap_or(0);
+        let busy = self.build_cache_busy[idx];
+        let armed = self.build_cache_armed[idx];
+        let label = if busy {
+            "Clearing…"
+        } else if armed {
+            "Confirm clear"
+        } else {
+            "Clear cache"
+        };
+        let mut btn = Button::new(SharedString::from(format!("clear-build-cache-{}", profile.dir_name())))
+            .label(label)
+            .small()
+            .disabled(busy || bytes == 0)
+            .on_click(cx.listener(move |s, _, _, cx| s.clear_build_cache_click(profile, cx)));
+        btn = if armed { btn.danger() } else { btn.outline() };
+        btn.into_any_element()
     }
 
     pub(super) fn set_revisit_ui(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -3261,7 +3363,47 @@ impl Workspace {
                 "Tiny memory games that arrive in the status bar's mail icon now and then while agents work, such as remembering a PIN until a few turns later.",
                 self.missions_switch(cx).into_any_element(),
             ),
+            row(
+                Chat,
+                "Build Cache",
+                "Debug build cache",
+                &self.build_cache_description(crate::build_cache::BuildProfile::Debug),
+                self.build_cache_control(crate::build_cache::BuildProfile::Debug, cx),
+            ),
+            row(
+                Chat,
+                "Build Cache",
+                "Local build cache",
+                &self.build_cache_description(crate::build_cache::BuildProfile::Local),
+                self.build_cache_control(crate::build_cache::BuildProfile::Local, cx),
+            ),
+            row(
+                Chat,
+                "Build Cache",
+                "Release build cache",
+                &self.build_cache_description(crate::build_cache::BuildProfile::Release),
+                self.build_cache_control(crate::build_cache::BuildProfile::Release, cx),
+            ),
         ]
+    }
+
+    fn build_cache_description(&self, profile: crate::build_cache::BuildProfile) -> String {
+        let base = match self.build_cache_sizes[profile.index()] {
+            Some(bytes) => format!(
+                "{} in target/{} (build, deps, .fingerprint, incremental). Keeps compiled binaries.",
+                crate::build_cache::format_bytes(bytes),
+                profile.dir_name(),
+            ),
+            None => format!(
+                "Not measured or unavailable for target/{} on this machine.",
+                profile.dir_name(),
+            ),
+        };
+        if let Some(err) = &self.build_cache_error {
+            format!("{base} Last error: {err}")
+        } else {
+            base
+        }
     }
 
     /// The sidebar: search, then a row per section.
