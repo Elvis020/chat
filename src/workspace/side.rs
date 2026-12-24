@@ -527,6 +527,27 @@ impl Workspace {
                                 )
                             }),
                     )
+                    .when_some(
+                        self.store.as_ref().and_then(|s| {
+                            let root_str = root.to_string_lossy();
+                            let eff = s.effectiveness_summary(Some(&root_str), 7);
+                            (eff.total_turns > 0).then_some(eff)
+                        }),
+                        |col, eff| {
+                            let cache_pct = (eff.cache_hit_ratio * 100.0).round() as u32;
+                            let idx_pct = (eff.indexed_vs_raw_tool_ratio * 100.0).round() as u32;
+                            col.child(
+                                div()
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_ui(9.5)))
+                                    .text_color(rgb(colors.quiet))
+                                    .child(format!(
+                                        "Cache {cache_pct}% · Indexed tools {idx_pct}% · {} turns",
+                                        eff.total_turns
+                                    )),
+                            )
+                        },
+                    )
             }
             crate::codebase_index::IndexVerdict::Stale {
                 docs_count,

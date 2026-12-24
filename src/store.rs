@@ -484,6 +484,19 @@ impl Store {
         })
     }
 
+    /// Read-only effectiveness telemetry across `turns`, `turn_tools`, and
+    /// `context_audits`, optionally scoped to a project root and lookback window.
+    pub fn effectiveness_summary(
+        &self,
+        project_root: Option<&str>,
+        window_days: u64,
+    ) -> EffectivenessSummary {
+        read_effectiveness_summary(&self.read, project_root, window_days).unwrap_or_else(|e| {
+            eprintln!("chat: couldn't read effectiveness summary: {e}");
+            EffectivenessSummary::default()
+        })
+    }
+
     /// Insert or update a verified memory entry for `root`.
     pub fn save_project_memory(&self, root: &Path, kind: &str, key: &str, value: &str) -> rusqlite::Result<()> {
         let project_root = root.to_string_lossy();
@@ -790,6 +803,98 @@ pub fn audit_summary_on(conn: &Mutex<Connection>) -> AuditHistorySummary {
     read_audit_summary(&conn).unwrap_or_else(|e| {
         eprintln!("chat: couldn't read context audits: {e}");
         AuditHistorySummary::default()
+    })
+}
+
+/// Aggregated discovery & prompt-cache effectiveness metrics over a time window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EffectivenessSummary {
+    pub cache_hit_ratio: f64,
+    pub avg_input_tokens_per_turn: f64,
+    pub indexed_vs_raw_tool_ratio: f64,
+    pub total_turns: u64,
+    pub reverted_turns: u64,
+    pub audited_threads: u64,
+}
+
+fn read_effectiveness_summary(
+    conn: &Connection,
+    project_root: Option<&str>,
+    window_days: u64,
+) -> rusqlite::Result<EffectivenessSummary> {
+    let now_ms = crate::model::now_ms();
+    let cutoff_ms = if window_days == 0 {
+        0
+    } else {
+        now_ms.saturating_sub((window_days as i64).saturating_mul(86_400_000))
+    };
+    let proj_filter = project_root.unwrap_or("");
+    let has_proj = project_root.is_some();
+
+    let (total_turns, reverted_turns, sum_input, sum_cache_read): (i64, i64, i64, i64) =
+        conn.query_row(
+            "SELECT
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN lower(stop) IN ('reverted', 'cancelled', 'aborted') THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(input), 0),
+                 COALESCE(SUM(cache_read), 0)
+             FROM turns
+             WHERE started_at >= ?1
+               AND (?2 = 0 OR project = ?3)",
+            params![cutoff_ms, has_proj as i64, proj_filter],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+
+    let (indexed_calls, raw_calls): (i64, i64) = conn.query_row(
+        "SELECT
+             COALESCE(SUM(CASE WHEN lower(tt.kind) IN ('query_codebase', 'ast_slice', 'query_index_sql', 'get_machine_ir', 'slice_bytes') THEN tt.calls ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN lower(tt.kind) IN ('read', 'grep', 'search', 'find') THEN tt.calls ELSE 0 END), 0)
+         FROM turn_tools tt
+         JOIN turns t ON t.id = tt.turn
+         WHERE t.started_at >= ?1
+           AND (?2 = 0 OR t.project = ?3)",
+        params![cutoff_ms, has_proj as i64, proj_filter],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let audited_threads: i64 = conn
+        .query_row(
+            "SELECT COUNT(*)
+             FROM context_audits
+             WHERE updated_at >= ?1
+               AND (?2 = 0 OR project = ?3)",
+            params![cutoff_ms, has_proj as i64, proj_filter],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let total_turns_u = total_turns.max(0) as u64;
+    let sum_input_f = sum_input.max(0) as f64;
+    let sum_cache_f = sum_cache_read.max(0) as f64;
+    let cache_hit_ratio = if sum_input_f > 0.0 {
+        (sum_cache_f / sum_input_f).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let avg_input_tokens_per_turn = if total_turns_u > 0 {
+        sum_input_f / (total_turns_u as f64)
+    } else {
+        0.0
+    };
+    let tool_denom = (indexed_calls.max(0) + raw_calls.max(0)) as f64;
+    let indexed_vs_raw_tool_ratio = if tool_denom > 0.0 {
+        (indexed_calls.max(0) as f64 / tool_denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Ok(EffectivenessSummary {
+        cache_hit_ratio,
+        avg_input_tokens_per_turn,
+        indexed_vs_raw_tool_ratio,
+        total_turns: total_turns_u,
+        reverted_turns: reverted_turns.max(0) as u64,
+        audited_threads: audited_threads.max(0) as u64,
     })
 }
 struct ProjectPlan {
