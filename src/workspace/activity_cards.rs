@@ -499,6 +499,11 @@ impl Workspace {
     /// One line per tool call: what ran, on what, and how it went. A call that
     /// edited files gets a line per file instead, each opening its diff.
     pub(super) fn tool_block(&self, window: &Window, colors: Palette, thread: usize, index: usize, tool: &ToolCall, cx: &mut Context<Self>) -> Div {
+        if tool.diffs.is_empty()
+            && let Some((badge, target)) = subagent_delegation(tool)
+        {
+            return self.delegation_card(colors, thread, index, tool, badge, target, cx);
+        }
         let verb = match tool.kind {
             Kind::Think => "Think",
             Kind::Read => "Read",
@@ -1408,6 +1413,9 @@ impl Workspace {
         if !tool.diffs.is_empty() {
             return self.tool_block(window, colors, thread, index, tool, cx);
         }
+        if let Some((badge, target)) = subagent_delegation(tool) {
+            return self.delegation_card(colors, thread, index, tool, badge, target, cx);
+        }
         let (output, pictures) = output_images(&tool.output);
         let output = output.trim_end();
         let detail = match output
@@ -1661,6 +1669,233 @@ impl Workspace {
         ))
     }
 
+    /// Compact inline card for delegated subagent or companion worker calls.
+    /// Collapsed by default to a single status row; expands on click to show
+    /// the task brief and returned summary without flooding the transcript.
+    fn delegation_card(
+        &self,
+        colors: Palette,
+        thread: usize,
+        index: usize,
+        tool: &ToolCall,
+        badge: &'static str,
+        target: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = (thread, index);
+        let open = self.open_tools.contains(&key);
+        let (output, pictures) = output_images(&tool.output);
+        let output = output.trim();
+        let est_tokens = if output.is_empty() {
+            0
+        } else {
+            crate::model::est_tokens_bytes(output.len() as u64)
+        };
+        let status_text = match tool.status {
+            Status::Running => "running",
+            Status::Pending => "pending",
+            Status::Failed => "failed",
+            Status::Done => "done",
+        };
+        let accent = match tool.status {
+            Status::Running => colors.blue,
+            Status::Failed => colors.red,
+            Status::Pending => colors.amber,
+            Status::Done => colors.muted,
+        };
+        let group = SharedString::from(format!("delegation-{thread}-{index}"));
+        let header = row()
+            .id(("delegation", index))
+            .group(group.clone())
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(7.))
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.45)))
+            .when(open, |s| s.bg(Hsla::from(rgb(colors.hover)).opacity(0.35)))
+            .child(Self::tool_status_glyph(colors, tool.status))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(colors.corner(3.)))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(accent)).opacity(0.35))
+                    .bg(Hsla::from(rgb(accent)).opacity(0.10))
+                    .font_family(mono())
+                    .text_size(px(crate::theme::scaled_mono(10.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(accent))
+                    .child(badge),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if tool.status == Status::Failed {
+                        colors.red
+                    } else {
+                        colors.text
+                    }))
+                    .child(target),
+            )
+            .when(est_tokens > 0, |s| {
+                let label = if est_tokens >= 1000 {
+                    format!("{:.1}k tok", est_tokens as f64 / 1000.0)
+                } else {
+                    format!("{est_tokens} tok")
+                };
+                s.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono())
+                        .text_size(px(crate::theme::scaled_mono(10.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono())
+                    .text_size(px(crate::theme::scaled_mono(10.5)))
+                    .text_color(rgb(accent))
+                    .child(status_text),
+            )
+            .child(
+                icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(11.5))
+                .text_color(rgb(colors.quiet)),
+            )
+            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                if !s.open_tools.remove(&key) {
+                    s.open_tools.insert(key);
+                    if !e.is_keyboard() {
+                        let motion_id = s.next_motion_action();
+                        s.tool_detail_motion.insert(key, motion_id);
+                    }
+                } else {
+                    s.tool_detail_motion.remove(&key);
+                }
+                cx.notify();
+            }));
+
+        let mut shell = col()
+            .my(px(2.))
+            .rounded(px(colors.corner(6.)))
+            .border_1()
+            .border_color(rgb(if tool.status == Status::Running {
+                colors.blue
+            } else {
+                colors.row_border
+            }))
+            .bg(rgb(colors.panel))
+            .overflow_hidden()
+            .child(header);
+
+        if !open {
+            return shell;
+        }
+
+        let mut body_lines = output
+            .lines()
+            .map(super::syntax::expand_tabs)
+            .collect::<Vec<_>>();
+        let hidden = body_lines.len().saturating_sub(TOOL_OUTPUT_LINES);
+        body_lines.drain(..hidden);
+        let motion_id = self.tool_detail_motion.get(&key).copied();
+        let surface =
+            if motion_id.is_some_and(super::MotionAction::active) && !crate::motion::reduced() {
+                crate::motion::Surface::Accordion
+            } else {
+                crate::motion::Surface::Instant
+            };
+
+        let detail = col()
+            .border_t_1()
+            .border_color(rgb(colors.row_border))
+            .px_3()
+            .py_2()
+            .gap(px(6.))
+            .child(
+                col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .font_family(mono())
+                            .text_size(px(crate::theme::scaled_mono(9.5)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.quiet))
+                            .child("TASK"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .line_height(relative(1.45))
+                            .text_color(rgb(colors.text))
+                            .child(tool.title.clone()),
+                    ),
+            )
+            .when(!body_lines.is_empty(), |s| {
+                s.child(
+                    col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_family(mono())
+                                .text_size(px(crate::theme::scaled_mono(9.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.quiet))
+                                .child(if hidden > 0 {
+                                    format!("SUMMARY (showing last {} lines)", body_lines.len())
+                                } else {
+                                    "SUMMARY".to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono())
+                                .text_size(px(crate::theme::mono_size()))
+                                .line_height(relative(1.45))
+                                .text_color(rgb(colors.muted))
+                                .child(body_lines.join("\n")),
+                        ),
+                )
+            })
+            .when(body_lines.is_empty() && pictures.is_empty(), |s| {
+                s.child(
+                    div()
+                        .text_size(px(crate::theme::scaled_ui(11.5)))
+                        .text_color(rgb(colors.quiet))
+                        .child(match tool.status {
+                            Status::Running => "Waiting for worker summary…",
+                            Status::Pending => "Queued to run…",
+                            _ => "No summary returned.",
+                        }),
+                )
+            });
+
+        shell = shell.child(crate::motion::entrance(
+            SharedString::from(format!(
+                "delegation-detail-{thread}-{index}-{}",
+                motion_id.map_or(0, super::MotionAction::id)
+            )),
+            true,
+            surface,
+            detail,
+        ));
+        shell
+    }
+
     /// What a finished turn left behind, with the way into reviewing it.
     pub(super) fn changes_card(&self, colors: Palette, files: usize, adds: usize, dels: usize, cx: &mut Context<Self>) -> Div {
         card(colors).rounded(px(colors.corner(10.))).mt_2().child(
@@ -1692,5 +1927,93 @@ impl Workspace {
                         })),
                 ),
         )
+    }
+}
+
+/// Detect delegated subagent or companion worker calls from a `ToolCall`.
+/// Returns `(badge_label, concise_target)`.
+fn subagent_delegation(tool: &ToolCall) -> Option<(&'static str, String)> {
+    let raw = tool.title.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+
+    let (badge, prefix_end) = if let Some(pos) = lower.find("delegate_companion_edit") {
+        ("Companion", pos + "delegate_companion_edit".len())
+    } else if let Some(pos) = lower.find("invoke_subagent") {
+        ("Subagent", pos + "invoke_subagent".len())
+    } else if let Some(pos) = lower.find("spawn_subagent") {
+        ("Subagent", pos + "spawn_subagent".len())
+    } else if let Some(pos) = lower.find("call_subagent") {
+        ("Subagent", pos + "call_subagent".len())
+    } else if lower.starts_with("subagent:")
+        || lower.starts_with("subagent ")
+        || lower.starts_with("sub-agent:")
+        || lower.starts_with("sub-agent ")
+    {
+        let sep = raw.find([':', ' ']).unwrap_or(raw.len());
+        ("Subagent", sep + 1)
+    } else if lower.starts_with("task(") || lower.starts_with("task:") {
+        ("Subagent", 5)
+    } else {
+        return None;
+    };
+
+    let rest = raw[prefix_end..]
+        .trim_start_matches([':', '-', ' ', '(', '·'])
+        .trim_end_matches(')')
+        .trim();
+    let target = if rest.is_empty() {
+        if badge == "Companion" {
+            "Companion repo edit".to_string()
+        } else {
+            "Delegated task".to_string()
+        }
+    } else {
+        let first_line = rest.lines().next().unwrap_or(rest).trim();
+        let mut s = first_line.to_string();
+        if s.chars().count() > 72 {
+            s = s.chars().take(71).collect::<String>() + "…";
+        }
+        s
+    };
+    Some((badge, target))
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::subagent_delegation;
+    use crate::agent::{Kind, Status};
+    use crate::model::ToolCall;
+
+    fn tool(title: &str) -> ToolCall {
+        ToolCall {
+            id: "t1".into(),
+            title: title.into(),
+            kind: Kind::Other,
+            status: Status::Done,
+            diffs: vec![],
+            output: String::new(),
+            locations: vec![],
+        }
+    }
+
+    #[test]
+    fn detects_companion_and_subagent_calls() {
+        assert_eq!(
+            subagent_delegation(&tool("delegate_companion_edit: fix icon cache in mobile")),
+            Some(("Companion", "fix icon cache in mobile".to_string()))
+        );
+        assert_eq!(
+            subagent_delegation(&tool("invoke_subagent(Codebase Researcher)")),
+            Some(("Subagent", "Codebase Researcher".to_string()))
+        );
+        assert_eq!(
+            subagent_delegation(&tool("Task: audit sidebar scroll behavior")),
+            Some(("Subagent", "audit sidebar scroll behavior".to_string()))
+        );
+        assert_eq!(subagent_delegation(&tool("read src/main.rs")), None);
+        assert_eq!(subagent_delegation(&tool("cargo test --lib")), None);
     }
 }
