@@ -1,5 +1,6 @@
 mod accessibility;
 mod agent;
+mod build_cache;
 mod canvas;
 mod codebase_index;
 mod companion;
