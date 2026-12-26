@@ -70,7 +70,14 @@ pub struct LimitRow {
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA cache_size = -32000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
     Ok(conn)
 }
 
@@ -806,6 +813,24 @@ pub fn audit_summary_on(conn: &Mutex<Connection>) -> AuditHistorySummary {
     })
 }
 
+/// Off-thread helper so UI panels can refresh `EffectivenessSummary` on a
+/// background executor without running SQLite queries during GPUI `render()`.
+pub fn effectiveness_summary_from_db(
+    db_path: &Path,
+    project_root: Option<&str>,
+    window_days: u64,
+) -> EffectivenessSummary {
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return EffectivenessSummary::default();
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    let _ = conn.execute_batch("PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;");
+    read_effectiveness_summary(&conn, project_root, window_days).unwrap_or_default()
+}
+
 /// Aggregated discovery & prompt-cache effectiveness metrics over a time window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectivenessSummary {
@@ -847,7 +872,7 @@ fn read_effectiveness_summary(
 
     let (indexed_calls, raw_calls): (i64, i64) = conn.query_row(
         "SELECT
-             COALESCE(SUM(CASE WHEN lower(tt.kind) IN ('query_codebase', 'ast_slice', 'query_index_sql', 'get_machine_ir', 'slice_bytes') THEN tt.calls ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN lower(tt.kind) IN ('query_codebase', 'ast_slice', 'query_index_sql', 'get_machine_ir', 'slice_bytes', 'review_context') THEN tt.calls ELSE 0 END), 0),
              COALESCE(SUM(CASE WHEN lower(tt.kind) IN ('read', 'grep', 'search', 'find') THEN tt.calls ELSE 0 END), 0)
          FROM turn_tools tt
          JOIN turns t ON t.id = tt.turn
@@ -871,8 +896,11 @@ fn read_effectiveness_summary(
     let total_turns_u = total_turns.max(0) as u64;
     let sum_input_f = sum_input.max(0) as f64;
     let sum_cache_f = sum_cache_read.max(0) as f64;
-    let cache_hit_ratio = if sum_input_f > 0.0 {
-        (sum_cache_f / sum_input_f).clamp(0.0, 1.0)
+    // In ACP/Anthropic billing, `input` is uncached input tokens, so total
+    // prompt tokens equal `input + cache_read`.
+    let prompt_total = sum_input_f + sum_cache_f;
+    let cache_hit_ratio = if prompt_total > 0.0 {
+        (sum_cache_f / prompt_total).clamp(0.0, 1.0)
     } else {
         0.0
     };

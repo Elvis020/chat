@@ -18,7 +18,9 @@ use std::{
 pub const SESSION_GUIDANCE: &str = concat!(
     "Codebase index docs exist in `.codebase-indexer/docs/`. ",
     "Read relevant doc files (`architecture.md`, `implementation.md`, `patterns.md`, `decisions.md`, `changelog.md`) ",
-    "first before running broad globs or greps. Never generate HTML or savings reports."
+    "first; use `get_machine_ir` (with `path_prefix` on large repos) or targeted `query_codebase`, ",
+    "then batch follow-ups with `ast_slice(slices=[...])` / `slice_bytes(slices=[...])` instead of sequential full-file reads, ",
+    "and use `review_context` before code reviews. Never generate HTML or savings reports."
 );
 
 const SOURCE_EXTS: &[&str] = &[
@@ -417,22 +419,23 @@ pub fn record_telemetry_access(
     let _ = record_telemetry_access_at(&db_path, file_path, action, symbol_name, query);
 }
 
-fn record_telemetry_access_at(
-    db_path: &Path,
-    file_path: &str,
-    action: &str,
-    symbol_name: Option<&str>,
-    query: Option<&str>,
-) -> Result<(), rusqlite::Error> {
-    if let Some(parent) = db_path.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return Ok(());
+static TELEMETRY_CONNS: OnceLock<Mutex<HashMap<PathBuf, rusqlite::Connection>>> = OnceLock::new();
+
+fn telemetry_conns() -> &'static Mutex<HashMap<PathBuf, rusqlite::Connection>> {
+    TELEMETRY_CONNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn open_telemetry_conn(db_path: &Path) -> Result<rusqlite::Connection, rusqlite::Error> {
+    if let Some(parent) = db_path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
     let conn = rusqlite::Connection::open(db_path)?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
     let _ = conn.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA mmap_size=268435456;
+         PRAGMA temp_store=MEMORY;
          CREATE TABLE IF NOT EXISTS access_log (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              file_path TEXT NOT NULL,
@@ -443,15 +446,48 @@ fn record_telemetry_access_at(
          );
          CREATE INDEX IF NOT EXISTS idx_access_log_file ON access_log(file_path);",
     );
+    Ok(conn)
+}
+
+fn record_telemetry_access_at(
+    db_path: &Path,
+    file_path: &str,
+    action: &str,
+    symbol_name: Option<&str>,
+    query: Option<&str>,
+) -> Result<(), rusqlite::Error> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    conn.execute(
-        "INSERT INTO access_log(file_path, symbol_name, action, query, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![file_path, symbol_name, action, query, ts],
-    )?;
-    Ok(())
+    let mut map = telemetry_conns().lock().unwrap_or_else(|e| e.into_inner());
+    if map.contains_key(db_path) && !db_path.is_file() {
+        map.remove(db_path);
+    }
+    if !map.contains_key(db_path) {
+        let conn = open_telemetry_conn(db_path)?;
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(db_path.to_path_buf(), conn);
+    }
+    let insert = |conn: &rusqlite::Connection| -> Result<(), rusqlite::Error> {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO access_log(file_path, symbol_name, action, query, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        stmt.execute(rusqlite::params![file_path, symbol_name, action, query, ts])?;
+        Ok(())
+    };
+    if let Some(conn) = map.get(db_path)
+        && insert(conn).is_ok()
+    {
+        return Ok(());
+    }
+    map.remove(db_path);
+    let conn = open_telemetry_conn(db_path)?;
+    let res = insert(&conn);
+    map.insert(db_path.to_path_buf(), conn);
+    res
 }
 
 /// Read time-decayed telemetry reinforcement boosts from `index.db`'s `access_log` table,
@@ -554,12 +590,19 @@ const MAX_INDEX_SYMBOL_BODY_BYTES: usize = 4 * 1024;
 fn ensure_index_schema(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA mmap_size=268435456;
+         PRAGMA cache_size=-32000;
+         PRAGMA temp_store=MEMORY;
          CREATE TABLE IF NOT EXISTS files (
              path TEXT PRIMARY KEY,
              sha256 TEXT NOT NULL,
              raw_tokens INTEGER NOT NULL,
              l0_text TEXT NOT NULL,
-             pagerank REAL NOT NULL DEFAULT 0.0
+             pagerank REAL NOT NULL DEFAULT 0.0,
+             mtime_secs INTEGER NOT NULL DEFAULT 0,
+             mtime_nanos INTEGER NOT NULL DEFAULT 0,
+             byte_len INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS symbols (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -591,7 +634,24 @@ fn ensure_index_schema(conn: &rusqlite::Connection) -> Result<(), rusqlite::Erro
          CREATE INDEX IF NOT EXISTS idx_access_log_file ON access_log(file_path);",
     )?;
 
-    // Upgrade older index.db files created before byte_start/byte_len existed.
+    let mut file_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(files)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows.flatten() {
+            file_cols.insert(col);
+        }
+    }
+    for (col, ddl) in [
+        ("mtime_secs", "ALTER TABLE files ADD COLUMN mtime_secs INTEGER NOT NULL DEFAULT 0"),
+        ("mtime_nanos", "ALTER TABLE files ADD COLUMN mtime_nanos INTEGER NOT NULL DEFAULT 0"),
+        ("byte_len", "ALTER TABLE files ADD COLUMN byte_len INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !file_cols.contains(col) {
+            conn.execute(ddl, [])?;
+        }
+    }
+
     let mut existing_cols = HashSet::new();
     {
         let mut stmt = conn.prepare("PRAGMA table_info(symbols)")?;
@@ -612,6 +672,9 @@ fn ensure_index_schema(conn: &rusqlite::Connection) -> Result<(), rusqlite::Erro
             [],
         )?;
     }
+    let _ = conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, l0_text, symbols, tokenize='unicode61');",
+    );
     Ok(())
 }
 
@@ -942,16 +1005,24 @@ pub fn sync_index_db(root: &Path) -> Result<IndexSyncStats, String> {
     let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
     ensure_index_schema(&conn).map_err(|e| format!("Failed to ensure index schema: {e}"))?;
 
-    let mut existing: HashMap<String, String> = HashMap::new();
+    let mut existing: HashMap<String, (String, i64, i64, i64)> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT path, sha256 FROM files")
+            .prepare("SELECT path, sha256, mtime_secs, mtime_nanos, byte_len FROM files")
             .map_err(|e| format!("Failed to read existing files: {e}"))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
             .map_err(|e| format!("Failed to query existing files: {e}"))?;
-        for (path, sha) in rows.flatten() {
-            existing.insert(path, sha);
+        for (path, sha, ms, mn, bl) in rows.flatten() {
+            existing.insert(path, (sha, ms, mn, bl));
         }
     }
 
@@ -975,6 +1046,24 @@ pub fn sync_index_db(root: &Path) -> Result<IndexSyncStats, String> {
 
     let mut changed_files: Vec<(String, String)> = Vec::new();
     for wf in &walked {
+        let (mtime_secs, mtime_nanos) = wf
+            .mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        let byte_len = wf.bytes as i64;
+
+        if let Some((_, prev_ms, prev_mn, prev_bl)) = existing.get(&wf.rel_path)
+            && *prev_ms > 0
+            && *prev_ms == mtime_secs
+            && *prev_mn == mtime_nanos
+            && *prev_bl == byte_len
+        {
+            existing.remove(&wf.rel_path);
+            stats.unchanged += 1;
+            continue;
+        }
+
         let Ok(bytes) = fs::read(&wf.abs_path) else {
             continue;
         };
@@ -985,8 +1074,12 @@ pub fn sync_index_db(root: &Path) -> Result<IndexSyncStats, String> {
             continue;
         };
         let sha = sha256_hex(&bytes);
-        if let Some(prev_sha) = existing.remove(&wf.rel_path) {
+        if let Some((prev_sha, _, _, _)) = existing.remove(&wf.rel_path) {
             if prev_sha == sha {
+                let _ = tx.execute(
+                    "UPDATE files SET mtime_secs = ?1, mtime_nanos = ?2, byte_len = ?3 WHERE path = ?4",
+                    rusqlite::params![mtime_secs, mtime_nanos, byte_len, wf.rel_path],
+                );
                 stats.unchanged += 1;
                 continue;
             }
@@ -998,17 +1091,39 @@ pub fn sync_index_db(root: &Path) -> Result<IndexSyncStats, String> {
         let raw_tokens = estimate_tokens(code);
         let l0_text = extract_l0(&wf.rel_path, code);
         let symbols = extract_symbols_for_index(&wf.rel_path, code);
+        let sym_names: String = symbols
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
 
         tx.execute(
-            "INSERT INTO files(path, sha256, raw_tokens, l0_text, pagerank)
-             VALUES (?1, ?2, ?3, ?4, 0.0)
+            "INSERT INTO files(path, sha256, raw_tokens, l0_text, pagerank, mtime_secs, mtime_nanos, byte_len)
+             VALUES (?1, ?2, ?3, ?4, 0.0, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET
                  sha256 = excluded.sha256,
                  raw_tokens = excluded.raw_tokens,
-                 l0_text = excluded.l0_text",
-            rusqlite::params![wf.rel_path, sha, raw_tokens as i64, l0_text],
+                 l0_text = excluded.l0_text,
+                 mtime_secs = excluded.mtime_secs,
+                 mtime_nanos = excluded.mtime_nanos,
+                 byte_len = excluded.byte_len",
+            rusqlite::params![
+                wf.rel_path,
+                sha,
+                raw_tokens as i64,
+                l0_text,
+                mtime_secs,
+                mtime_nanos,
+                byte_len,
+            ],
         )
         .map_err(|e| format!("Failed to upsert file {}: {e}", wf.rel_path))?;
+
+        let _ = tx.execute("DELETE FROM files_fts WHERE path = ?1", [&wf.rel_path]);
+        let _ = tx.execute(
+            "INSERT INTO files_fts(path, l0_text, symbols) VALUES (?1, ?2, ?3)",
+            rusqlite::params![wf.rel_path, l0_text, sym_names],
+        );
 
         tx.execute("DELETE FROM symbols WHERE file_path = ?1", [&wf.rel_path])
             .map_err(|e| format!("Failed to clear symbols for {}: {e}", wf.rel_path))?;
@@ -1054,10 +1169,11 @@ pub fn sync_index_db(root: &Path) -> Result<IndexSyncStats, String> {
         }
     }
 
-    // Remove deleted files and their symbols/edges.
+    // Remove deleted files and their symbols/edges/FTS entries.
     for stale_path in existing.into_keys() {
         tx.execute("DELETE FROM files WHERE path = ?1", [&stale_path])
             .map_err(|e| format!("Failed to delete file {stale_path}: {e}"))?;
+        let _ = tx.execute("DELETE FROM files_fts WHERE path = ?1", [&stale_path]);
         tx.execute("DELETE FROM symbols WHERE file_path = ?1", [&stale_path])
             .map_err(|e| format!("Failed to delete symbols for {stale_path}: {e}"))?;
         tx.execute(
@@ -1103,6 +1219,17 @@ fn index_db_has_files(db_path: &Path) -> bool {
 /// Export deterministic `#IR1` Machine IR for `root`, matching
 /// `codebase-indexer/scripts/machine_codec.py`.
 pub fn export_machine_ir(root: &Path) -> Result<String, String> {
+    export_machine_ir_filtered(root, None, true, None)
+}
+
+/// Export the `#IR1` machine map with optional `path_prefix` scoping, `include_symbols`
+/// toggle, and `max_bytes` cap so large repos never flood prompt context.
+pub fn export_machine_ir_filtered(
+    root: &Path,
+    path_prefix: Option<&str>,
+    include_symbols: bool,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
     sync_index_db(root)?;
     let db_path = resolve_index_db(root);
     let conn = rusqlite::Connection::open_with_flags(
@@ -1112,8 +1239,32 @@ pub fn export_machine_ir(root: &Path) -> Result<String, String> {
     .map_err(|e| format!("Failed to open index db {}: {e}", db_path.display()))?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
 
+    let norm_prefix = path_prefix
+        .map(str::trim)
+        .map(|p| p.trim_start_matches("./").trim_start_matches('/'))
+        .filter(|p| !p.is_empty());
+
+    // Reserve headroom for the truncation footer when a byte cap is active.
+    let soft_cap = max_bytes.map(|cap| cap.saturating_sub(160));
     let mut out = String::from("#IR1\n@F\n");
     let mut path_to_id: HashMap<String, usize> = HashMap::new();
+    let mut total_files = 0usize;
+    let mut emitted_files = 0usize;
+    let mut total_symbols = 0usize;
+    let mut emitted_symbols = 0usize;
+    let mut truncated = false;
+
+    let push_capped = |out: &mut String, line: &str, truncated: &mut bool| -> bool {
+        if let Some(cap) = soft_cap
+            && out.len() + line.len() > cap
+        {
+            *truncated = true;
+            return false;
+        }
+        out.push_str(line);
+        true
+    };
+
     {
         let mut stmt = conn
             .prepare("SELECT path, raw_tokens, pagerank FROM files ORDER BY path ASC")
@@ -1127,37 +1278,52 @@ pub fn export_machine_ir(root: &Path) -> Result<String, String> {
                 ))
             })
             .map_err(|e| format!("Failed to read files: {e}"))?;
-        for (i, row) in rows.flatten().enumerate() {
-            let id = i + 1;
-            path_to_id.insert(row.0.clone(), id);
-            out.push_str(&format!("{id}={}|{}|{:.4}\n", row.0, row.1, row.2));
-        }
-    }
-
-    out.push_str("@E\n");
-    let mut edge_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT src, dst FROM edges ORDER BY src ASC, dst ASC")
-            .map_err(|e| format!("Failed to query edges: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| format!("Failed to read edges: {e}"))?;
-        for (src, dst) in rows.flatten() {
-            if let (Some(&s), Some(&d)) = (path_to_id.get(&src), path_to_id.get(&dst)) {
-                edge_map.entry(s).or_default().push(d);
+        for row in rows.flatten() {
+            if let Some(prefix) = norm_prefix
+                && !row.0.starts_with(prefix)
+            {
+                continue;
+            }
+            total_files += 1;
+            if truncated {
+                continue;
+            }
+            let id = emitted_files + 1;
+            let line = format!("{id}={}|{}|{:.4}\n", row.0, row.1, row.2);
+            if push_capped(&mut out, &line, &mut truncated) {
+                path_to_id.insert(row.0, id);
+                emitted_files += 1;
             }
         }
     }
-    for (src_id, mut dsts) in edge_map {
-        dsts.sort_unstable();
-        dsts.dedup();
-        let joined: Vec<String> = dsts.into_iter().map(|d| d.to_string()).collect();
-        out.push_str(&format!("{src_id}>{}\n", joined.join(",")));
+
+    if !truncated && push_capped(&mut out, "@E\n", &mut truncated) {
+        let mut edge_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT src, dst FROM edges ORDER BY src ASC, dst ASC")
+                .map_err(|e| format!("Failed to query edges: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| format!("Failed to read edges: {e}"))?;
+            for (src, dst) in rows.flatten() {
+                if let (Some(&s), Some(&d)) = (path_to_id.get(&src), path_to_id.get(&dst)) {
+                    edge_map.entry(s).or_default().push(d);
+                }
+            }
+        }
+        for (src_id, mut dsts) in edge_map {
+            dsts.sort_unstable();
+            dsts.dedup();
+            let joined: Vec<String> = dsts.into_iter().map(|d| d.to_string()).collect();
+            let line = format!("{src_id}>{}\n", joined.join(","));
+            if !push_capped(&mut out, &line, &mut truncated) {
+                break;
+            }
+        }
     }
 
-    out.push_str("@S\n");
-    {
+    if include_symbols && !truncated && push_capped(&mut out, "@S\n", &mut truncated) {
         let mut stmt = conn
             .prepare(
                 "SELECT file_path, kind, name, byte_start, byte_len FROM symbols ORDER BY file_path ASC, byte_start ASC, id ASC",
@@ -1178,13 +1344,27 @@ pub fn export_machine_ir(root: &Path) -> Result<String, String> {
             let Some(&fid) = path_to_id.get(&file_path) else {
                 continue;
             };
+            total_symbols += 1;
+            if truncated {
+                continue;
+            }
             let code = match kind.as_str() {
                 "function" | "fn" | "method" | "def" | "func" => 'F',
                 "class" | "struct" | "enum" | "trait" | "impl" | "interface" | "protocol" => 'C',
                 _ => 'T',
             };
-            out.push_str(&format!("{fid}:{code}:{name}@{byte_start}+{byte_len}\n"));
+            let line = format!("{fid}:{code}:{name}@{byte_start}+{byte_len}\n");
+            if push_capped(&mut out, &line, &mut truncated) {
+                emitted_symbols += 1;
+            }
         }
+    }
+
+    if truncated {
+        let cap = max_bytes.unwrap_or(0);
+        out.push_str(&format!(
+            "# TRUNCATED at {cap}B ({emitted_files}/{total_files} files, {emitted_symbols}/{total_symbols} symbols). Pass path_prefix=\"src/...\" or include_symbols=false to narrow.\n"
+        ));
     }
     Ok(out)
 }
@@ -1343,12 +1523,43 @@ pub fn distill_log_output(text: &str, max_lines: usize) -> String {
         *count = 0;
     };
 
+    let mut warning_count = 0usize;
+    for raw_line in text.split('\n') {
+        let lower = raw_line.trim_start().to_ascii_lowercase();
+        if lower.starts_with("warning:") || lower.starts_with("warning[") {
+            warning_count += 1;
+        }
+    }
+    let fold_warnings = warning_count > 3;
+    let mut in_warning_block = false;
+    let mut folded_warnings = 0usize;
+
     for raw_line in text.split('\n') {
         let overwritten = raw_line.rsplit('\r').next().unwrap_or(raw_line);
         let cleaned = strip_ansi_codes(overwritten);
         let trimmed = cleaned.trim_end();
         if trimmed.trim().is_empty() {
+            in_warning_block = false;
             continue;
+        }
+        let lower_trim = trimmed.trim_start().to_ascii_lowercase();
+        if fold_warnings {
+            if lower_trim.starts_with("warning:") || lower_trim.starts_with("warning[") {
+                flush_run(&mut folded, &mut run_sample, &mut run_count);
+                last_sig = None;
+                in_warning_block = true;
+                folded_warnings += 1;
+                continue;
+            }
+            if in_warning_block {
+                let starts_err = lower_trim.starts_with("error")
+                    || lower_trim.starts_with("panic")
+                    || lower_trim.starts_with("thread ");
+                if !starts_err {
+                    continue;
+                }
+                in_warning_block = false;
+            }
         }
         if is_preserved_log_line(trimmed) {
             flush_run(&mut folded, &mut run_sample, &mut run_count);
@@ -1367,6 +1578,12 @@ pub fn distill_log_output(text: &str, max_lines: usize) -> String {
         }
     }
     flush_run(&mut folded, &mut run_sample, &mut run_count);
+    if folded_warnings > 0 {
+        folded.push((
+            format!("[... {folded_warnings} warnings folded ...]"),
+            false,
+        ));
+    }
 
     if folded.len() <= max_lines {
         return folded
@@ -1761,11 +1978,24 @@ pub fn frozen_session_guidance_for_project(root: &Path) -> Option<String> {
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    Some(format!(
-        "Codebase index docs exist in `{label}` ({doc_list}). \
-         Read relevant doc files first and prefer native `query_codebase` / `ast_slice` tools \
-         before running broad globs or greps. Never generate HTML or savings reports."
-    ))
+    let root_docs = root.join("docs");
+    let has_duplicate_root_docs = docs_dir != root_docs
+        && (root_docs.join("architecture.md").is_file()
+            || root_docs.join("implementation.md").is_file());
+    if has_duplicate_root_docs {
+        Some(format!(
+            "Codebase index docs exist in `{label}` ({doc_list}); root `docs/` also exists—do not read both. \
+             Prefer `get_machine_ir` (use `path_prefix` on large repos) or targeted `query_codebase`, then batch reads with `ast_slice(slices=[...])` / `slice_bytes(slices=[...])` \
+             instead of sequential full-file reads or re-reading indexed files; use `review_context` for diff reviews. Never generate HTML or savings reports."
+        ))
+    } else {
+        Some(format!(
+            "Codebase index docs exist in `{label}` ({doc_list}). \
+             Skim relevant docs once; prefer `get_machine_ir` (use `path_prefix` on large repos) or targeted `query_codebase`, \
+             then batch reads with `ast_slice(slices=[...])` / `slice_bytes(slices=[...])` instead of sequential full-file reads or re-reading indexed files; \
+             use `review_context` for diff reviews. Never generate HTML or savings reports."
+        ))
+    }
 }
 
 /// Return compact per-turn volatile session state (drift percentage + changed-file sample,
@@ -2980,6 +3210,68 @@ pub fn pack_context(root: &Path, query: &str, token_budget: usize, max_files: us
     pack_context_with_lens(root, query, token_budget, max_files, TaskLens::Default)
 }
 
+/// Query SQLite `files_fts` for top candidate relative paths matching `terms` in <2ms,
+/// returning `None` when `index.db` or FTS5 isn't populated so callers fall back to walking disk.
+fn fts5_candidate_files(root: &Path, terms: &[String], limit: usize) -> Option<Vec<WalkedFile>> {
+    if terms.is_empty() || limit == 0 {
+        return None;
+    }
+    let db_path = resolve_index_db(root);
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&db_path, flags).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    let fts_query = terms
+        .iter()
+        .filter(|t| t.len() >= 2)
+        .take(8)
+        .map(|t| {
+            let clean: String = t
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            format!("\"{clean}\"*")
+        })
+        .filter(|q| q.len() > 3)
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    if fts_query.is_empty() {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT path FROM files_fts WHERE files_fts MATCH ?1 ORDER BY bm25(files_fts) LIMIT ?2",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![fts_query, limit as i64], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()?;
+    let mut out = Vec::new();
+    for rel in rows.flatten() {
+        let abs_path = root.join(&rel);
+        let Ok(meta) = fs::metadata(&abs_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let depth = rel.split('/').filter(|p| !p.is_empty()).count();
+        out.push(WalkedFile {
+            abs_path,
+            rel_path: rel,
+            bytes: meta.len(),
+            depth,
+            mtime: meta.modified().ok(),
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Rank gitignored source files against `query` using lexical matching, shared SQLite
 /// telemetry boosts, and a task-specific [`TaskLens`], packing top entries within `token_budget`.
 pub fn pack_context_with_lens(
@@ -3014,7 +3306,8 @@ pub fn pack_context_with_lens(
         HashSet::new()
     };
 
-    let walked = walk_source_files(root);
+    let walked = fts5_candidate_files(root, &terms, (max_files * 8).max(32))
+        .unwrap_or_else(|| walk_source_files(root));
     let mut scored = Vec::new();
 
     for wf in walked {
@@ -3135,9 +3428,10 @@ pub fn pack_context_with_lens(
         return String::new();
     }
 
-    // Upgrade highest-ranked entries from L0 to L1 whenever remaining budget allows.
+    // Upgrade highest-ranked entries from L0 to numbered L1 whenever remaining budget allows
+    // so agents can jump straight to exact line ranges with `ast_slice` without full-file reads.
     for idx in 0..entries.len() {
-        let l1 = extract_l1(&entries[idx].rel_path, &entries[idx].code);
+        let l1 = extract_numbered_outline(&entries[idx].rel_path, &entries[idx].code);
         let candidate_views: Vec<(&'static str, &str, &str)> = entries
             .iter()
             .enumerate()
@@ -3192,6 +3486,172 @@ fn render_packed_entries(entries: &[(&'static str, &str, &str)]) -> String {
         out.push_str(&format!("--- [{layer}] {path} ---\n{body}\n"));
     }
     out
+}
+
+/// Pack an instant one-shot cold-review bundle for `root`:
+/// 1. Modified & untracked files from `git status --porcelain`
+/// 2. Bounded unified diff summary (`summarize_unified_diff`) for tracked changes
+/// 3. Numbered L1 outlines (`extract_numbered_outline`) for new untracked source files
+/// 4. Covering test files (`covering_test_files_for`) for changed source files
+pub fn build_review_context(root: &Path, max_bytes: usize) -> Result<String, String> {
+    let budget = max_bytes.clamp(4_096, 65_536);
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+        .map_err(|e| format!("Failed to run git status in {}: {e}", root.display()))?;
+    if !status_out.status.success() {
+        return Err(format!(
+            "{} is not a Git repository or git status failed.",
+            root.display()
+        ));
+    }
+
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let mut tracked_changed: Vec<(String, String)> = Vec::new();
+    let mut untracked_files: Vec<String> = Vec::new();
+
+    for raw_line in status_text.lines() {
+        if raw_line.len() < 4 {
+            continue;
+        }
+        let code = &raw_line[..2];
+        let mut rel = raw_line[3..].trim();
+        if let Some((_, renamed)) = rel.rsplit_once(" -> ") {
+            rel = renamed.trim();
+        }
+        let rel = rel.trim_matches('"').to_string();
+        if rel.is_empty() || rel.starts_with(".codebase-indexer/") {
+            continue;
+        }
+        if code == "??" {
+            untracked_files.push(rel);
+        } else {
+            tracked_changed.push((code.trim().to_string(), rel));
+        }
+    }
+
+    if tracked_changed.is_empty() && untracked_files.is_empty() {
+        return Ok(format!(
+            "Review context for {}: working tree is clean (no modified or untracked files).",
+            root.display()
+        ));
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Review Context ({})\n## Changed Files ({} tracked, {} untracked)\n",
+        root.display(),
+        tracked_changed.len(),
+        untracked_files.len()
+    ));
+
+    let mut all_changed_paths: Vec<String> = Vec::new();
+    for (code, rel) in &tracked_changed {
+        let lines_hint = fs::read_to_string(root.join(rel))
+            .ok()
+            .map(|c| format!(" ({} lines)", c.lines().count()))
+            .unwrap_or_default();
+        out.push_str(&format!("- [{code}] {rel}{lines_hint}\n"));
+        all_changed_paths.push(rel.clone());
+    }
+    for rel in &untracked_files {
+        let lines_hint = fs::read_to_string(root.join(rel))
+            .ok()
+            .map(|c| format!(" ({} lines)", c.lines().count()))
+            .unwrap_or_default();
+        out.push_str(&format!("- [NEW] {rel}{lines_hint}\n"));
+        all_changed_paths.push(rel.clone());
+    }
+
+    let covering_tests = covering_test_files_for(root, &all_changed_paths, 8);
+    if !covering_tests.is_empty() {
+        out.push_str("\n## Covering Tests\n");
+        for test_path in &covering_tests {
+            out.push_str(&format!("- {test_path}\n"));
+        }
+    }
+
+    // Tracked unified diff against HEAD (fallback to plain `git diff` if repo has no HEAD commit yet).
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "HEAD", "--", ".", ":(exclude).codebase-indexer"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["diff", "--", ".", ":(exclude).codebase-indexer"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        });
+
+    let remaining_for_body = budget.saturating_sub(out.len()).saturating_sub(180);
+    let diff_budget = if untracked_files.is_empty() {
+        remaining_for_body
+    } else {
+        (remaining_for_body * 55) / 100
+    };
+
+    if let Some(diff_output) = diff_out {
+        let diff_text = String::from_utf8_lossy(&diff_output.stdout);
+        let summary = summarize_unified_diff(&diff_text, diff_budget);
+        if !summary.trim().is_empty() {
+            out.push_str("\n## Tracked Diff Summary\n");
+            out.push_str(&summary);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+
+    if !untracked_files.is_empty() {
+        let outline_budget = budget.saturating_sub(out.len()).saturating_sub(160);
+        if outline_budget > 200 {
+            out.push_str("\n## New File Numbered Outlines\n");
+            let mut used = 0usize;
+            for rel in &untracked_files {
+                if used >= outline_budget {
+                    out.push_str("... [remaining new file outlines truncated; inspect via batched ast_slice]\n");
+                    break;
+                }
+                let abs = root.join(rel);
+                let Ok(meta) = fs::metadata(&abs) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > 512 * 1024 {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(&abs) else {
+                    continue;
+                };
+                let outline = extract_numbered_outline(rel, &content);
+                let block = format!("--- {rel} ---\n{outline}\n");
+                if used + block.len() > outline_budget {
+                    let take = outline_budget.saturating_sub(used);
+                    if take > 64 {
+                        let mut end = take.min(block.len());
+                        while end > 0 && !block.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        out.push_str(&block[..end]);
+                        out.push_str("\n... [outline clipped; inspect via ast_slice]\n");
+                    }
+                    break;
+                }
+                out.push_str(&block);
+                used += block.len();
+            }
+        }
+    }
+
+    out.push_str("\n(Tip: batch follow-up symbol/line reads in a single `ast_slice(slices=[...])` call.)\n");
+    Ok(out)
 }
 
 /// Summarize a unified diff into bounded L2 hunk/control-flow context.
@@ -3564,32 +4024,58 @@ fn walk_source_files(root: &Path) -> Vec<WalkedFile> {
             true
         });
 
-    let mut files = Vec::new();
-    for entry in builder.build().flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let abs_path = entry.into_path();
-        if !is_source_path(&abs_path) {
-            continue;
-        }
-        let rel = abs_path
-            .strip_prefix(root)
-            .unwrap_or(&abs_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let meta = fs::metadata(&abs_path).ok();
-        let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let depth = rel.split('/').filter(|p| !p.is_empty()).count();
-        files.push(WalkedFile {
-            abs_path,
-            rel_path: rel,
-            bytes,
-            depth,
-            mtime,
-        });
+    struct ThreadBatch<'a> {
+        shared: &'a Mutex<Vec<WalkedFile>>,
+        local: Vec<WalkedFile>,
     }
+    impl Drop for ThreadBatch<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty()
+                && let Ok(mut guard) = self.shared.lock()
+            {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+
+    let shared = Mutex::new(Vec::<WalkedFile>::new());
+    builder.build_parallel().run(|| {
+        let mut batch = ThreadBatch {
+            shared: &shared,
+            local: Vec::new(),
+        };
+        Box::new(move |entry_res| {
+            let Ok(entry) = entry_res else {
+                return ignore::WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let abs_path = entry.path().to_path_buf();
+            if !is_source_path(&abs_path) {
+                return ignore::WalkState::Continue;
+            }
+            let rel = abs_path
+                .strip_prefix(root)
+                .unwrap_or(&abs_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = entry.metadata().ok();
+            let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let depth = rel.split('/').filter(|p| !p.is_empty()).count();
+            batch.local.push(WalkedFile {
+                abs_path,
+                rel_path: rel,
+                bytes,
+                depth,
+                mtime,
+            });
+            ignore::WalkState::Continue
+        })
+    });
+    let mut files = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     files
 }
@@ -5598,6 +6084,55 @@ pub fn bar<'a, 'b>(
         // Path traversal must be rejected.
         assert!(slice_by_bytes(dir.path(), "../secret.txt", 0, 64).is_err());
         assert!(slice_by_bytes(dir.path(), "/etc/passwd", 0, 64).is_err());
+    }
+
+    #[test]
+    fn export_machine_ir_filtered_scopes_and_truncates_and_dedupes_docs_guidance() {
+        let dir = TempDir::new("machine-ir-filtered");
+        fs::create_dir_all(dir.path().join(".codebase-indexer").join("docs")).unwrap();
+        dir.write(".codebase-indexer/docs/architecture.md", "# Arch\n");
+        dir.write("docs/architecture.md", "# Root Arch\n");
+        dir.write("src/services/pay.rs", "pub fn calc_pay() -> usize { 10 }\n");
+        dir.write("src/ui/button.rs", "pub fn render_btn() -> usize { 20 }\n");
+
+        // Scoped prefix returns only matching files and symbols.
+        let scoped = export_machine_ir_filtered(dir.path(), Some("src/services/"), true, None)
+            .expect("scoped IR should succeed");
+        assert!(scoped.contains("src/services/pay.rs"));
+        assert!(scoped.contains(":F:calc_pay@"));
+        assert!(!scoped.contains("src/ui/button.rs"));
+        assert!(!scoped.contains("render_btn"));
+
+        // `include_symbols = false` omits the @S section entirely.
+        let no_syms = export_machine_ir_filtered(dir.path(), None, false, None)
+            .expect("no-symbols IR should succeed");
+        assert!(no_syms.contains("src/services/pay.rs"));
+        assert!(no_syms.contains("src/ui/button.rs"));
+        assert!(!no_syms.contains("\n@S\n"));
+
+        // Tight byte cap truncates cleanly with guidance footer.
+        let truncated = export_machine_ir_filtered(dir.path(), None, true, Some(180))
+            .expect("truncated IR should succeed");
+        assert!(truncated.contains("# TRUNCATED at 180B"));
+        assert!(truncated.contains("path_prefix"));
+
+        // Frozen guidance warns against reading both `.codebase-indexer/docs` and root `docs/`.
+        let frozen = frozen_session_guidance_for_project(dir.path())
+            .expect("frozen guidance should exist");
+        assert!(frozen.contains("root `docs/` also exists"));
+        assert!(frozen.contains("do not read both"));
+
+        // Verify FTS5 candidate lookup finds `calc_pay` directly from `index.db`.
+        let cands = fts5_candidate_files(dir.path(), &["calc_pay".to_string()], 10)
+            .expect("FTS5 candidates should match indexed symbol");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].rel_path, "src/services/pay.rs");
+
+        // Second sync hits the `(mtime, size)` fast-path with 0 changed files.
+        let fast = sync_index_db(dir.path()).expect("fast sync should succeed");
+        assert_eq!(fast.added, 0);
+        assert_eq!(fast.updated, 0);
+        assert_eq!(fast.unchanged, 2);
     }
 
     #[test]

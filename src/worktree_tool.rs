@@ -6,6 +6,7 @@
 //! can follow the thread.
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -16,6 +17,7 @@ use std::{
 
 /// The flag that starts the binary as the tool server instead of the app.
 pub const FLAG: &str = "--worktree-tool";
+const NO_INDEXER_FLAG: &str = "--no-codebase-indexer";
 const TOOL: &str = "set_worktree";
 const TITLE_TOOL: &str = "set_title";
 const PROTOTYPE_CREATE_TOOL: &str = "prototype_create";
@@ -25,7 +27,10 @@ const QUERY_INDEX_SQL_TOOL: &str = "query_index_sql";
 const GET_MACHINE_IR_TOOL: &str = "get_machine_ir";
 const SLICE_BYTES_TOOL: &str = "slice_bytes";
 const AST_SLICE_TOOL: &str = "ast_slice";
+const REVIEW_CONTEXT_TOOL: &str = "review_context";
 const READ_SPILL_TOOL: &str = "read_spill";
+const MAX_BATCH_SLICES: usize = 8;
+const MAX_BATCH_OUTPUT_BYTES: usize = 32 * 1024;
 /// Longer titles are cut here; the thread list shows far less anyway.
 const TITLE_LIMIT: usize = 120;
 
@@ -122,13 +127,20 @@ pub fn cleanup() {
     }
 }
 
-/// The arguments the agent starts the tool server with.
-pub fn args(socket: &Path, thread: usize, folders: &[PathBuf]) -> Vec<String> {
-    let mut args = vec![
-        FLAG.to_owned(),
-        socket.to_string_lossy().into_owned(),
-        thread.to_string(),
-    ];
+/// The arguments the agent starts the tool server with, optionally disabling
+/// codebase indexer MCP tools when turned off in Settings.
+pub fn args_with_options(
+    socket: &Path,
+    thread: usize,
+    folders: &[PathBuf],
+    codebase_indexer: bool,
+) -> Vec<String> {
+    let mut args = vec![FLAG.to_owned()];
+    if !codebase_indexer {
+        args.push(NO_INDEXER_FLAG.to_owned());
+    }
+    args.push(socket.to_string_lossy().into_owned());
+    args.push(thread.to_string());
     args.extend(folders.iter().map(|f| f.to_string_lossy().into_owned()));
     args
 }
@@ -147,8 +159,17 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     })
 }
 
+static CHECKOUT_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<(PathBuf, PathBuf)>>>> =
+    OnceLock::new();
+
 /// A checkout's top level and the repository it belongs to, both absolute.
+/// Cached per canonical directory so repeated MCP calls avoid spawning `git rev-parse`.
 fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let cache = CHECKOUT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
     let out = git(
         dir,
         &[
@@ -157,11 +178,19 @@ fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
             "--show-toplevel",
             "--git-common-dir",
         ],
-    )?;
-    let mut lines = out.lines();
-    let top = std::fs::canonicalize(lines.next()?).ok()?;
-    let common = std::fs::canonicalize(lines.next()?).ok()?;
-    Some((top, common))
+    );
+    let resolved = out.and_then(|s| {
+        let mut lines = s.lines();
+        let top = std::fs::canonicalize(lines.next()?).ok()?;
+        let common = std::fs::canonicalize(lines.next()?).ok()?;
+        Some((top, common))
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(key, resolved.clone());
+    resolved
 }
 
 /// Which project folder `worktree` belongs to, and whether it is that folder's
@@ -207,7 +236,7 @@ fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<
 }
 
 fn send(socket: &Path, message: &Message) -> Result<String, String> {
-    send_json_line(socket, message)
+    send_json_line::<Message, Result<String, String>>(socket, message)?
 }
 
 fn send_json_line<Req: serde::Serialize, Res: serde::de::DeserializeOwned>(
@@ -263,8 +292,8 @@ fn describe() -> Value {
     json!({
         "name": TOOL,
         "description": "Tell the app which Git worktree you are editing (e.g. after `git worktree add`), once per \
-            project folder, so the Changes panel tracks it for this thread. Pass the project folder's own path \
-            to return to it.",
+            project folder, so Changes and codebase index tools track it for this thread. Pass the project folder's \
+            own path to return to it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -319,10 +348,43 @@ fn prototype_call(name: &str, args: &Value) -> Result<PrototypeCall, String> {
     }
 }
 
+fn effective_folders(
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Vec<PathBuf> {
+    base_folders
+        .iter()
+        .map(|f| active_worktrees.get(f).cloned().unwrap_or_else(|| f.clone()))
+        .collect()
+}
+
+fn resolve_target_root(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(wt) = args
+        .get("worktree")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let report = resolve(base_folders, None, wt)?;
+        return Ok(report.worktree.unwrap_or(report.folder));
+    }
+    let Some(primary) = base_folders.first() else {
+        return Err("No project folder is open for this thread.".to_owned());
+    };
+    Ok(active_worktrees
+        .get(primary)
+        .cloned()
+        .unwrap_or_else(|| primary.clone()))
+}
+
 fn describe_query_codebase() -> Value {
     json!({
         "name": QUERY_CODEBASE_TOOL,
-        "description": "Run a zero-token ranked L0/L1 source lookup in the primary project folder. Prefer this over broad greps or multi-file reads when locating symbols or files.",
+        "description": "Ranked L0/L1/L2P lookup in the active repo/worktree. Use sparingly for targeted symbol/topic discovery; follow up with ast_slice or slice_bytes rather than re-reading whole files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -332,16 +394,20 @@ fn describe_query_codebase() -> Value {
                 },
                 "token_budget": {
                     "type": "integer",
-                    "description": "Optional token budget for packed L0/L1 output (default 650, clamped to 150..=1800)."
+                    "description": "Optional token budget for packed L0/L1 output (default 500, clamped to 150..=1800)."
                 },
                 "max_files": {
                     "type": "integer",
-                    "description": "Optional maximum number of ranked files to include (default 6, clamped to 1..=12)."
+                    "description": "Optional maximum number of ranked files to include (default 5, clamped to 1..=12)."
                 },
                 "lens": {
                     "type": "string",
                     "enum": ["debug", "refactor", "review"],
                     "description": "Optional task lens to tune file ranking ('debug', 'refactor', or 'review'). If omitted, inferred automatically from the query."
+                },
+                "worktree": {
+                    "type": "string",
+                    "description": "Optional absolute path of a Git worktree of an open project folder to query instead of the active root."
                 }
             },
             "required": ["query"]
@@ -349,10 +415,23 @@ fn describe_query_codebase() -> Value {
     })
 }
 
-fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
-    let Some(root) = folders.first() else {
-        return Err("No project folder is open for this thread.".to_owned());
-    };
+fn extract_packed_paths(packed: &str) -> Vec<&str> {
+    packed
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("--- [")?;
+            let (_, after_layer) = rest.split_once("] ")?;
+            after_layer.strip_suffix(" ---")
+        })
+        .collect()
+}
+
+fn handle_query_codebase(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    let root = resolve_target_root(args, base_folders, active_worktrees)?;
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -363,13 +442,13 @@ fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, St
         .get("token_budget")
         .and_then(Value::as_u64)
         .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
-        .unwrap_or(650)
+        .unwrap_or(500)
         .clamp(150, 1800);
     let max_files = args
         .get("max_files")
         .and_then(Value::as_u64)
         .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
-        .unwrap_or(6)
+        .unwrap_or(5)
         .clamp(1, 12);
     let lens = match args
         .get("lens")
@@ -387,7 +466,7 @@ fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, St
     };
 
     let packed = crate::codebase_index::pack_context_with_lens(
-        root,
+        &root,
         query,
         token_budget,
         max_files,
@@ -399,14 +478,25 @@ fn handle_query_codebase(args: &Value, folders: &[PathBuf]) -> Result<String, St
             root.display()
         ))
     } else {
-        Ok(packed)
+        for rel_path in extract_packed_paths(&packed) {
+            crate::codebase_index::record_telemetry_access(
+                &root,
+                rel_path,
+                "search",
+                None,
+                Some(query),
+            );
+        }
+        Ok(format!(
+            "{packed}\n(Tip: inspect specific symbols/ranges with `ast_slice` or `slice_bytes` instead of reading whole files.)"
+        ))
     }
 }
 
 fn describe_query_index_sql() -> Value {
     json!({
         "name": QUERY_INDEX_SQL_TOOL,
-        "description": "Run a read-only SQL query (SELECT/WITH) over the primary project's SQLite codebase index and return compact TOON tabular rows.",
+        "description": "Run a read-only SQL query (SELECT/WITH) over the active repo/worktree's SQLite index.db and return compact TOON rows.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -417,6 +507,10 @@ fn describe_query_index_sql() -> Value {
                 "max_rows": {
                     "type": "integer",
                     "description": "Optional maximum number of rows to return (default 50, clamped to 1..=100)."
+                },
+                "worktree": {
+                    "type": "string",
+                    "description": "Optional absolute path of a Git worktree of an open project folder."
                 }
             },
             "required": ["sql"]
@@ -424,10 +518,12 @@ fn describe_query_index_sql() -> Value {
     })
 }
 
-fn handle_query_index_sql(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
-    let Some(root) = folders.first() else {
-        return Err("No project folder is open for this thread.".to_owned());
-    };
+fn handle_query_index_sql(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    let root = resolve_target_root(args, base_folders, active_worktrees)?;
     let sql = args
         .get("sql")
         .and_then(Value::as_str)
@@ -439,38 +535,86 @@ fn handle_query_index_sql(args: &Value, folders: &[PathBuf]) -> Result<String, S
         .and_then(Value::as_u64)
         .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
         .unwrap_or(50);
-    crate::codebase_index::query_index_sql(root, sql, max_rows)
+    let result = crate::codebase_index::query_index_sql(&root, sql, max_rows)?;
+    crate::codebase_index::record_telemetry_access(&root, ".", "sql", None, Some(sql));
+    Ok(result)
 }
 
 fn describe_get_machine_ir() -> Value {
     json!({
         "name": GET_MACHINE_IR_TOOL,
-        "description": "Export the primary project's deterministic #IR1 Machine IR map (@F files, @E import edges, @S symbols with byte_start+byte_len) after an incremental index sync.",
+        "description": "Export the active repo/worktree's compact #IR1 map (@F files, @E edges, @S symbols with byte_start+byte_len). Capped at 24 KB by default—pass `path_prefix` (e.g. 'src/services/') on large repos and pair with `slice_bytes` instead of full-file reads.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
-            "additionalProperties": false
+            "properties": {
+                "path_prefix": {
+                    "type": "string",
+                    "description": "Optional relative directory/file prefix (e.g. 'src/services/') to scope the IR output on large repos."
+                },
+                "include_symbols": {
+                    "type": "boolean",
+                    "description": "Whether to include the @S symbol byte-offset table (default true; set false for a file/edge-only overview)."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Optional byte cap for the IR payload (default 24576, clamped to 2048..=65536)."
+                },
+                "worktree": {
+                    "type": "string",
+                    "description": "Optional absolute path of a Git worktree of an open project folder."
+                }
+            }
         }
     })
 }
 
-fn handle_get_machine_ir(folders: &[PathBuf]) -> Result<String, String> {
-    let Some(root) = folders.first() else {
-        return Err("No project folder is open for this thread.".to_owned());
-    };
-    crate::codebase_index::export_machine_ir(root)
+fn handle_get_machine_ir(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    let root = resolve_target_root(args, base_folders, active_worktrees)?;
+    let path_prefix = args
+        .get("path_prefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_symbols = args
+        .get("include_symbols")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(24_576)
+        .clamp(2_048, 65_536);
+    let out = crate::codebase_index::export_machine_ir_filtered(
+        &root,
+        path_prefix,
+        include_symbols,
+        Some(max_bytes),
+    )?;
+    crate::codebase_index::record_telemetry_access(
+        &root,
+        path_prefix.unwrap_or("."),
+        "ir",
+        None,
+        path_prefix,
+    );
+    Ok(out)
 }
 
 fn describe_slice_bytes() -> Value {
     json!({
         "name": SLICE_BYTES_TOOL,
-        "description": "O(1) byte-range slice of a file inside the primary project root (capped at 16 KB). Pairs with @S byte_start+byte_len entries from get_machine_ir.",
+        "description": "O(1) byte-range read in the active repo/worktree (16 KB single / 32 KB batch). Pass (`path`, `byte_start`, `byte_len`) or `slices: [...]` (up to 8) to fetch multiple get_machine_ir symbols in one call.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Project-relative file path."
+                    "description": "Project-relative or absolute worktree file path (for single-slice calls)."
                 },
                 "byte_start": {
                     "type": "integer",
@@ -479,18 +623,37 @@ fn describe_slice_bytes() -> Value {
                 "byte_len": {
                     "type": "integer",
                     "description": "Number of bytes to read (capped at 16384)."
+                },
+                "slices": {
+                    "type": "array",
+                    "description": "Optional batch of up to 8 byte slices (`{path, byte_start, byte_len, worktree?}`) fetched in a single call to eliminate sequential round-trips.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "byte_start": {"type": "integer"},
+                            "byte_len": {"type": "integer"},
+                            "worktree": {"type": "string"}
+                        },
+                        "required": ["path", "byte_start", "byte_len"]
+                    }
+                },
+                "worktree": {
+                    "type": "string",
+                    "description": "Optional absolute path of a Git worktree of an open project folder."
                 }
-            },
-            "required": ["path", "byte_start", "byte_len"]
+            }
         }
     })
 }
 
-fn handle_slice_bytes(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
-    let Some(root) = folders.first() else {
-        return Err("No project folder is open for this thread.".to_owned());
-    };
-    let path = args
+fn handle_single_slice_bytes(
+    args: &Value,
+    default_worktree: Option<&str>,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    let raw_path = args
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -505,9 +668,96 @@ fn handle_slice_bytes(args: &Value, folders: &[PathBuf]) -> Result<String, Strin
         .and_then(Value::as_u64)
         .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
         .ok_or_else(|| "`byte_len` must be a non-negative integer.".to_owned())?;
-    let out = crate::codebase_index::slice_by_bytes(root, path, byte_start, byte_len)?;
-    crate::codebase_index::record_telemetry_access(root, path, "read", None, None);
+
+    let req = Path::new(raw_path);
+    let (root, rel_path) = if req.is_absolute()
+        && let Some(parent) = req.parent().and_then(Path::to_str)
+        && let Ok(report) = resolve(base_folders, None, parent)
+    {
+        let wt_root = report.worktree.unwrap_or(report.folder);
+        let canon_root = std::fs::canonicalize(&wt_root).unwrap_or_else(|_| wt_root.clone());
+        let canon_req = std::fs::canonicalize(req).unwrap_or_else(|_| req.to_path_buf());
+        let rel = canon_req
+            .strip_prefix(&canon_root)
+            .map_err(|_| "Path resolves outside project root.".to_owned())?
+            .to_string_lossy()
+            .into_owned();
+        (wt_root, rel)
+    } else if args
+        .get("worktree")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        (
+            resolve_target_root(args, base_folders, active_worktrees)?,
+            raw_path.to_owned(),
+        )
+    } else if let Some(wt) = default_worktree {
+        let fallback = json!({ "worktree": wt });
+        (
+            resolve_target_root(&fallback, base_folders, active_worktrees)?,
+            raw_path.to_owned(),
+        )
+    } else {
+        (
+            resolve_target_root(args, base_folders, active_worktrees)?,
+            raw_path.to_owned(),
+        )
+    };
+
+    let out = crate::codebase_index::slice_by_bytes(&root, &rel_path, byte_start, byte_len)?;
+    crate::codebase_index::record_telemetry_access(&root, &rel_path, "read", None, None);
     Ok(out)
+}
+
+fn handle_slice_bytes(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    if let Some(items) = args.get("slices").and_then(Value::as_array) {
+        if items.is_empty() {
+            return Err("`slices` must contain at least one item.".to_owned());
+        }
+        let default_wt = args
+            .get("worktree")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let take = items.len().min(MAX_BATCH_SLICES);
+        let mut out = String::new();
+        for (i, item) in items.iter().take(take).enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let label = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing path>");
+            let block = match handle_single_slice_bytes(item, default_wt, base_folders, active_worktrees) {
+                Ok(text) => format!("=== [{}/{}] {label} ===\n{text}\n", i + 1, take),
+                Err(err) => format!("=== [{}/{}] {label} [error] ===\n{err}\n", i + 1, take),
+            };
+            if out.len() + block.len() > MAX_BATCH_OUTPUT_BYTES {
+                out.push_str(&format!(
+                    "... [batch capped at {} bytes; {}/{} slices returned]\n",
+                    MAX_BATCH_OUTPUT_BYTES, i, take
+                ));
+                break;
+            }
+            out.push_str(&block);
+        }
+        if items.len() > MAX_BATCH_SLICES {
+            out.push_str(&format!(
+                "... [clipped to first {MAX_BATCH_SLICES} of {} requested slices]\n",
+                items.len()
+            ));
+        }
+        return Ok(out);
+    }
+
+    handle_single_slice_bytes(args, None, base_folders, active_worktrees)
 }
 
 const AST_SLICE_MAX_LINES: usize = 160;
@@ -516,18 +766,70 @@ const AST_SLICE_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 fn describe_ast_slice() -> Value {
     json!({
         "name": AST_SLICE_TOOL,
-        "description": "Read a symbol, line range, or L1 outline of a file in the project or companion roots without loading the whole file.",
+        "description": "Read a symbol, line range, or numbered L1 outline without loading whole files. Pass `path` (plus `symbol`/`start_line`/`end_line`) or `slices: [...]` (up to 8) to batch reads in one call.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative or absolute path inside a project or companion folder."},
+                "path": {"type": "string", "description": "Relative or absolute path inside a project, active worktree, or companion folder (for single-slice calls)."},
                 "symbol": {"type": "string", "description": "Optional symbol name (fn, struct, enum, class, def, etc.) to slice."},
                 "start_line": {"type": "integer", "description": "Optional 1-based start line (capped at 160 lines)."},
-                "end_line": {"type": "integer", "description": "Optional 1-based end line (capped at 160 lines)."}
-            },
-            "required": ["path"]
+                "end_line": {"type": "integer", "description": "Optional 1-based end line (capped at 160 lines)."},
+                "slices": {
+                    "type": "array",
+                    "description": "Optional batch of up to 8 slice requests (`{path, symbol?, start_line?, end_line?, worktree?}`) fetched in one MCP call to eliminate sequential round-trips.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "symbol": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "worktree": {"type": "string"}
+                        },
+                        "required": ["path"]
+                    }
+                },
+                "worktree": {"type": "string", "description": "Optional absolute path of a Git worktree of an open project folder."}
+            }
         }
     })
+}
+
+fn describe_review_context() -> Value {
+    json!({
+        "name": REVIEW_CONTEXT_TOOL,
+        "description": "One-shot cold-review bundle for the active repo/worktree: changed/untracked files, bounded diff summary, numbered new-file outlines, and covering tests. Call first before batched ast_slice reads.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Optional byte cap for the review bundle (default 24576, clamped to 4096..=65536)."
+                },
+                "worktree": {
+                    "type": "string",
+                    "description": "Optional absolute path of a Git worktree of an open project folder."
+                }
+            }
+        }
+    })
+}
+
+fn handle_review_context(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    let root = resolve_target_root(args, base_folders, active_worktrees)?;
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(24_576)
+        .clamp(4_096, 65_536);
+    let out = crate::codebase_index::build_review_context(&root, max_bytes)?;
+    crate::codebase_index::record_telemetry_access(&root, ".", "review", None, None);
+    Ok(out)
 }
 
 fn describe_read_spill() -> Value {
@@ -650,12 +952,67 @@ fn format_line_slice(
     out.join("\n")
 }
 
-fn handle_ast_slice(args: &Value, folders: &[PathBuf]) -> Result<String, String> {
+fn ast_slice_roots(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::new();
+    if args
+        .get("worktree")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        roots.push(resolve_target_root(args, base_folders, active_worktrees)?);
+    }
+    for folder in effective_folders(base_folders, active_worktrees) {
+        if !roots.contains(&folder) {
+            roots.push(folder);
+        }
+    }
+    for folder in base_folders {
+        if !roots.contains(folder) {
+            roots.push(folder.clone());
+        }
+    }
+    Ok(roots)
+}
+
+fn handle_single_ast_slice(
+    args: &Value,
+    default_worktree: Option<&str>,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "`path` is required.".to_owned())?;
-    let (resolved_root, rel_path, content) = resolve_file_in_roots(raw_path, folders)?;
+    let mut search_roots = if args
+        .get("worktree")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        ast_slice_roots(args, base_folders, active_worktrees)?
+    } else if let Some(wt) = default_worktree {
+        let fallback = json!({ "worktree": wt });
+        ast_slice_roots(&fallback, base_folders, active_worktrees)?
+    } else {
+        ast_slice_roots(args, base_folders, active_worktrees)?
+    };
+    let req_path = Path::new(raw_path.trim());
+    if req_path.is_absolute()
+        && let Some(parent) = req_path.parent().and_then(Path::to_str)
+        && let Ok(report) = resolve(base_folders, None, parent)
+    {
+        let wt_root = report.worktree.unwrap_or(report.folder);
+        if !search_roots.contains(&wt_root) {
+            search_roots.insert(0, wt_root);
+        }
+    }
+    let (resolved_root, rel_path, content) = resolve_file_in_roots(raw_path, &search_roots)?;
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
@@ -693,7 +1050,9 @@ fn handle_ast_slice(args: &Value, folders: &[PathBuf]) -> Result<String, String>
     }
 
     if start_line.is_none() && end_line.is_none() {
-        return Ok(crate::codebase_index::extract_l1(&rel_path, &content));
+        return Ok(crate::codebase_index::extract_numbered_outline(
+            &rel_path, &content,
+        ));
     }
 
     if total_lines == 0 {
@@ -716,6 +1075,55 @@ fn handle_ast_slice(args: &Value, folders: &[PathBuf]) -> Result<String, String>
     Ok(format_line_slice(&rel_path, &lines, start, end, None))
 }
 
+fn handle_ast_slice(
+    args: &Value,
+    base_folders: &[PathBuf],
+    active_worktrees: &HashMap<PathBuf, PathBuf>,
+) -> Result<String, String> {
+    if let Some(items) = args.get("slices").and_then(Value::as_array) {
+        if items.is_empty() {
+            return Err("`slices` must contain at least one item.".to_owned());
+        }
+        let default_wt = args
+            .get("worktree")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let take = items.len().min(MAX_BATCH_SLICES);
+        let mut out = String::new();
+        for (i, item) in items.iter().take(take).enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let label = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing path>");
+            let block = match handle_single_ast_slice(item, default_wt, base_folders, active_worktrees) {
+                Ok(text) => format!("=== [{}/{}] {label} ===\n{text}\n", i + 1, take),
+                Err(err) => format!("=== [{}/{}] {label} [error] ===\n{err}\n", i + 1, take),
+            };
+            if out.len() + block.len() > MAX_BATCH_OUTPUT_BYTES {
+                out.push_str(&format!(
+                    "... [batch capped at {} bytes; {}/{} slices returned]\n",
+                    MAX_BATCH_OUTPUT_BYTES, i, take
+                ));
+                break;
+            }
+            out.push_str(&block);
+        }
+        if items.len() > MAX_BATCH_SLICES {
+            out.push_str(&format!(
+                "... [clipped to first {MAX_BATCH_SLICES} of {} requested slices]\n",
+                items.len()
+            ));
+        }
+        return Ok(out);
+    }
+
+    handle_single_ast_slice(args, None, base_folders, active_worktrees)
+}
+
 fn handle_read_spill(args: &Value) -> Result<String, String> {
     let handle = args
         .get("handle")
@@ -735,8 +1143,31 @@ fn handle_read_spill(args: &Value) -> Result<String, String> {
     crate::spill_firewall::query_spill(handle, start_line, end_line, query)
 }
 
-/// Answer one JSON-RPC message; `None` for notifications.
+#[cfg(test)]
 fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) -> Option<Value> {
+    let mut active_worktrees = HashMap::new();
+    handle_with_state(message, socket, thread, folders, &mut active_worktrees)
+}
+
+/// Answer one JSON-RPC message; `None` for notifications.
+fn handle_with_state(
+    message: &Value,
+    socket: &Path,
+    thread: usize,
+    folders: &[PathBuf],
+    active_worktrees: &mut HashMap<PathBuf, PathBuf>,
+) -> Option<Value> {
+    handle_with_options(message, socket, thread, folders, active_worktrees, true)
+}
+
+fn handle_with_options(
+    message: &Value,
+    socket: &Path,
+    thread: usize,
+    folders: &[PathBuf],
+    active_worktrees: &mut HashMap<PathBuf, PathBuf>,
+    indexer_enabled: bool,
+) -> Option<Value> {
     let id = message.get("id")?.clone();
     let method = message["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -751,11 +1182,14 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             if !folders.is_empty() {
                 tools.push(describe());
                 tools.extend(describe_prototypes());
-                tools.push(describe_query_codebase());
-                tools.push(describe_query_index_sql());
-                tools.push(describe_get_machine_ir());
-                tools.push(describe_slice_bytes());
-                tools.push(describe_ast_slice());
+                if indexer_enabled {
+                    tools.push(describe_query_codebase());
+                    tools.push(describe_query_index_sql());
+                    tools.push(describe_get_machine_ir());
+                    tools.push(describe_slice_bytes());
+                    tools.push(describe_ast_slice());
+                    tools.push(describe_review_context());
+                }
             }
             tools.push(describe_read_spill());
             if folders.len() > 1 {
@@ -763,8 +1197,32 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             }
             json!({"tools": tools})
         }
+        "tools/call"
+            if !indexer_enabled
+                && matches!(
+                    message["params"]["name"].as_str(),
+                    Some(
+                        QUERY_CODEBASE_TOOL
+                            | QUERY_INDEX_SQL_TOOL
+                            | GET_MACHINE_IR_TOOL
+                            | SLICE_BYTES_TOOL
+                            | AST_SLICE_TOOL
+                            | REVIEW_CONTEXT_TOOL
+                    )
+                ) =>
+        {
+            tool_result(Err(
+                "Codebase indexer tools are disabled in Settings.".to_owned()
+            ))
+        }
         "tools/call" if message["params"]["name"] == AST_SLICE_TOOL => {
-            let outcome = handle_ast_slice(&message["params"]["arguments"], folders);
+            let outcome =
+                handle_ast_slice(&message["params"]["arguments"], folders, active_worktrees);
+            tool_result(outcome)
+        }
+        "tools/call" if message["params"]["name"] == REVIEW_CONTEXT_TOOL => {
+            let outcome =
+                handle_review_context(&message["params"]["arguments"], folders, active_worktrees);
             tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == READ_SPILL_TOOL => {
@@ -772,19 +1230,23 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == QUERY_CODEBASE_TOOL => {
-            let outcome = handle_query_codebase(&message["params"]["arguments"], folders);
+            let outcome =
+                handle_query_codebase(&message["params"]["arguments"], folders, active_worktrees);
             tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == QUERY_INDEX_SQL_TOOL => {
-            let outcome = handle_query_index_sql(&message["params"]["arguments"], folders);
+            let outcome =
+                handle_query_index_sql(&message["params"]["arguments"], folders, active_worktrees);
             tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == GET_MACHINE_IR_TOOL => {
-            let outcome = handle_get_machine_ir(folders);
+            let outcome =
+                handle_get_machine_ir(&message["params"]["arguments"], folders, active_worktrees);
             tool_result(outcome)
         }
         "tools/call" if message["params"]["name"] == SLICE_BYTES_TOOL => {
-            let outcome = handle_slice_bytes(&message["params"]["arguments"], folders);
+            let outcome =
+                handle_slice_bytes(&message["params"]["arguments"], folders, active_worktrees);
             tool_result(outcome)
         }
         "tools/call"
@@ -793,10 +1255,11 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
                 .is_some_and(crate::companion::is_companion_tool) =>
         {
             let name = message["params"]["name"].as_str().unwrap_or_default();
+            let eff = effective_folders(folders, active_worktrees);
             let outcome = crate::companion::handle_tool_call(
                 name,
                 &message["params"]["arguments"],
-                folders,
+                &eff,
             )
             .map(|(text, maybe_edited_root)| {
                 if let Some(folder) = maybe_edited_root {
@@ -841,9 +1304,17 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
                     resolve(folders, args["folder"].as_str(), worktree).and_then(|mut report| {
                         report.thread = thread;
                         send(socket, &Message::Worktree(report.clone()))?;
+                        match &report.worktree {
+                            Some(w) => {
+                                active_worktrees.insert(report.folder.clone(), w.clone());
+                            }
+                            None => {
+                                active_worktrees.remove(&report.folder);
+                            }
+                        }
                         Ok(match &report.worktree {
                             Some(w) => format!(
-                                "Recorded: {} is being worked on in {}.",
+                                "Recorded: {} is being worked on in {} (codebase index tools now target this worktree).",
                                 report.folder.display(),
                                 w.display()
                             ),
@@ -874,21 +1345,33 @@ fn tool_result(outcome: Result<String, String>) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": error})
 }
 
-/// Run as the tool server: `FLAG socket thread folder…`, MCP over stdio.
+/// Run as the tool server: `FLAG [--no-codebase-indexer] socket thread folder…`, MCP over stdio.
 pub fn serve(args: &[String]) {
-    let (Some(socket), Some(thread)) = (args.first(), args.get(1).and_then(|t| t.parse().ok()))
+    let (indexer_enabled, rest) = match args.first().map(String::as_str) {
+        Some(NO_INDEXER_FLAG) => (false, &args[1..]),
+        _ => (true, args),
+    };
+    let (Some(socket), Some(thread)) = (rest.first(), rest.get(1).and_then(|t| t.parse().ok()))
     else {
-        eprintln!("usage: chat {FLAG} <socket> <thread> <folder>…");
+        eprintln!("usage: chat {FLAG} [{NO_INDEXER_FLAG}] <socket> <thread> <folder>…");
         std::process::exit(2);
     };
-    let folders: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+    let folders: Vec<PathBuf> = rest[2..].iter().map(PathBuf::from).collect();
+    let mut active_worktrees = HashMap::new();
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(reply) = handle(&message, Path::new(socket), thread, &folders) {
+        if let Some(reply) = handle_with_options(
+            &message,
+            Path::new(socket),
+            thread,
+            &folders,
+            &mut active_worktrees,
+            indexer_enabled,
+        ) {
             let _ = writeln!(out, "{reply}");
             let _ = out.flush();
         }
@@ -996,6 +1479,7 @@ mod tests {
                 GET_MACHINE_IR_TOOL,
                 SLICE_BYTES_TOOL,
                 AST_SLICE_TOOL,
+                REVIEW_CONTEXT_TOOL,
                 READ_SPILL_TOOL,
             ]
         );
@@ -1404,5 +1888,505 @@ mod tests {
         assert!(!text.contains("pub fn helper"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn set_worktree_routes_indexer_tools_and_logs_access_to_active_worktree() {
+        let root = repo();
+        let main = root.join("main");
+        let side = root.join("side");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        std::fs::create_dir_all(side.join("src")).unwrap();
+        std::fs::write(
+            main.join("src/main_only.rs"),
+            "pub fn main_only_symbol() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            side.join("src/side_only.rs"),
+            "pub fn side_only_symbol() -> usize {\n    42\n}\n",
+        )
+        .unwrap();
+
+        let sock_path = root.join("mock.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(2) {
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                let _ = (&stream).write_all(b"{\"Ok\":\"\"}\n");
+            }
+        });
+
+        let folders = [main.clone()];
+        let mut active_worktrees = HashMap::new();
+
+        // Explicit `worktree` arg routes before `set_worktree` is called.
+        let explicit = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": QUERY_CODEBASE_TOOL,
+                    "arguments": {
+                        "query": "side_only_symbol",
+                        "worktree": side.to_string_lossy()
+                    }
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(explicit["result"]["isError"], false);
+        assert!(
+            explicit["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("src/side_only.rs")
+        );
+
+        // Reject arbitrary non-worktree path.
+        let rejected = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": QUERY_CODEBASE_TOOL,
+                    "arguments": {
+                        "query": "side_only_symbol",
+                        "worktree": std::env::temp_dir().to_string_lossy()
+                    }
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(rejected["result"]["isError"], true);
+
+        // Call `set_worktree` to switch the active root to `side`.
+        let switched = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL,
+                    "arguments": {"worktree": side.to_string_lossy()}
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(switched["result"]["isError"], false);
+
+        // Now `query_codebase`, `get_machine_ir`, `ast_slice`, and `query_index_sql`
+        // should all target `side` without passing `worktree`.
+        let qc = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": QUERY_CODEBASE_TOOL,
+                    "arguments": {"query": "side_only_symbol"}
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(qc["result"]["isError"], false);
+        let qc_text = qc["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(qc_text.contains("src/side_only.rs"));
+        assert!(qc_text.contains("ast_slice"));
+
+        let ir = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {"name": GET_MACHINE_IR_TOOL, "arguments": {}}
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(ir["result"]["isError"], false);
+        assert!(
+            ir["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("src/side_only.rs")
+        );
+
+        let slice = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "tools/call",
+                "params": {
+                    "name": AST_SLICE_TOOL,
+                    "arguments": {"path": "src/side_only.rs", "symbol": "side_only_symbol"}
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(slice["result"]["isError"], false);
+        assert!(
+            slice["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pub fn side_only_symbol")
+        );
+
+        // Verify `access_log` recorded events in `side`'s index.db, not `main`'s.
+        let sql = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 46,
+                "method": "tools/call",
+                "params": {
+                    "name": QUERY_INDEX_SQL_TOOL,
+                    "arguments": {"sql": "SELECT file_path, action FROM access_log ORDER BY id"}
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(sql["result"]["isError"], false);
+        let sql_text = sql["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(sql_text.contains("src/side_only.rs"));
+        assert!(sql_text.contains("search"));
+        assert!(sql_text.contains("read"));
+
+        // Returning to `main` restores `main` as the active root.
+        let back = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 47,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL,
+                    "arguments": {"worktree": main.to_string_lossy()}
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(back["result"]["isError"], false);
+
+        let qc_main = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 48,
+                "method": "tools/call",
+                "params": {
+                    "name": QUERY_CODEBASE_TOOL,
+                    "arguments": {"query": "main_only_symbol"}
+                }
+            }),
+            &sock_path,
+            7,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(qc_main["result"]["isError"], false);
+        assert!(
+            qc_main["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("src/main_only.rs")
+        );
+
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_indexer_omits_mcp_tools_and_rejects_calls() {
+        let root = repo();
+        let main = root.join("main");
+        let sock_path = root.join("unused.sock");
+        let folders = vec![main.clone()];
+        let mut active_worktrees = HashMap::new();
+
+        let cli = args_with_options(&sock_path, 3, &folders, false);
+        assert_eq!(cli[0], FLAG);
+        assert_eq!(cli[1], NO_INDEXER_FLAG);
+
+        let listed = handle_with_options(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            &sock_path,
+            3,
+            &folders,
+            &mut active_worktrees,
+            false,
+        )
+        .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&TITLE_TOOL));
+        assert!(names.contains(&TOOL));
+        assert!(!names.contains(&QUERY_CODEBASE_TOOL));
+        assert!(!names.contains(&QUERY_INDEX_SQL_TOOL));
+        assert!(!names.contains(&GET_MACHINE_IR_TOOL));
+        assert!(!names.contains(&SLICE_BYTES_TOOL));
+        assert!(!names.contains(&AST_SLICE_TOOL));
+        assert!(!names.contains(&REVIEW_CONTEXT_TOOL));
+
+        let rejected = handle_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": GET_MACHINE_IR_TOOL, "arguments": {}}
+            }),
+            &sock_path,
+            3,
+            &folders,
+            &mut active_worktrees,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rejected["result"]["isError"], true);
+        assert!(
+            rejected["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ast_slice_outline_is_numbered_and_slice_bytes_resolves_abs_worktree_path() {
+        let root = repo();
+        let main = root.join("main");
+        let side = root.join("side");
+        std::fs::create_dir_all(side.join("src")).unwrap();
+        let content = "pub fn first() -> usize {\n    1\n}\npub fn second() -> usize {\n    2\n}\n";
+        let side_file = side.join("src/mod.rs");
+        std::fs::write(&side_file, content).unwrap();
+
+        let sock_path = root.join("unused.sock");
+        let folders = vec![main.clone()];
+        let mut active_worktrees = HashMap::new();
+
+        // Default ast_slice outline includes 1-based `L<line>:` coordinates.
+        let outline = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": AST_SLICE_TOOL,
+                    "arguments": {"path": side_file.to_string_lossy()}
+                }
+            }),
+            &sock_path,
+            9,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(outline["result"]["isError"], false);
+        let outline_text = outline["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(outline_text.contains("L1:"), "expected numbered outline, got: {outline_text}");
+        assert!(outline_text.contains("L4:"), "expected numbered outline, got: {outline_text}");
+
+        // `slice_bytes` auto-resolves an absolute path inside the sibling worktree.
+        let offset = content.find("pub fn second").unwrap() as u64;
+        let sliced = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": SLICE_BYTES_TOOL,
+                    "arguments": {
+                        "path": side_file.to_string_lossy(),
+                        "byte_start": offset,
+                        "byte_len": 32
+                    }
+                }
+            }),
+            &sock_path,
+            9,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(sliced["result"]["isError"], false);
+        assert!(
+            sliced["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("pub fn second")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_ast_slice_batch_slice_bytes_and_review_context_work_in_one_call() {
+        let root = repo();
+        let main = root.join("main");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        std::fs::create_dir_all(main.join("tests")).unwrap();
+        let file_a = "pub fn alpha() -> usize {\n    11\n}\n";
+        let file_b = "pub fn beta() -> usize {\n    22\n}\n";
+        std::fs::write(main.join("src/billing.rs"), file_a).unwrap();
+        std::fs::write(main.join("src/ledger.rs"), file_b).unwrap();
+        std::fs::write(main.join("tests/billing_test.rs"), "use crate::billing::alpha;\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&main)
+                .args(["add", "src/billing.rs", "tests/billing_test.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&main)
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--no-verify",
+                    "-q",
+                    "-m",
+                    "base",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Modify tracked `src/billing.rs` and leave `src/ledger.rs` untracked.
+        let file_a_mod = "pub fn alpha() -> usize {\n    99\n}\n";
+        std::fs::write(main.join("src/billing.rs"), file_a_mod).unwrap();
+
+        let sock_path = root.join("unused.sock");
+        let folders = vec![main.clone()];
+        let mut active_worktrees = HashMap::new();
+
+        // Batch `ast_slice` fetches two symbols + surfaces an inline error without aborting the batch.
+        let batch_ast = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": AST_SLICE_TOOL,
+                    "arguments": {
+                        "slices": [
+                            {"path": "src/billing.rs", "symbol": "alpha"},
+                            {"path": "src/ledger.rs", "symbol": "beta"},
+                            {"path": "src/missing.rs", "symbol": "nope"}
+                        ]
+                    }
+                }
+            }),
+            &sock_path,
+            11,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(batch_ast["result"]["isError"], false);
+        let ast_text = batch_ast["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ast_text.contains("99"));
+        assert!(ast_text.contains("22"));
+        assert!(ast_text.contains("[error]"));
+
+        // Batch `slice_bytes` fetches both files in one round-trip.
+        let batch_bytes = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": SLICE_BYTES_TOOL,
+                    "arguments": {
+                        "slices": [
+                            {"path": "src/billing.rs", "byte_start": 0, "byte_len": 24},
+                            {"path": "src/ledger.rs", "byte_start": 0, "byte_len": 24}
+                        ]
+                    }
+                }
+            }),
+            &sock_path,
+            11,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(batch_bytes["result"]["isError"], false);
+        let bytes_text = batch_bytes["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(bytes_text.contains("pub fn alpha()"));
+        assert!(bytes_text.contains("pub fn beta()"));
+
+        // `review_context` bundles tracked diff summary, untracked numbered outline, and covering test.
+        let rev = handle_with_state(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": REVIEW_CONTEXT_TOOL,
+                    "arguments": {}
+                }
+            }),
+            &sock_path,
+            11,
+            &folders,
+            &mut active_worktrees,
+        )
+        .unwrap();
+        assert_eq!(rev["result"]["isError"], false);
+        let rev_text = rev["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(rev_text.contains("src/billing.rs"));
+        assert!(rev_text.contains("[NEW] src/ledger.rs"));
+        assert!(rev_text.contains("tests/billing_test.rs"));
+        assert!(rev_text.contains("L1:"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
