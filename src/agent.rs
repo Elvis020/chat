@@ -1238,6 +1238,7 @@ fn project_priming_text(
         return (None, None);
     }
     let codebase_index = codebase_index_session_text(root, options);
+    let tier1_playbook = crate::store::tier1_snapshot_for_project(root);
     let context_pack = if codebase_index.is_none() && is_fresh_thread {
         let pack = crate::context_pack::cached_context_pack(root);
         (!pack.summary.trim().is_empty()).then(|| format!("Project context pack:\n{}", pack.summary))
@@ -1258,17 +1259,17 @@ fn project_priming_text(
     };
     if let Some(index_text) = codebase_index {
         return (
-            join_blocks(vec![Some(index_text), companion_priming]),
+            join_blocks(vec![Some(index_text), tier1_playbook, companion_priming]),
             None,
         );
     }
     if let Some(pack_text) = context_pack {
         return (
-            None,
+            tier1_playbook,
             join_blocks(vec![Some(pack_text), companion_priming]),
         );
     }
-    (None, companion_priming)
+    (tier1_playbook, companion_priming)
 }
 
 fn disabled_skill_names(disabled_skills: &[PathBuf]) -> Vec<String> {
@@ -1409,6 +1410,7 @@ fn build_mcp_servers(
     tool: Option<Vec<String>>,
     revisit_mcp: Option<(PathBuf, Vec<String>)>,
     options: &LaunchOptions,
+    project_root: Option<&Path>,
 ) -> Vec<McpServer> {
     let is_disabled = |name: &str| options.disabled_mcp_servers.iter().any(|s| s == name);
     let current_exe = std::env::current_exe().ok();
@@ -1445,6 +1447,13 @@ fn build_mcp_servers(
             )];
             if options.disable_spill_firewall {
                 env.push(EnvVariable::new("CHAT_SPILL_FIREWALL", "0"));
+            } else if let Some(policy) =
+                project_root.and_then(crate::store::project_policy_for_root)
+            {
+                env.push(EnvVariable::new(
+                    crate::mcp_proxy::SPILL_THRESHOLD_ENV,
+                    policy.spill_threshold_bytes.to_string(),
+                ));
             }
             servers.push(McpServer::Stdio(
                 McpServerStdio::new("mcp-proxy", exe)
@@ -1536,7 +1545,7 @@ async fn run(
         }
     }
     // This app, started again as an MCP server, offers the agent its tools.
-    let servers = build_mcp_servers(tool, revisit_mcp.clone(), &options);
+    let servers = build_mcp_servers(tool, revisit_mcp.clone(), &options, Some(&cwd));
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let ztk_fallback = needs_ztk_fallback_guidance(&spec, ztk_bin.is_some(), home.as_deref());
     let meta = session_meta_with_guidance(
@@ -3553,7 +3562,7 @@ mod tests {
             disabled_mcp_servers: vec![crate::revisit::SERVER_NAME.to_string()],
             ..Default::default()
         };
-        let servers = build_mcp_servers(None, revisit.clone(), &disabled_opts);
+        let servers = build_mcp_servers(None, revisit.clone(), &disabled_opts, None);
         assert!(servers.is_empty());
 
         // Enabled mcp_proxy routes revisit through current_exe with --mcp-proxy flag.
@@ -3561,7 +3570,7 @@ mod tests {
             mcp_proxy: true,
             ..Default::default()
         };
-        let servers = build_mcp_servers(None, revisit.clone(), &proxy_opts);
+        let servers = build_mcp_servers(None, revisit.clone(), &proxy_opts, None);
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(stdio) => {
@@ -3576,7 +3585,7 @@ mod tests {
 
         // Without mcp_proxy, revisit is attached directly.
         let direct_opts = LaunchOptions::default();
-        let servers = build_mcp_servers(None, revisit, &direct_opts);
+        let servers = build_mcp_servers(None, revisit, &direct_opts, None);
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(stdio) => {
@@ -3597,7 +3606,7 @@ mod tests {
             disable_spill_firewall: true,
             ..Default::default()
         };
-        let servers = build_mcp_servers(None, revisit, &opts);
+        let servers = build_mcp_servers(None, revisit, &opts, None);
         assert_eq!(servers.len(), 1);
         match &servers[0] {
             McpServer::Stdio(stdio) => {

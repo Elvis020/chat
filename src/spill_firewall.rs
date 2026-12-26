@@ -210,7 +210,13 @@ pub fn spill_text(label: &str, text: &str) -> SpillSummary {
 /// Pass `text` through unchanged if within `SPILL_THRESHOLD_BYTES`; otherwise spill
 /// it to disk and return a compact summary pointing to the spill handle.
 pub fn spill_if_large(label: &str, text: &str) -> String {
-    if text.len() <= SPILL_THRESHOLD_BYTES {
+    spill_if_large_with_threshold(label, text, SPILL_THRESHOLD_BYTES)
+}
+
+/// Policy-aware variant of [`spill_if_large`] using a per-project learned byte threshold.
+pub fn spill_if_large_with_threshold(label: &str, text: &str, threshold_bytes: usize) -> String {
+    let cap = threshold_bytes.clamp(4_096, 24_576);
+    if text.len() <= cap {
         return text.to_owned();
     }
     let summary = spill_text(label, text);

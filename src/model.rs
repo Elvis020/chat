@@ -231,6 +231,41 @@ pub struct TurnRecord {
     pub rebuilt: bool,
     /// Context window tokens reported when this turn closed, when available.
     pub context_used: Option<u64>,
+    /// Active per-project policy hash used during this turn (for before/after attribution).
+    pub policy_version: Option<String>,
+    /// Grounded composite outcome score in [-1.0, 1.0].
+    pub outcome_score: Option<f64>,
+    /// Deterministic shadow-verifier outcome (`Some(true)` = passed, `Some(false)` = failed).
+    pub verifier_passed: Option<bool>,
+}
+
+/// Compute a grounded, deterministic turn outcome score in `[-1.0, 1.0]`.
+pub fn compute_outcome_score(
+    stop: &str,
+    denied: u32,
+    verifier_passed: Option<bool>,
+    reverted: bool,
+    repeated_loop: bool,
+) -> f64 {
+    let mut score = match stop {
+        "finished" => 0.5,
+        "cancelled" | "interrupted" => -0.2,
+        "failed" | "refused" | "limit" => -0.7,
+        _ => 0.0,
+    };
+    if let Some(passed) = verifier_passed {
+        score += if passed { 0.5 } else { -0.5 };
+    }
+    if denied > 0 {
+        score -= 0.15 * (denied.min(3) as f64);
+    }
+    if reverted {
+        score -= 0.6;
+    }
+    if repeated_loop {
+        score -= 0.25;
+    }
+    score.clamp(-1.0, 1.0)
 }
 
 /// Return the canonical telemetry key for a tool call. Recognizes native
@@ -1448,6 +1483,17 @@ impl Thread {
             let model = self.settings.iter().find(|s| s.role == Role::Model).map(|s| s.current_name().to_string());
             models.push((model.unwrap_or_else(|| "Unknown".into()), spent.tokens));
         }
+        let repeated_loop = record
+            .tools
+            .iter()
+            .any(|(kind, calls, _)| crate::trace_learning::is_loop_guard_tag(kind) && *calls >= 6);
+        let outcome_score = Some(compute_outcome_score(
+            stop,
+            record.denied,
+            None,
+            false,
+            repeated_loop,
+        ));
         let record = TurnRecord {
             started_at,
             ended_at: at,
@@ -1457,6 +1503,7 @@ impl Thread {
             currency: self.cost.as_ref().map(|c| c.1.clone()),
             stop,
             context_used: self.usage.map(|(used, _)| used),
+            outcome_score,
             ..record
         };
         self.turn_history.push(record.clone());
@@ -6431,6 +6478,7 @@ mod tests {
             stop: "finished",
             rebuilt: false,
             context_used: None,
+            ..Default::default()
         };
         tally(&blocks, &mut rec);
         let map: std::collections::HashMap<&str, u32> =

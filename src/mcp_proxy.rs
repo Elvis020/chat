@@ -19,6 +19,8 @@ use std::{
 /// The CLI flag that starts the binary as the MCP proxy server.
 pub const FLAG: &str = "--mcp-proxy";
 pub const CONFIG_ENV: &str = "CHAT_MCP_PROXY_SERVERS";
+/// Optional per-project learned spill threshold (bytes) passed from `ProjectPolicy`.
+pub const SPILL_THRESHOLD_ENV: &str = "CHAT_SPILL_THRESHOLD_BYTES";
 
 const DISCOVER_TOOLS: &str = "discover_tools";
 const CALL_TOOL: &str = "call_tool";
@@ -474,7 +476,11 @@ impl ProxyState {
 
 fn maybe_spill(label: &str, text: String) -> String {
     if std::env::var("CHAT_SPILL_FIREWALL").as_deref() != Ok("0") {
-        spill_firewall::spill_if_large(label, &text)
+        let threshold = std::env::var(SPILL_THRESHOLD_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(spill_firewall::SPILL_THRESHOLD_BYTES);
+        spill_firewall::spill_if_large_with_threshold(label, &text, threshold)
     } else {
         text
     }

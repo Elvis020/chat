@@ -537,15 +537,17 @@ impl Workspace {
                         },
                         |col, eff| {
                             let cache_pct = (eff.cache_hit_ratio * 100.0).round() as u32;
-                            let summary = if eff.indexed_vs_raw_tool_ratio > 0.0 {
+                            let mut parts = vec![format!("Cache {cache_pct}%")];
+                            if eff.indexed_vs_raw_tool_ratio > 0.0 {
                                 let idx_pct = (eff.indexed_vs_raw_tool_ratio * 100.0).round() as u32;
-                                format!(
-                                    "Cache {cache_pct}% · Indexed {idx_pct}% · {} turns",
-                                    eff.total_turns
-                                )
-                            } else {
-                                format!("Cache {cache_pct}% · {} turns", eff.total_turns)
-                            };
+                                parts.push(format!("Indexed {idx_pct}%"));
+                            }
+                            if let Some(vp) = eff.verifier_pass_rate {
+                                let vp_pct = (vp * 100.0).round() as u32;
+                                parts.push(format!("Verified {vp_pct}%"));
+                            }
+                            parts.push(format!("{} turns", eff.total_turns));
+                            let summary = parts.join(" · ");
                             col.child(
                                 div()
                                     .font_family(mono())
@@ -2165,6 +2167,7 @@ impl Workspace {
         }
 
         let codebase_index = self.codebase_index_row_flat(cx);
+        let self_tuning_section = self.self_tuning_and_memory_section(cx);
         col()
             .w_full()
             .min_w_0()
@@ -2194,6 +2197,15 @@ impl Workspace {
                         .child(idx),
                 )
             })
+            .when_some(self_tuning_section, |s, tuning| {
+                s.child(
+                    div()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(rgb(colors.row_border))
+                        .child(tuning),
+                )
+            })
             .when(!found.is_empty(), |s| {
                 s.child(
                     col()
@@ -2205,6 +2217,215 @@ impl Workspace {
                         .child(instructions),
                 )
             })
+    }
+
+    /// Compact Self-Tuning Policy & ACE Playbook controls for the Context panel.
+    fn self_tuning_and_memory_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let root_ref = self.current_project().path.as_ref()?;
+        let root_key = root_ref.to_string_lossy();
+        let policy_state = self.policy_cache.get(root_key.as_ref());
+        let now_ms = crate::model::now_ms();
+        let mut visible_bullets: Vec<&crate::ace_memory::AceBullet> = self
+            .ace_bullets_cache
+            .get(root_key.as_ref())
+            .map(|list| {
+                list.iter()
+                    .filter(|b| {
+                        matches!(
+                            b.state,
+                            crate::ace_memory::BulletState::Staged
+                                | crate::ace_memory::BulletState::Active
+                        ) && b.is_valid_at(now_ms)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Show staged bullets needing 1-click review first, then highest-scoring active bullets.
+        visible_bullets.sort_by(|a, b| {
+            let a_staged = a.state != crate::ace_memory::BulletState::Staged;
+            let b_staged = b.state != crate::ace_memory::BulletState::Staged;
+            a_staged
+                .cmp(&b_staged)
+                .then_with(|| b.net_score().cmp(&a.net_score()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        if policy_state.is_none() && visible_bullets.is_empty() {
+            return None;
+        }
+
+        let colors = palette(cx);
+        let mut body = col().w_full().min_w_0().px(px(8.)).py(px(6.)).gap(px(5.));
+
+        if let Some(ps) = policy_state {
+            let spill_kb = ps.active_policy.spill_threshold_bytes / 1024;
+            let mode_label = match ps.active_policy.discovery_mode {
+                crate::self_tuning::DiscoveryMode::IndexedFirst => "indexed",
+                crate::self_tuning::DiscoveryMode::Balanced => "balanced",
+                crate::self_tuning::DiscoveryMode::DirectFirst => "direct",
+            };
+            let status_color = if ps.canary_active {
+                colors.amber
+            } else {
+                colors.quiet
+            };
+            let status_text = if ps.canary_active { "Canary" } else { "Policy" };
+            let can_rollback = ps.parent_policy.is_some();
+
+            body = body.child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::scaled_ui(10.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(status_color))
+                                    .child(status_text),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono())
+                                    .text_size(px(crate::theme::scaled_ui(9.5)))
+                                    .text_color(rgb(colors.muted))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "{} · {mode_label} · {spill_kb}KB",
+                                        ps.active_version
+                                    )),
+                            ),
+                    )
+                    .when(can_rollback, |r| {
+                        r.child(
+                            div()
+                                .id("self-tuning-rollback")
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .bg(rgb(colors.hover))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .text_size(px(crate::theme::scaled_ui(9.5)))
+                                .text_color(rgb(colors.amber))
+                                .hover(|h| h.bg(rgb(colors.selected)))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.rollback_active_project_policy(cx);
+                                }))
+                                .child("Rollback"),
+                        )
+                    }),
+            );
+        }
+
+        if !visible_bullets.is_empty() {
+            let mut list = col().w_full().min_w_0().gap(px(4.));
+            for (idx, b) in visible_bullets.into_iter().take(4).enumerate() {
+                let is_staged = b.state == crate::ace_memory::BulletState::Staged;
+                let badge = if is_staged { "STAGED" } else { "ACTIVE" };
+                let badge_color = if is_staged { colors.amber } else { colors.quiet };
+                let approve_id = b.id.clone();
+                let dismiss_id = b.id.clone();
+                let mut text = b.rule_text.clone();
+                if text.chars().count() > 72 {
+                    text = format!("{}…", text.chars().take(71).collect::<String>());
+                }
+                list = list.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .child(
+                            row()
+                                .min_w_0()
+                                .flex_1()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono())
+                                        .text_size(px(crate::theme::scaled_ui(8.5)))
+                                        .text_color(rgb(badge_color))
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(crate::theme::scaled_ui(10.5)))
+                                        .text_color(rgb(colors.text))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(text),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_shrink_0()
+                                .gap(px(3.))
+                                .when(is_staged, |r| {
+                                    r.child(
+                                        div()
+                                            .id(("ace-approve", idx))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .cursor_pointer()
+                                            .bg(rgb(colors.hover))
+                                            .text_size(px(crate::theme::scaled_ui(9.5)))
+                                            .text_color(rgb(colors.green))
+                                            .hover(|h| h.bg(rgb(colors.selected)))
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.set_ace_bullet_state(
+                                                    approve_id.clone(),
+                                                    crate::ace_memory::BulletState::Active,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("✓"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("ace-dismiss", idx))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .bg(rgb(colors.hover))
+                                        .text_size(px(crate::theme::scaled_ui(9.5)))
+                                        .text_color(rgb(colors.muted))
+                                        .hover(|h| h.bg(rgb(colors.selected)))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.set_ace_bullet_state(
+                                                dismiss_id.clone(),
+                                                crate::ace_memory::BulletState::Deprecated,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+            body = body.child(list);
+        }
+
+        Some(body)
     }
 
     #[allow(dead_code)]

@@ -255,6 +255,15 @@ pub fn metrics_from_record_and_spans(
 /// Decide whether a completed turn is too heavy or hit a problem the app
 /// cannot fix automatically, and should auto-handoff with a note.
 pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
+    evaluate_heavy_turn_with_policy(m, &crate::self_tuning::ProjectPolicy::default())
+}
+
+/// Policy-aware version of [`evaluate_heavy_turn`] using per-project learned
+/// handoff watermarks from [`crate::self_tuning::ProjectPolicy`].
+pub fn evaluate_heavy_turn_with_policy(
+    m: &TurnMetrics,
+    policy: &crate::self_tuning::ProjectPolicy,
+) -> Option<HandoffTrigger> {
     let mut reasons = Vec::new();
     let mut action_items = Vec::new();
     let mut needs_attention = false;
@@ -303,7 +312,7 @@ pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
         );
     }
 
-    if m.turn_number >= HEAVY_TURN_MIN_DEPTH && m.tokens_total >= HEAVY_TURN_TOKENS {
+    if m.turn_number >= policy.heavy_turn_min_depth && m.tokens_total >= policy.heavy_turn_tokens {
         reasons.push(format!(
             "turn #{} used {} tokens (cache read {})",
             m.turn_number,
@@ -318,9 +327,9 @@ pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
                 "Run fast, targeted checks first instead of dumping full build logs.".to_string(),
             );
         }
-    } else if m.turn_number >= HEAVY_TURN_MIN_DEPTH
-        && m.duration_ms >= LONG_TURN_MS
-        && m.tokens_total >= LONG_TURN_TOKENS
+    } else if m.turn_number >= policy.heavy_turn_min_depth
+        && m.duration_ms >= policy.long_turn_ms
+        && m.tokens_total >= policy.long_turn_tokens
     {
         reasons.push(format!(
             "turn #{} took {} and used {} tokens",
@@ -331,7 +340,9 @@ pub fn evaluate_heavy_turn(m: &TurnMetrics) -> Option<HandoffTrigger> {
         action_items.push(
             "Break the remaining work into smaller steps and run fast checks before full builds.".to_string(),
         );
-    } else if m.turn_number >= DEEP_THREAD_TURNS && m.tokens_total >= DEEP_THREAD_TURN_TOKENS {
+    } else if m.turn_number >= policy.deep_thread_turns
+        && m.tokens_total >= policy.deep_thread_turn_tokens
+    {
         reasons.push(format!(
             "thread reached turn #{} with {} tokens on the last turn",
             m.turn_number,
@@ -410,6 +421,22 @@ fn extract_lessons(m: &TurnMetrics) -> Vec<CandidateLesson> {
         });
     }
 
+    if m.oversized_edit_tokens >= 2_500 {
+        out.push(CandidateLesson {
+            id: "oversized-edit-diff",
+            severity: LessonSeverity::Medium,
+            category: "Edit Hygiene",
+            title: "Keep file edits surgical instead of rewriting large files",
+            recommendation: "Prefer targeted hunks and `ast_slice` context over full-file rewrites when edit spans exceed ~2.5k tokens.".to_string(),
+            app_file: "src/workspace.rs",
+            evidence: format!(
+                "{loc}: largest `edit` span was ~{} tokens ({} edit calls)",
+                compact_tokens(m.oversized_edit_tokens),
+                m.edit_count,
+            ),
+        });
+    }
+
     if m.duration_ms >= 60_000 {
         out.push(CandidateLesson {
             id: "slow-turn",
@@ -484,6 +511,48 @@ fn load_ledger(path: &Path) -> LessonLedger {
         .ok()
         .and_then(|raw| serde_json::from_str::<LessonLedger>(&raw).ok())
         .unwrap_or_default()
+}
+
+/// Sync user-edited `[x]` / `[ ]` checkmarks from `self-improvements.md` back into
+/// `ledger.lessons` so manual checkoffs survive subsequent turn updates.
+fn sync_done_from_markdown(md_file: &Path, ledger: &mut LessonLedger) {
+    let Ok(raw) = std::fs::read_to_string(md_file) else {
+        return;
+    };
+    let mut states: HashMap<String, bool> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let (done, rest) = if let Some(r) = trimmed
+            .strip_prefix("### [x] ")
+            .or_else(|| trimmed.strip_prefix("### [X] "))
+        {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("### [ ] ") {
+            (false, r)
+        } else {
+            continue;
+        };
+        // Strip leading `[HIGH] ` / `[MED] ` / `[LOW] ` severity tag if present.
+        let after_sev = rest
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] "))
+            .map(|(_, tail)| tail)
+            .unwrap_or(rest);
+        // Strip trailing ` (`Category`, ×N)` metadata if present.
+        let title = after_sev
+            .rsplit_once(" (`")
+            .map(|(head, _)| head)
+            .unwrap_or(after_sev)
+            .trim();
+        if !title.is_empty() {
+            states.insert(title.to_string(), done);
+        }
+    }
+    for lesson in &mut ledger.lessons {
+        if let Some(&done) = states.get(&lesson.title) {
+            lesson.done = done;
+        }
+    }
 }
 
 fn render_markdown(ledger: &LessonLedger) -> String {
@@ -570,6 +639,7 @@ fn record_turn_at(
     now_ms: i64,
 ) -> Option<(PathBuf, usize)> {
     let mut ledger = load_ledger(ledger_file);
+    sync_done_from_markdown(md_file, &mut ledger);
     ledger.turns_analyzed = ledger.turns_analyzed.saturating_add(1);
     ledger.updated_at = now_ms;
 
@@ -748,10 +818,10 @@ mod tests {
 
         let m = sample_turn_47();
         let (_, open_1) = record_turn_at(&ledger_file, &md_file, &m, 1000).unwrap();
-        assert_eq!(open_1, 6);
+        assert_eq!(open_1, 7);
 
         let (_, open_2) = record_turn_at(&ledger_file, &md_file, &m, 2000).unwrap();
-        assert_eq!(open_2, 6, "duplicate lessons increment occurrences instead of duplicating");
+        assert_eq!(open_2, 7, "duplicate lessons increment occurrences instead of duplicating");
 
         let ledger = load_ledger(&ledger_file);
         assert_eq!(ledger.turns_analyzed, 2);
@@ -761,8 +831,21 @@ mod tests {
         assert!(md.contains("# Self-Improvements (Curated from SPANS)"));
         assert!(md.contains("Auto-handoff earlier when per-turn cache reads spike"));
         assert!(md.contains("Trim or spill verbose passing command output"));
+        assert!(md.contains("Keep file edits surgical instead of rewriting large files"));
         assert!(md.contains("Promote verified scratch artifacts into the repo"));
         assert!(md.contains("×2"));
+
+        // Verify user `[x]` checkmarks in self-improvements.md persist across later turns.
+        let checked_md = md.replacen(
+            "### [ ] [HIGH] Auto-handoff earlier when per-turn cache reads spike",
+            "### [x] [HIGH] Auto-handoff earlier when per-turn cache reads spike",
+            1,
+        );
+        std::fs::write(&md_file, checked_md).unwrap();
+        let (_, open_3) = record_turn_at(&ledger_file, &md_file, &m, 3000).unwrap();
+        assert_eq!(open_3, 6, "checked-off lesson must stay done on subsequent turns");
+        let md_after = std::fs::read_to_string(&md_file).unwrap();
+        assert!(md_after.contains("### [x] [HIGH] Auto-handoff earlier when per-turn cache reads spike"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -839,6 +839,10 @@ pub struct Workspace {
     pending_parallel_review: Option<ParallelReviewState>,
     /// Cached 7-day effectiveness telemetry per project root so `render()` never blocks on SQLite.
     effectiveness_cache: HashMap<String, crate::store::EffectivenessSummary>,
+    /// Cached per-project adaptive policy state for the Context panel.
+    policy_cache: HashMap<String, crate::self_tuning::ProjectPolicyState>,
+    /// Cached bitemporal ACE memory bullets per project root for the Context panel.
+    ace_bullets_cache: HashMap<String, Vec<crate::ace_memory::AceBullet>>,
     /// Project roots currently refreshing `effectiveness_cache` in the background.
     effectiveness_loading: HashSet<String>,
     /// Directory roots currently being listed in the background for the Files view.
@@ -1330,6 +1334,8 @@ impl Workspace {
             pending_race: None,
             pending_parallel_review: None,
             effectiveness_cache: HashMap::new(),
+            policy_cache: HashMap::new(),
+            ace_bullets_cache: HashMap::new(),
             effectiveness_loading: HashSet::new(),
             listings_loading: HashSet::new(),
             project_inputs: HashMap::new(),
@@ -2503,6 +2509,17 @@ impl Workspace {
         index: usize,
         cx: &mut Context<Self>,
     ) {
+        let active_policy = self
+            .projects
+            .get(project)
+            .and_then(|p| p.path.as_deref())
+            .and_then(|root| {
+                let key = root.to_string_lossy();
+                self.store
+                    .as_ref()
+                    .map(|s| s.load_project_policy(&key).active_policy)
+            })
+            .unwrap_or_default();
         let Some((agent, to, trigger, needs_session)) = self
             .projects
             .get(project)
@@ -2517,7 +2534,10 @@ impl Workspace {
                     return None;
                 }
                 let metrics = monitor_view::latest_turn_metrics(thread)?;
-                let trigger = crate::trace_learning::evaluate_heavy_turn(&metrics)?;
+                let trigger = crate::trace_learning::evaluate_heavy_turn_with_policy(
+                    &metrics,
+                    &active_policy,
+                )?;
                 let to = self
                     .settings
                     .agents
@@ -4619,6 +4639,47 @@ impl Workspace {
         {
             self.advance_switch(project, index, cx);
         } else if ended {
+            let mut turn_feedback: Option<(String, f64, u64)> = None;
+            let project_root = self
+                .projects
+                .iter()
+                .find(|p| p.threads.iter().any(|t| t.id == id))
+                .and_then(|p| p.path.as_deref())
+                .map(|p| p.to_string_lossy().into_owned());
+            if let (Some(store), Some(root_key)) = (&self.store, project_root.as_deref()) {
+                let policy_state = store.load_project_policy(root_key);
+                if let Some(thread) = self
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.threads)
+                    .find(|t| t.id == id)
+                {
+                    if let Some(rec) = thread.turn_history.last_mut() {
+                        rec.policy_version = Some(policy_state.active_version.clone());
+                        if let Some(fin) = thread.finished.last_mut() {
+                            fin.policy_version = Some(policy_state.active_version.clone());
+                        }
+                        if let Some(score) = rec.outcome_score {
+                            turn_feedback = Some((
+                                root_key.to_string(),
+                                score,
+                                rec.tokens.input,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let (Some(store), Some((root_key, score, uncached_input))) =
+                (&self.store, &turn_feedback)
+            {
+                let _ = crate::self_tuning::observe_turn_and_maybe_step(
+                    store,
+                    root_key,
+                    *score,
+                    *uncached_input,
+                    crate::model::now_ms(),
+                );
+            }
             if let Some(metrics) = self
                 .projects
                 .iter()
@@ -4627,6 +4688,16 @@ impl Workspace {
                 .and_then(monitor_view::latest_turn_metrics)
             {
                 let _ = crate::trace_learning::record_turn(&metrics);
+                if let (Some(store), Some((root_key, score, _))) = (&self.store, &turn_feedback) {
+                    let _ = crate::ace_memory::reflect_high_signal_turn(
+                        store,
+                        std::path::Path::new(root_key),
+                        &metrics,
+                        *score,
+                        crate::model::now_ms(),
+                    );
+                    self.refresh_self_improvement_cache(root_key);
+                }
             }
             self.maybe_auto_handoff(id, cx);
         }
@@ -6489,6 +6560,53 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 if s.shadow_gen.get(&thread_id).copied() == Some(generation) {
+                    let passed = matches!(
+                        result.status,
+                        crate::shadow_verifier::ShadowVerifyStatus::Passed
+                    );
+                    let mut db_update = None;
+                    if let Some(thread) = s
+                        .projects
+                        .iter_mut()
+                        .flat_map(|p| &mut p.threads)
+                        .find(|t| t.id == thread_id)
+                    {
+                        if let Some(rec) = thread.turn_history.last_mut() {
+                            let repeated_loop = rec.tools.iter().any(|(k, c, _)| {
+                                crate::trace_learning::is_loop_guard_tag(k) && *c >= 6
+                            });
+                            let score = crate::model::compute_outcome_score(
+                                rec.stop,
+                                rec.denied,
+                                Some(passed),
+                                false,
+                                repeated_loop,
+                            );
+                            rec.verifier_passed = Some(passed);
+                            rec.outcome_score = Some(score);
+                            if let Some(fin) = thread.finished.last_mut() {
+                                fin.verifier_passed = Some(passed);
+                                fin.outcome_score = Some(score);
+                            }
+                            if let Some(stored_id) = thread.stored {
+                                db_update = Some((stored_id, score));
+                            }
+                        }
+                    }
+                    if let (Some(store), Some((stored_id, score))) = (&s.store, db_update) {
+                        let _ = store.update_latest_turn_outcome(stored_id, Some(passed), score);
+                    }
+                    if let Some(store) = &s.store {
+                        crate::ace_memory::record_verifier_observation(
+                            store,
+                            &result.root,
+                            &result.check_name,
+                            passed,
+                            crate::model::now_ms(),
+                        );
+                        let key = result.root.to_string_lossy().into_owned();
+                        s.refresh_self_improvement_cache(&key);
+                    }
                     s.shadow_results.insert(thread_id, result);
                     cx.notify();
                 }
@@ -6771,16 +6889,61 @@ impl Workspace {
         self.send_prompt_on_thread(project, index, format!("Scout: {goal}"), scout_prompt, cx);
     }
 
+    fn refresh_self_improvement_cache(&mut self, root_key: &str) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let policy = store.load_project_policy(root_key);
+        self.policy_cache.insert(root_key.to_string(), policy);
+        if let Ok(bullets) = store.load_ace_bullets(root_key) {
+            self.ace_bullets_cache.insert(root_key.to_string(), bullets);
+        }
+    }
+
+    pub(super) fn rollback_active_project_policy(&mut self, cx: &mut Context<Self>) {
+        let Some(root_ref) = self.current_project().path.as_ref() else {
+            return;
+        };
+        let root_key = root_ref.to_string_lossy().into_owned();
+        if let Some(store) = &self.store {
+            let mut state = store.load_project_policy(&root_key);
+            if state.rollback_to_parent(crate::model::now_ms()) {
+                let _ = store.save_project_policy(&state);
+                self.policy_cache.insert(root_key, state);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn set_ace_bullet_state(
+        &mut self,
+        bullet_id: String,
+        state: crate::ace_memory::BulletState,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root_ref) = self.current_project().path.as_ref() else {
+            return;
+        };
+        let root_key = root_ref.to_string_lossy().into_owned();
+        if let Some(store) = &self.store {
+            let _ = store.set_ace_bullet_state(&bullet_id, state, crate::model::now_ms());
+            self.refresh_self_improvement_cache(&root_key);
+            cx.notify();
+        }
+    }
+
     fn invalidate_effectiveness_cache(&mut self, cx: &mut Context<Self>) {
         if let Some(root_ref) = self.current_project().path.as_ref() {
             let key = root_ref.to_string_lossy().into_owned();
             self.effectiveness_cache.remove(&key);
             self.effectiveness_loading.remove(&key);
+            self.refresh_self_improvement_cache(&key);
             self.refresh_effectiveness_summary(key, cx);
         }
     }
 
     fn refresh_effectiveness_summary(&mut self, root_key: String, cx: &mut Context<Self>) {
+        self.refresh_self_improvement_cache(&root_key);
         if cfg!(test) {
             if let Some(store) = &self.store {
                 let eff = store.effectiveness_summary(Some(&root_key), 7);
@@ -6829,11 +6992,27 @@ impl Workspace {
         let root = resolve_active_roots(self.current_project().roots(), Some(&thread.worktrees))
             .into_iter()
             .next();
-        let prompt = crate::pipeline::build_review_prompt(
+        let touched_paths: Vec<String> = thread
+            .turn_diffs
+            .iter()
+            .flat_map(|d| d.files.iter().map(|f| f.path.to_string_lossy().into_owned()))
+            .collect();
+        let mut prompt = crate::pipeline::build_review_prompt(
             focus.as_deref(),
             root.as_deref(),
             self.settings.codebase_indexer_enabled(),
         );
+        if let (Some(store), Some(root_path)) = (&self.store, root.as_deref()) {
+            let root_key = root_path.to_string_lossy();
+            if let Ok(bullets) = store.load_ace_bullets(&root_key) {
+                let matched = crate::ace_memory::matching_tier3_rules(
+                    &bullets,
+                    &touched_paths,
+                    crate::model::now_ms(),
+                );
+                prompt = crate::ace_memory::append_tier3_rules(prompt, &matched);
+            }
+        }
         let label = match &focus {
             Some(f) => format!("Review: {f}"),
             None => "Review current changes".to_string(),

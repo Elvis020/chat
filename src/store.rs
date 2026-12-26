@@ -297,7 +297,8 @@ impl Store {
         {
             let mut q = self.read.prepare_cached(
                 "SELECT id, started_at, ended_at, input, output, cache_read, cache_write,
-                        cost, currency, adds, dels, files, allowed, denied, stop, rebuilt
+                        cost, currency, adds, dels, files, allowed, denied, stop, rebuilt,
+                        policy_version, outcome_score, verifier_passed
                  FROM turns WHERE thread = ?1 ORDER BY started_at, id",
             )?;
             let mut rows = q.query([thread_id])?;
@@ -312,6 +313,7 @@ impl Store {
                     "interrupted" => "interrupted",
                     _ => "finished",
                 };
+                let verifier_passed = r.get::<_, Option<i64>>(18)?.map(|v| v != 0);
                 ids.insert(id, turns.len());
                 turns.push(TurnRecord {
                     started_at: r.get(1)?,
@@ -334,6 +336,9 @@ impl Store {
                     stop,
                     rebuilt: r.get(15)?,
                     context_used: None,
+                    policy_version: r.get(16)?,
+                    outcome_score: r.get(17)?,
+                    verifier_passed,
                 });
             }
         }
@@ -504,6 +509,207 @@ impl Store {
         })
     }
 
+    /// Update the most recent persisted turn for `thread_id` with asynchronous
+    /// grounded outcome signals (e.g. shadow verifier result or diff revert).
+    pub fn update_latest_turn_outcome(
+        &self,
+        thread_id: i64,
+        verifier_passed: Option<bool>,
+        outcome_score: f64,
+    ) -> rusqlite::Result<()> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "UPDATE turns
+             SET verifier_passed = COALESCE(?2, verifier_passed),
+                 outcome_score = ?3
+             WHERE id = (SELECT id FROM turns WHERE thread = ?1 ORDER BY started_at DESC, id DESC LIMIT 1)",
+            params![thread_id, verifier_passed.map(i64::from), outcome_score],
+        )?;
+        Ok(())
+    }
+
+    /// Aggregate grounded performance metrics for a specific `(project_root, policy_version)`
+    /// pair to drive canary promotion and automatic rollback gates.
+    pub fn policy_performance(
+        &self,
+        project_root: &str,
+        policy_version: &str,
+    ) -> rusqlite::Result<PolicyPerformance> {
+        read_policy_performance(&self.read, project_root, policy_version)
+    }
+
+    /// Load the active per-project self-tuning policy state, or return bounded defaults.
+    pub fn load_project_policy(&self, project_root: &str) -> crate::self_tuning::ProjectPolicyState {
+        let now = crate::model::now_ms();
+        let row: rusqlite::Result<(
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+            String,
+            i64,
+            i64,
+        )> = self.read.query_row(
+            "SELECT active_version, parent_version, active_policy_json, parent_policy_json,
+                    canary_active, canary_started_at, bandit_state_json, rollbacks, updated_at
+             FROM project_policies WHERE project_root = ?1",
+            [project_root],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        );
+        match row {
+            Ok((
+                active_version,
+                parent_version,
+                active_json,
+                parent_json,
+                canary_active,
+                canary_started_at,
+                bandit_json,
+                rollbacks,
+                updated_at,
+            )) => {
+                let mut active_policy: crate::self_tuning::ProjectPolicy =
+                    serde_json::from_str(&active_json).unwrap_or_default();
+                active_policy.clamp_to_bounds();
+                let parent_policy = parent_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<crate::self_tuning::ProjectPolicy>(s).ok())
+                    .map(|mut p| {
+                        p.clamp_to_bounds();
+                        p
+                    });
+                let bandit: crate::self_tuning::BanditState =
+                    serde_json::from_str(&bandit_json).unwrap_or_default();
+                crate::self_tuning::ProjectPolicyState {
+                    project_root: project_root.to_string(),
+                    active_version,
+                    parent_version,
+                    active_policy,
+                    parent_policy,
+                    canary_active: canary_active != 0,
+                    canary_started_at,
+                    bandit,
+                    rollbacks: rollbacks.max(0) as u32,
+                    updated_at,
+                }
+            }
+            Err(_) => crate::self_tuning::ProjectPolicyState::new_default(project_root, now),
+        }
+    }
+
+    /// Persist a per-project self-tuning policy state.
+    pub fn save_project_policy(
+        &self,
+        state: &crate::self_tuning::ProjectPolicyState,
+    ) -> rusqlite::Result<()> {
+        let active_json = serde_json::to_string(&state.active_policy).unwrap_or_else(|_| "{}".into());
+        let parent_json = state
+            .parent_policy
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok());
+        let bandit_json = serde_json::to_string(&state.bandit).unwrap_or_else(|_| "{}".into());
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "INSERT INTO project_policies (
+                 project_root, active_version, parent_version, active_policy_json,
+                 parent_policy_json, canary_active, canary_started_at, bandit_state_json,
+                 rollbacks, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(project_root) DO UPDATE SET
+                 active_version = excluded.active_version,
+                 parent_version = excluded.parent_version,
+                 active_policy_json = excluded.active_policy_json,
+                 parent_policy_json = excluded.parent_policy_json,
+                 canary_active = excluded.canary_active,
+                 canary_started_at = excluded.canary_started_at,
+                 bandit_state_json = excluded.bandit_state_json,
+                 rollbacks = excluded.rollbacks,
+                 updated_at = excluded.updated_at",
+            params![
+                state.project_root,
+                state.active_version,
+                state.parent_version,
+                active_json,
+                parent_json,
+                i64::from(state.canary_active),
+                state.canary_started_at,
+                bandit_json,
+                state.rollbacks as i64,
+                state.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load anonymous cross-project Empirical-Bayes bandit priors.
+    pub fn load_global_priors(
+        &self,
+    ) -> std::collections::HashMap<String, crate::self_tuning::GlobalArmPrior> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(mut stmt) = self
+            .read
+            .prepare_cached("SELECT arm_key, alpha, beta, cost_sum, cost_count FROM global_bandit_priors")
+        else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                crate::self_tuning::GlobalArmPrior {
+                    alpha: r.get(1)?,
+                    beta: r.get(2)?,
+                    cost_sum: r.get(3)?,
+                    cost_count: r.get::<_, i64>(4)?.max(0) as u64,
+                },
+            ))
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            out.insert(row.0, row.1);
+        }
+        out
+    }
+
+    /// Increment an anonymous cross-project arm prior (numeric counts only, never text).
+    pub fn update_global_prior(
+        &self,
+        arm_key: &str,
+        reward_01: f64,
+        cost_tokens: f64,
+    ) -> rusqlite::Result<()> {
+        let r = reward_01.clamp(0.0, 1.0);
+        let c = cost_tokens.max(0.0);
+        let now = crate::model::now_ms();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "INSERT INTO global_bandit_priors (arm_key, alpha, beta, cost_sum, cost_count, updated_at)
+             VALUES (?1, 2.0 + ?2, 1.0 + ?3, ?4, 1, ?5)
+             ON CONFLICT(arm_key) DO UPDATE SET
+                 alpha = alpha + ?2,
+                 beta = beta + ?3,
+                 cost_sum = cost_sum + ?4,
+                 cost_count = cost_count + 1,
+                 updated_at = ?5",
+            params![arm_key, r, 1.0 - r, c, now],
+        )?;
+        Ok(())
+    }
+
     /// Insert or update a verified memory entry for `root`.
     pub fn save_project_memory(&self, root: &Path, kind: &str, key: &str, value: &str) -> rusqlite::Result<()> {
         let project_root = root.to_string_lossy();
@@ -549,6 +755,168 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Load all bitemporal ACE memory bullets for `project_root`.
+    pub fn load_ace_bullets(
+        &self,
+        project_root: &str,
+    ) -> rusqlite::Result<Vec<crate::ace_memory::AceBullet>> {
+        read_ace_bullets(&self.read, project_root)
+    }
+
+    /// Upsert a single bitemporal ACE memory bullet.
+    pub fn upsert_ace_bullet(&self, b: &crate::ace_memory::AceBullet) -> rusqlite::Result<()> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "INSERT INTO ace_memory_bullets (
+                 id, project_root, kind, scope_glob, rule_text, evidence_turn_id,
+                 manifest_hash, helpful_count, harmful_count, state, valid_from,
+                 valid_until, last_used_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                 scope_glob = excluded.scope_glob,
+                 rule_text = excluded.rule_text,
+                 evidence_turn_id = excluded.evidence_turn_id,
+                 manifest_hash = excluded.manifest_hash,
+                 helpful_count = excluded.helpful_count,
+                 harmful_count = excluded.harmful_count,
+                 state = excluded.state,
+                 valid_from = excluded.valid_from,
+                 valid_until = excluded.valid_until,
+                 last_used_at = excluded.last_used_at",
+            params![
+                b.id,
+                b.project_root,
+                b.kind.as_str(),
+                b.scope_glob,
+                b.rule_text,
+                b.evidence_turn_id,
+                b.manifest_hash,
+                b.helpful_count as i64,
+                b.harmful_count as i64,
+                b.state.as_str(),
+                b.valid_from,
+                b.valid_until,
+                b.last_used_at,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn read_ace_bullets(
+    conn: &Connection,
+    project_root: &str,
+) -> rusqlite::Result<Vec<crate::ace_memory::AceBullet>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, project_root, kind, scope_glob, rule_text, evidence_turn_id,
+                manifest_hash, helpful_count, harmful_count, state, valid_from,
+                valid_until, last_used_at
+         FROM ace_memory_bullets
+         WHERE project_root = ?1",
+    )?;
+    let rows = stmt.query_map([project_root], |r| {
+        let kind_str: String = r.get(2)?;
+        let state_str: String = r.get(9)?;
+        Ok(crate::ace_memory::AceBullet {
+            id: r.get(0)?,
+            project_root: r.get(1)?,
+            kind: crate::ace_memory::MemoryKind::parse(&kind_str),
+            scope_glob: r.get(3)?,
+            rule_text: r.get(4)?,
+            evidence_turn_id: r.get(5)?,
+            manifest_hash: r.get(6)?,
+            helpful_count: r.get::<_, i64>(7)?.max(0) as u32,
+            harmful_count: r.get::<_, i64>(8)?.max(0) as u32,
+            state: crate::ace_memory::BulletState::parse(&state_str),
+            valid_from: r.get(10)?,
+            valid_until: r.get(11)?,
+            last_used_at: r.get(12)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Read-only helper for loading the active per-project `ProjectPolicy` at session launch
+/// without blocking the main writer connection.
+pub fn project_policy_for_root(root: &Path) -> Option<crate::self_tuning::ProjectPolicy> {
+    let db_path = settings::dir()?.join("chat.db");
+    let conn = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let project_root = root.to_string_lossy();
+    let json: String = conn
+        .query_row(
+            "SELECT active_policy_json FROM project_policies WHERE project_root = ?1",
+            [project_root.as_ref()],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let mut policy: crate::self_tuning::ProjectPolicy = serde_json::from_str(&json).ok()?;
+    policy.clamp_to_bounds();
+    Some(policy)
+}
+
+/// Update the state (`active`, `deprecated`, `rolled_back`) of a single ACE bullet by ID.
+impl Store {
+    pub fn set_ace_bullet_state(
+        &self,
+        bullet_id: &str,
+        state: crate::ace_memory::BulletState,
+        now_ms: i64,
+    ) -> rusqlite::Result<()> {
+        let valid_until = match state {
+            crate::ace_memory::BulletState::Deprecated
+            | crate::ace_memory::BulletState::RolledBack => Some(now_ms),
+            crate::ace_memory::BulletState::Active | crate::ace_memory::BulletState::Staged => None,
+        };
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.execute(
+            "UPDATE ace_memory_bullets
+             SET state = ?2, valid_until = ?3, last_used_at = ?4
+             WHERE id = ?1",
+            params![bullet_id, state.as_str(), valid_until, now_ms],
+        )?;
+        Ok(())
+    }
+}
+
+/// Read-only helper for compiling a frozen Tier-1 Repo Snapshot at session start
+/// from `chat.db` without blocking the main writer connection.
+pub fn tier1_snapshot_for_project(root: &Path) -> Option<String> {
+    let db_path = settings::dir()?.join("chat.db");
+    tier1_snapshot_from_db(&db_path, root)
+}
+
+/// Compile a frozen Tier-1 Repo Snapshot for `root` from a specific SQLite DB path.
+pub fn tier1_snapshot_from_db(db_path: &Path, root: &Path) -> Option<String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let project_root = root.to_string_lossy();
+    let bullets = read_ace_bullets(&conn, &project_root).unwrap_or_default();
+    let policy = conn
+        .query_row(
+            "SELECT active_policy_json FROM project_policies WHERE project_root = ?1",
+            [project_root.as_ref()],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|json| serde_json::from_str::<crate::self_tuning::ProjectPolicy>(&json).ok());
+    if bullets.is_empty() && policy.is_none() {
+        return None;
+    }
+    crate::ace_memory::compile_tier1_snapshot(
+        &bullets,
+        policy.as_ref(),
+        crate::model::now_ms(),
+    )
 }
 
 fn read_audit_summary(conn: &Connection) -> rusqlite::Result<AuditHistorySummary> {
@@ -840,6 +1208,87 @@ pub struct EffectivenessSummary {
     pub total_turns: u64,
     pub reverted_turns: u64,
     pub audited_threads: u64,
+    pub avg_outcome_score: Option<f64>,
+    pub verifier_pass_rate: Option<f64>,
+    pub verified_turns: u64,
+}
+
+/// Grounded telemetry rollup for a specific `(project_root, policy_version)` arm.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolicyPerformance {
+    pub turns: u64,
+    pub avg_outcome_score: f64,
+    pub non_revert_rate: f64,
+    pub verifier_pass_rate: Option<f64>,
+    pub avg_uncached_input: f64,
+    pub cache_hit_ratio: f64,
+    pub avg_duration_ms: f64,
+}
+
+fn read_policy_performance(
+    conn: &Connection,
+    project_root: &str,
+    policy_version: &str,
+) -> rusqlite::Result<PolicyPerformance> {
+    let (
+        turns,
+        reverted,
+        sum_input,
+        sum_cache_read,
+        sum_duration,
+        avg_outcome,
+        verified_turns,
+        verified_passed,
+    ): (i64, i64, i64, i64, i64, Option<f64>, i64, i64) = conn.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN lower(stop) IN ('reverted', 'cancelled', 'aborted', 'failed') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(input), 0),
+             COALESCE(SUM(cache_read), 0),
+             COALESCE(SUM(MAX(0, ended_at - started_at)), 0),
+             AVG(outcome_score),
+             COALESCE(SUM(CASE WHEN verifier_passed IS NOT NULL THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN verifier_passed = 1 THEN 1 ELSE 0 END), 0)
+         FROM turns
+         WHERE project = ?1 AND policy_version = ?2",
+        params![project_root, policy_version],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        },
+    )?;
+    let turns_u = turns.max(0) as u64;
+    if turns_u == 0 {
+        return Ok(PolicyPerformance::default());
+    }
+    let sum_input_f = sum_input.max(0) as f64;
+    let sum_cache_f = sum_cache_read.max(0) as f64;
+    let prompt_total = sum_input_f + sum_cache_f;
+    let cache_hit_ratio = if prompt_total > 0.0 {
+        (sum_cache_f / prompt_total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let non_revert_rate = (1.0 - (reverted.max(0) as f64 / turns_u as f64)).clamp(0.0, 1.0);
+    let verifier_pass_rate = (verified_turns > 0)
+        .then(|| (verified_passed.max(0) as f64 / verified_turns as f64).clamp(0.0, 1.0));
+    Ok(PolicyPerformance {
+        turns: turns_u,
+        avg_outcome_score: avg_outcome.unwrap_or(0.0),
+        non_revert_rate,
+        verifier_pass_rate,
+        avg_uncached_input: sum_input_f / turns_u as f64,
+        cache_hit_ratio,
+        avg_duration_ms: sum_duration.max(0) as f64 / turns_u as f64,
+    })
 }
 
 fn read_effectiveness_summary(
@@ -856,19 +1305,39 @@ fn read_effectiveness_summary(
     let proj_filter = project_root.unwrap_or("");
     let has_proj = project_root.is_some();
 
-    let (total_turns, reverted_turns, sum_input, sum_cache_read): (i64, i64, i64, i64) =
-        conn.query_row(
-            "SELECT
-                 COUNT(*),
-                 COALESCE(SUM(CASE WHEN lower(stop) IN ('reverted', 'cancelled', 'aborted') THEN 1 ELSE 0 END), 0),
-                 COALESCE(SUM(input), 0),
-                 COALESCE(SUM(cache_read), 0)
-             FROM turns
-             WHERE started_at >= ?1
-               AND (?2 = 0 OR project = ?3)",
-            params![cutoff_ms, has_proj as i64, proj_filter],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    let (
+        total_turns,
+        reverted_turns,
+        sum_input,
+        sum_cache_read,
+        avg_outcome_score,
+        verified_turns,
+        verified_passed,
+    ): (i64, i64, i64, i64, Option<f64>, i64, i64) = conn.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN lower(stop) IN ('reverted', 'cancelled', 'aborted') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(input), 0),
+             COALESCE(SUM(cache_read), 0),
+             AVG(outcome_score),
+             COALESCE(SUM(CASE WHEN verifier_passed IS NOT NULL THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN verifier_passed = 1 THEN 1 ELSE 0 END), 0)
+         FROM turns
+         WHERE started_at >= ?1
+           AND (?2 = 0 OR project = ?3)",
+        params![cutoff_ms, has_proj as i64, proj_filter],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
+    )?;
 
     let (indexed_calls, raw_calls): (i64, i64) = conn.query_row(
         "SELECT
@@ -916,6 +1385,10 @@ fn read_effectiveness_summary(
         0.0
     };
 
+    let verified_turns_u = verified_turns.max(0) as u64;
+    let verifier_pass_rate = (verified_turns_u > 0)
+        .then(|| (verified_passed.max(0) as f64 / verified_turns_u as f64).clamp(0.0, 1.0));
+
     Ok(EffectivenessSummary {
         cache_hit_ratio,
         avg_input_tokens_per_turn,
@@ -923,6 +1396,9 @@ fn read_effectiveness_summary(
         total_turns: total_turns_u,
         reverted_turns: reverted_turns.max(0) as u64,
         audited_threads: audited_threads.max(0) as u64,
+        avg_outcome_score,
+        verifier_pass_rate,
+        verified_turns: verified_turns_u,
     })
 }
 struct ProjectPlan {
@@ -1037,13 +1513,15 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
 fn write_turn(tx: &rusqlite::Transaction, thread: i64, project: &str, agent: &str, t: &TurnRecord) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO turns (thread, project, agent, started_at, ended_at, input, output, cache_read, cache_write,
-                            cost, currency, adds, dels, files, allowed, denied, stop, rebuilt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                            cost, currency, adds, dels, files, allowed, denied, stop, rebuilt,
+                            policy_version, outcome_score, verifier_passed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         thread, project, agent, t.started_at, t.ended_at, t.tokens.input as i64, t.tokens.output as i64,
         t.tokens.cache_read as i64, t.tokens.cache_write as i64, t.cost, t.currency, t.adds as i64, t.dels as i64,
-        t.files as i64, t.allowed, t.denied, t.stop, t.rebuilt
+        t.files as i64, t.allowed, t.denied, t.stop, t.rebuilt,
+        t.policy_version.as_deref(), t.outcome_score, t.verifier_passed.map(i64::from)
     ])?;
     let turn = tx.last_insert_rowid();
     for (model, n) in &t.models {
@@ -1150,8 +1628,36 @@ fn backfill_turns(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
         for t in &mut turns {
             t.cost = if worked > 0 { left * (t.ended_at - t.started_at) as f64 / worked as f64 } else { left / n };
             t.currency = currency.clone();
-            write_turn(tx, id, &project, &agent, t)?;
+            write_backfilled_turn(tx, id, &project, &agent, t)?;
         }
+    }
+    Ok(())
+}
+
+/// Insert a historical turn during `20261122141142_backfill_turns` using only
+/// the columns present at that migration point (before later migrations add
+/// `policy_version`, `outcome_score`, and `verifier_passed`).
+fn write_backfilled_turn(
+    tx: &rusqlite::Transaction,
+    thread: i64,
+    project: &str,
+    agent: &str,
+    t: &TurnRecord,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO turns (thread, project, agent, started_at, ended_at, input, output, cache_read, cache_write,
+                            cost, currency, adds, dels, files, allowed, denied, stop, rebuilt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+    )?
+    .execute(params![
+        thread, project, agent, t.started_at, t.ended_at, t.tokens.input as i64, t.tokens.output as i64,
+        t.tokens.cache_read as i64, t.tokens.cache_write as i64, t.cost, t.currency, t.adds as i64, t.dels as i64,
+        t.files as i64, t.allowed, t.denied, t.stop, t.rebuilt
+    ])?;
+    let turn = tx.last_insert_rowid();
+    for (kind, calls, denied) in &t.tools {
+        tx.prepare_cached("INSERT OR REPLACE INTO turn_tools (turn, kind, calls, denied) VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![turn, kind, calls, denied])?;
     }
     Ok(())
 }
@@ -1709,6 +2215,7 @@ mod tests {
             stop: "finished",
             rebuilt: false,
             context_used: None,
+            ..Default::default()
         });
         let mut project = Project::chats();
         project.threads.push(thread);
@@ -2134,6 +2641,182 @@ mod tests {
         t.apply(Event::Usage { used: 100, size: 1_000, cost: None });
         t.apply(Event::TurnUsage(crate::agent::TurnUsage::default()));
         assert_eq!(t.dirty_block_from.get(), expected_dirty);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persists_turn_outcome_attribution_and_policy_performance() {
+        let dir = temp("outcome-attribution");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut thread = Thread::new(1, 0);
+        thread.blocks.push(Block::User(Message::now("test outcome")));
+        let now = crate::model::now_ms();
+        thread.finished.push(TurnRecord {
+            started_at: now - 5_000,
+            ended_at: now - 1_000,
+            tokens: crate::agent::Tokens {
+                input: 1_200,
+                output: 400,
+                cache_read: 10_800,
+                cache_write: 0,
+            },
+            stop: "finished",
+            policy_version: Some("pol-v1".into()),
+            outcome_score: Some(0.5),
+            verifier_passed: None,
+            ..Default::default()
+        });
+        let project_path = dir.join("repo");
+        let mut projects = [Project {
+            id: crate::model::next_project_id(),
+            name: "Repo".into(),
+            path: Some(project_path.clone()),
+            folders: Vec::new(),
+            emoji: String::new(),
+            icon: None,
+            threads: vec![thread],
+        }];
+        save(&mut store, &mut projects, &agents);
+
+        let thread_id = projects[0].threads[0].stored.expect("thread stored");
+        store
+            .update_latest_turn_outcome(thread_id, Some(true), 1.0)
+            .unwrap();
+
+        let reopened = Store::open_in(&dir).unwrap();
+        let mut next = 0;
+        let mut loaded = reopened.load(&projects[0], &agents, 0, &mut next);
+        reopened.load_blocks(&mut loaded[0]);
+        assert_eq!(loaded[0].turn_history.len(), 1);
+        assert_eq!(loaded[0].turn_history[0].policy_version.as_deref(), Some("pol-v1"));
+        assert_eq!(loaded[0].turn_history[0].verifier_passed, Some(true));
+        assert_eq!(loaded[0].turn_history[0].outcome_score, Some(1.0));
+
+        let proj_str = project_path.to_string_lossy();
+        let perf = reopened.policy_performance(&proj_str, "pol-v1").unwrap();
+        assert_eq!(perf.turns, 1);
+        assert!((perf.avg_outcome_score - 1.0).abs() < 1e-6);
+        assert_eq!(perf.verifier_pass_rate, Some(1.0));
+        assert!((perf.cache_hit_ratio - 0.9).abs() < 1e-6);
+
+        let eff = reopened.effectiveness_summary(Some(&proj_str), 7);
+        assert_eq!(eff.verified_turns, 1);
+        assert_eq!(eff.verifier_pass_rate, Some(1.0));
+        assert_eq!(eff.avg_outcome_score, Some(1.0));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_policy_persists_priors_and_rolls_back_bad_canary() {
+        let dir = temp("self-tuning-policy");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let proj = dir.join("repo");
+        let proj_str = proj.to_string_lossy().into_owned();
+
+        let mut state = store.load_project_policy(&proj_str);
+        let parent_ver = state.active_version.clone();
+        let mut cand = state.active_policy.clone();
+        cand.apply_handoff_profile(crate::self_tuning::HandoffProfile::Aggressive);
+        assert!(state.start_canary(cand, 10_000));
+        let canary_ver = state.active_version.clone();
+        store.save_project_policy(&state).unwrap();
+
+        // Seed 5 healthy parent turns and 3 failing canary turns to trigger circuit breaker.
+        let mut thread = Thread::new(1, 0);
+        thread.blocks.push(Block::User(Message::now("tuning")));
+        for i in 0..5 {
+            thread.finished.push(TurnRecord {
+                started_at: 1_000 + i * 100,
+                ended_at: 1_050 + i * 100,
+                stop: "finished",
+                policy_version: Some(parent_ver.clone()),
+                outcome_score: Some(0.9),
+                verifier_passed: Some(true),
+                ..Default::default()
+            });
+        }
+        for i in 0..3 {
+            thread.finished.push(TurnRecord {
+                started_at: 2_000 + i * 100,
+                ended_at: 2_050 + i * 100,
+                stop: "failed",
+                policy_version: Some(canary_ver.clone()),
+                outcome_score: Some(-0.7),
+                verifier_passed: Some(false),
+                ..Default::default()
+            });
+        }
+        let mut projects = [Project {
+            id: crate::model::next_project_id(),
+            name: "Repo".into(),
+            path: Some(proj),
+            folders: Vec::new(),
+            emoji: String::new(),
+            icon: None,
+            threads: vec![thread],
+        }];
+        save(&mut store, &mut projects, &agents);
+
+        let updated = crate::self_tuning::observe_turn_and_maybe_step(
+            &store,
+            &proj_str,
+            -0.7,
+            9_000,
+            20_000,
+        )
+        .unwrap();
+        assert!(!updated.canary_active, "circuit breaker should deactivate bad canary");
+        assert_eq!(updated.active_version, parent_ver, "must roll back to verified parent");
+        assert_eq!(updated.rollbacks, 1);
+
+        let priors = store.load_global_priors();
+        assert!(!priors.is_empty(), "global anonymous priors should be updated");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ace_memory_persists_and_compiles_frozen_tier1_snapshot() {
+        let dir = temp("ace-memory-tier1");
+        let store = Store::open_in(&dir).unwrap();
+        let repo = dir.join("my-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        crate::ace_memory::record_verifier_observation(
+            &store,
+            &repo,
+            "cargo check --offline --quiet",
+            true,
+            1_000,
+        );
+
+        let snap = tier1_snapshot_from_db(store.path(), &repo)
+            .expect("verified command should compile into Tier-1 snapshot");
+        assert!(snap.contains("Verified commands:"));
+        assert!(snap.contains("cargo check --offline --quiet"));
+
+        // Changing Cargo.toml bitemporally invalidates the old manifest-bound bullet on next pass.
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        crate::ace_memory::record_verifier_observation(
+            &store,
+            &repo,
+            "cargo check --offline --quiet",
+            false,
+            2_000,
+        );
+        let bullets = store.load_ace_bullets(&repo.to_string_lossy()).unwrap();
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(bullets[0].state, crate::ace_memory::BulletState::Deprecated);
+        assert_eq!(bullets[0].valid_until, Some(2_000));
 
         let _ = std::fs::remove_dir_all(dir);
     }

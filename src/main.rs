@@ -1,4 +1,5 @@
 mod accessibility;
+mod ace_memory;
 mod agent;
 mod build_cache;
 mod canvas;
@@ -26,6 +27,7 @@ mod project_icon;
 mod pstack;
 mod remote;
 mod revisit;
+mod self_tuning;
 mod settings;
 mod shadow_verifier;
 mod spill_firewall;
