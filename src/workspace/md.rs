@@ -1669,7 +1669,73 @@ fn render_with(
     (element, cx.word.get())
 }
 
+/// Split streaming/long Markdown at the last blank-line boundary outside any
+/// fenced code block so completed blocks hit `PARSE_CACHE` in O(1) while only
+/// the trailing active block re-parses on each streaming tick.
+fn split_completed_markdown_prefix(text: &str) -> Option<(&str, &str)> {
+    if text.len() < 1024 {
+        return None;
+    }
+    // Reference-style link definitions (`[label]: url`) can span across blocks.
+    let mut fence: Option<(char, usize)> = None;
+    let mut last_split: Option<usize> = None;
+    let mut prev_blank = false;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let was_outside_fence = fence.is_none();
+        if was_outside_fence && trimmed.starts_with('[') && trimmed.contains("]:") {
+            return None;
+        }
+        let is_blank = trimmed.is_empty();
+        if was_outside_fence && prev_blank && !is_blank {
+            last_split = Some(offset);
+        }
+        let mut chars = trimmed.chars();
+        let first = chars.next();
+        if let Some(ch @ ('`' | '~')) = first {
+            let count = 1 + chars.take_while(|&c| c == ch).count();
+            if count >= 3 {
+                match fence {
+                    None => fence = Some((ch, count)),
+                    Some((open_ch, open_len))
+                        if open_ch == ch && count >= open_len && trimmed[count..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        prev_blank = fence.is_none() && is_blank;
+        offset += raw_line.len();
+    }
+
+    let split_at = last_split?;
+    let prefix = text[..split_at].trim_end_matches(['\r', '\n']);
+    let tail = &text[split_at..];
+    (!prefix.is_empty() && !tail.trim().is_empty()).then_some((prefix, tail))
+}
+
 fn render_ast(cx: &Ctx, text: &str) -> AnyElement {
+    if cx.fade.is_some()
+        && let Some((prefix, tail)) = split_completed_markdown_prefix(text)
+        && let (Ok(prefix_ast), Ok(tail_ast)) =
+            (parsed_markdown_by_text(prefix), parsed_markdown(&cx.id, tail))
+        && let (Node::Root(p_root), Node::Root(t_root)) = (prefix_ast.as_ref(), tail_ast.as_ref())
+    {
+        let mut rendered = blocks(&p_root.children, cx);
+        rendered.extend(blocks(&t_root.children, cx));
+        return col()
+            .w_full()
+            .gap(px(10.))
+            .text_size(px(crate::theme::ui_size()))
+            .children(rendered)
+            .into_any_element();
+    }
+
     match parsed_markdown(&cx.id, text) {
         Ok(ast) => match ast.as_ref() {
             Node::Root(root) => col()
@@ -2236,5 +2302,35 @@ mod tests {
     #[test]
     fn strips_html_tags() {
         assert_eq!(strip_tags("<details><summary>More</summary> info</details>"), "More info");
+    }
+
+    #[test]
+    fn incremental_markdown_split_preserves_fences_and_skips_ref_links() {
+        let intro = format!(
+            "Intro paragraph {}\n\n```rust\nfn main() {{}}\n```\n\n",
+            "word ".repeat(220)
+        );
+        let growing = format!("{intro}Streaming tail paragraph");
+        let (prefix, tail) = super::split_completed_markdown_prefix(&growing)
+            .expect("should split before streaming tail");
+        assert!(prefix.ends_with("```"));
+        assert_eq!(tail, "Streaming tail paragraph");
+
+        // Unclosed code fence must not split inside the fence.
+        let unclosed = format!(
+            "Intro {}\n\n```rust\nlet x = 1;\n\nlet y = 2;",
+            "word ".repeat(220)
+        );
+        let (prefix2, tail2) = super::split_completed_markdown_prefix(&unclosed)
+            .expect("should split before the unclosed fence, not inside it");
+        assert!(!tail2.starts_with("let y"));
+        assert!(!prefix2.contains("let x = 1;"));
+
+        // Reference-style link definitions disable splitting so link resolution stays intact.
+        let with_ref = format!(
+            "{}\n\n[doc]: https://example.com\n\nSee [doc].",
+            "word ".repeat(220)
+        );
+        assert!(super::split_completed_markdown_prefix(&with_ref).is_none());
     }
 }

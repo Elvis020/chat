@@ -4,7 +4,7 @@ use gpui_component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, M
 use std::sync::OnceLock;
 
 static PROTOTYPE_COMMAND: OnceLock<(String, String)> = OnceLock::new();
-static FLOW_COMMANDS: OnceLock<[(String, String); 5]> = OnceLock::new();
+static FLOW_COMMANDS: OnceLock<[(String, String); 7]> = OnceLock::new();
 
 fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
     if super::composer_keys::is_shell_input(text) {
@@ -76,6 +76,14 @@ impl Workspace {
                     "race".into(),
                     "Race two candidate implementations in isolated git worktrees".into(),
                 ),
+                (
+                    "review".into(),
+                    "Run an adversarial review of current changes and fix defects".into(),
+                ),
+                (
+                    "review-parallel".into(),
+                    "Fan out 3 parallel fast-model reviewers and merge fixes".into(),
+                ),
             ]
         });
         self.current_thread()
@@ -88,6 +96,8 @@ impl Workspace {
                     && name != "purge"
                     && name != "scout"
                     && name != "race"
+                    && name != "review"
+                    && name != "review-parallel"
             })
             .chain(std::iter::once(prototype))
             .chain(flows.iter())
