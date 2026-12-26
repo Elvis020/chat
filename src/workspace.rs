@@ -174,6 +174,13 @@ actions!(
     ]
 );
 
+struct ParallelReviewState {
+    project: usize,
+    origin_thread_id: usize,
+    focus: Option<String>,
+    slots: Vec<(crate::pipeline::ReviewAxis, usize, bool)>,
+}
+
 struct WorktreeRaceState {
     project: usize,
     origin_thread_id: usize,
@@ -828,6 +835,14 @@ pub struct Workspace {
     pending_surgeon: HashMap<usize, String>,
     /// Active Worktree A/B Race state.
     pending_race: Option<WorktreeRaceState>,
+    /// Active 3-axis parallel cold review fan-out state.
+    pending_parallel_review: Option<ParallelReviewState>,
+    /// Cached 7-day effectiveness telemetry per project root so `render()` never blocks on SQLite.
+    effectiveness_cache: HashMap<String, crate::store::EffectivenessSummary>,
+    /// Project roots currently refreshing `effectiveness_cache` in the background.
+    effectiveness_loading: HashSet<String>,
+    /// Directory roots currently being listed in the background for the Files view.
+    listings_loading: HashSet<PathBuf>,
     /// A project's commit message and thread search, kept while it isn't showing.
     project_inputs: HashMap<usize, (String, String)>,
     restore_project_inputs: bool,
@@ -1313,6 +1328,10 @@ impl Workspace {
             pending_surgical_preflight: HashMap::new(),
             pending_surgeon: HashMap::new(),
             pending_race: None,
+            pending_parallel_review: None,
+            effectiveness_cache: HashMap::new(),
+            effectiveness_loading: HashSet::new(),
+            listings_loading: HashSet::new(),
             project_inputs: HashMap::new(),
             restore_project_inputs: false,
             mention_index: None,
@@ -1384,6 +1403,27 @@ impl Workspace {
         if workspace.archive_limit_reached_threads() {
             workspace.save_soon(cx);
         }
+        if workspace.auto_delete_expired_threads(window, cx) {
+            workspace.save_soon(cx);
+        }
+        #[cfg(not(test))]
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(300)).await;
+                let keep_going = cx.update(|window, app| {
+                    this.update(app, |s, cx| {
+                        if s.auto_delete_expired_threads(window, cx) {
+                            s.save_soon(cx);
+                            cx.notify();
+                        }
+                    })
+                });
+                if !matches!(keep_going, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        })
+        .detach();
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, cx| {
             s.finish_voice(cx);
@@ -2884,6 +2924,64 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn delete_thread(
+        &mut self,
+        proj_idx: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let exists = self
+            .projects
+            .get(proj_idx)
+            .is_some_and(|p| p.threads.iter().any(|t| t.id == id));
+        if !exists {
+            return;
+        }
+        self.remove_thread_state(proj_idx, id, window, cx);
+        if self.thread_delete_armed == Some(id) {
+            self.thread_delete_armed = None;
+        }
+        self.archived_clear_armed = false;
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub(super) fn auto_delete_expired_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.auto_delete_expired_threads_at(crate::model::now_ms(), window, cx)
+    }
+
+    pub(super) fn auto_delete_expired_threads_at(
+        &mut self,
+        now_ms: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const ONE_DAY_MS: i64 = 86_400_000;
+        let mut expired = Vec::new();
+        for (proj_idx, project) in self.projects.iter().enumerate() {
+            for thread in &project.threads {
+                if thread.is_pinned() || thread.is_active() || !thread.queued.is_empty() {
+                    continue;
+                }
+                let Some(last_at) = thread.last_active_at(now_ms) else {
+                    continue;
+                };
+                if now_ms.saturating_sub(last_at) > ONE_DAY_MS {
+                    expired.push((proj_idx, thread.id));
+                }
+            }
+        }
+        if expired.is_empty() {
+            return false;
+        }
+        for (proj_idx, id) in expired {
+            self.remove_thread_state(proj_idx, id, window, cx);
+        }
+        self.archived_clear_armed = false;
+        true
+    }
+
     pub(super) fn archive_limit_reached_threads(&mut self) -> bool {
         let token_cap = self.settings.effective_auto_handoff_tokens();
         let now = crate::model::now_ms();
@@ -2975,10 +3073,7 @@ impl Workspace {
         if !is_archived {
             return;
         }
-        self.remove_thread_state(proj_idx, id, window, cx);
-        self.archived_clear_armed = false;
-        self.save_soon(cx);
-        cx.notify();
+        self.delete_thread(proj_idx, id, window, cx);
     }
 
     pub(super) fn clear_archived_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3803,7 +3898,14 @@ impl Workspace {
         let generation = self.session_generation;
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
-        let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &active_roots));
+        let tool = crate::worktree_tool::socket().map(|s| {
+            crate::worktree_tool::args_with_options(
+                s,
+                t.id,
+                &active_roots,
+                self.settings.codebase_indexer_enabled(),
+            )
+        });
         let (commands, mut events, run) = agent::connect(
             spec,
             cwd,
@@ -4477,6 +4579,7 @@ impl Workspace {
                             s.save_soon(cx);
                             cx.notify();
                         }
+                        s.invalidate_effectiveness_cache(cx);
                         if let Some(touched) = verify_files {
                             s.run_shadow_verifier_for_thread(id, touched, cx);
                         }
@@ -6093,6 +6196,37 @@ impl Workspace {
             return;
         }
         if !steer_now
+            && (trimmed_cmd == "/review-parallel" || trimmed_cmd.starts_with("/review-parallel "))
+        {
+            let focus = trimmed_cmd
+                .strip_prefix("/review-parallel")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            self.clear_composer_after_command(window, cx);
+            self.start_parallel_review(focus, cx);
+            return;
+        }
+        if !steer_now
+            && (trimmed_cmd == "/review" || trimmed_cmd.starts_with("/review "))
+        {
+            let raw_arg = trimmed_cmd.strip_prefix("/review").map(str::trim).unwrap_or("");
+            if raw_arg == "--parallel" || raw_arg.starts_with("--parallel ") {
+                let focus = raw_arg
+                    .strip_prefix("--parallel")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.clear_composer_after_command(window, cx);
+                self.start_parallel_review(focus, cx);
+                return;
+            }
+            let focus = (!raw_arg.is_empty()).then(|| raw_arg.to_owned());
+            self.clear_composer_after_command(window, cx);
+            self.start_adversarial_review(focus, cx);
+            return;
+        }
+        if !steer_now
             && let Some(goal) = trimmed_cmd
                 .strip_prefix("/race ")
                 .map(str::trim)
@@ -6637,6 +6771,165 @@ impl Workspace {
         self.send_prompt_on_thread(project, index, format!("Scout: {goal}"), scout_prompt, cx);
     }
 
+    fn invalidate_effectiveness_cache(&mut self, cx: &mut Context<Self>) {
+        if let Some(root_ref) = self.current_project().path.as_ref() {
+            let key = root_ref.to_string_lossy().into_owned();
+            self.effectiveness_cache.remove(&key);
+            self.effectiveness_loading.remove(&key);
+            self.refresh_effectiveness_summary(key, cx);
+        }
+    }
+
+    fn refresh_effectiveness_summary(&mut self, root_key: String, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            if let Some(store) = &self.store {
+                let eff = store.effectiveness_summary(Some(&root_key), 7);
+                self.effectiveness_cache.insert(root_key, eff);
+            }
+            return;
+        }
+        let Some(db_path) = self.store.as_ref().map(|s| s.path().to_path_buf()) else {
+            return;
+        };
+        if !self.effectiveness_loading.insert(root_key.clone()) {
+            return;
+        }
+        let query_key = root_key.clone();
+        cx.spawn(async move |this, cx| {
+            let eff = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::store::effectiveness_summary_from_db(&db_path, Some(&query_key), 7)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.effectiveness_loading.remove(&root_key);
+                s.effectiveness_cache.insert(root_key, eff);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_adversarial_review(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
+        let (project, index) = (self.project, self.thread);
+        let Some(thread) = self.current_thread() else {
+            return;
+        };
+        if thread.state.busy() {
+            if let Some(t) = self.current_thread_mut() {
+                t.blocks.push(Block::Notice(
+                    "Wait for the current turn to finish before running /review.".to_string(),
+                ));
+                t.invalidate_transcript();
+            }
+            cx.notify();
+            return;
+        }
+        let root = resolve_active_roots(self.current_project().roots(), Some(&thread.worktrees))
+            .into_iter()
+            .next();
+        let prompt = crate::pipeline::build_review_prompt(
+            focus.as_deref(),
+            root.as_deref(),
+            self.settings.codebase_indexer_enabled(),
+        );
+        let label = match &focus {
+            Some(f) => format!("Review: {f}"),
+            None => "Review current changes".to_string(),
+        };
+        self.send_prompt_on_thread(project, index, label, prompt, cx);
+    }
+
+    fn start_parallel_review(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
+        let project = self.project;
+        let Some(origin) = self.current_thread() else {
+            return;
+        };
+        if origin.state.busy() {
+            if let Some(t) = self.current_thread_mut() {
+                t.blocks.push(Block::Notice(
+                    "Wait for the current turn to finish before running /review-parallel.".to_string(),
+                ));
+                t.invalidate_transcript();
+            }
+            cx.notify();
+            return;
+        }
+        let origin_thread_id = origin.id;
+        let agent = origin.agent;
+        let disabled_skills = origin.disabled_skills.clone();
+        let worktrees = origin.worktrees.clone();
+        let base_picks = origin.current_picks();
+        let (fast_picks, fast_label) =
+            crate::pipeline::fast_model_picks_for(&origin.settings, &base_picks);
+        let root = resolve_active_roots(self.current_project().roots(), Some(&worktrees))
+            .into_iter()
+            .next();
+        let indexer_enabled = self.settings.codebase_indexer_enabled();
+
+        let mut slots = Vec::with_capacity(crate::pipeline::ReviewAxis::ALL.len());
+        for axis in crate::pipeline::ReviewAxis::ALL {
+            let idx = self.prepare_fresh_thread(
+                project,
+                agent,
+                disabled_skills.clone(),
+                Some(fast_picks.clone()),
+                false,
+                cx,
+            );
+            let child = &mut self.projects[project].threads[idx];
+            child.worktrees = worktrees.clone();
+            let child_id = child.id;
+            slots.push((axis, child_id, false));
+        }
+
+        if let Some(origin_mut) = self
+            .projects
+            .get_mut(project)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.id == origin_thread_id))
+        {
+            let tier = fast_label
+                .as_deref()
+                .map(|m| format!(" on {m}"))
+                .unwrap_or_default();
+            origin_mut.blocks.push(Block::Notice(format!(
+                "Started 3-axis parallel cold review{tier} (Logic, Architecture, UI/Tests)…"
+            )));
+            origin_mut.invalidate_transcript();
+        }
+
+        self.pending_parallel_review = Some(ParallelReviewState {
+            project,
+            origin_thread_id,
+            focus: focus.clone(),
+            slots: slots.clone(),
+        });
+
+        for (axis, child_id, _) in slots {
+            if let Some(pos) = self.projects[project]
+                .threads
+                .iter()
+                .position(|t| t.id == child_id)
+            {
+                let prompt = crate::pipeline::build_parallel_review_axis_prompt(
+                    axis,
+                    focus.as_deref(),
+                    root.as_deref(),
+                    indexer_enabled,
+                );
+                self.send_prompt_on_thread(
+                    project,
+                    pos,
+                    format!("Review ({})", axis.label()),
+                    prompt,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
     fn start_worktree_race(&mut self, goal: String, cx: &mut Context<Self>) {
         let project = self.project;
         let Some(origin) = self.current_thread() else {
@@ -6816,6 +7109,51 @@ impl Workspace {
         };
         if race_ready && let Some(race) = self.pending_race.take() {
             self.finish_worktree_race(race, cx);
+        }
+
+        let parallel_review_ready = if let Some(review) = self.pending_parallel_review.as_mut() {
+            for (_, child_id, done) in &mut review.slots {
+                if *child_id == thread_id {
+                    *done = true;
+                }
+            }
+            review.slots.iter().all(|(_, _, done)| *done)
+        } else {
+            false
+        };
+        if parallel_review_ready && let Some(review) = self.pending_parallel_review.take() {
+            let mut reports = Vec::with_capacity(review.slots.len());
+            for (axis, child_id, _) in &review.slots {
+                let reply = self
+                    .projects
+                    .get(review.project)
+                    .and_then(|p| p.threads.iter().find(|t| t.id == *child_id))
+                    .and_then(|t| {
+                        t.blocks.iter().rev().find_map(|b| match b {
+                            Block::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| "No findings.".to_string());
+                reports.push((*axis, reply));
+            }
+            if let Some(origin_idx) = self
+                .projects
+                .get(review.project)
+                .and_then(|p| p.threads.iter().position(|t| t.id == review.origin_thread_id))
+            {
+                let synthesis = crate::pipeline::build_parallel_review_synthesis_prompt(
+                    review.focus.as_deref(),
+                    &reports,
+                );
+                self.send_prompt_on_thread(
+                    review.project,
+                    origin_idx,
+                    "Apply parallel review fixes".to_string(),
+                    synthesis,
+                    cx,
+                );
+            }
         }
     }
 
@@ -8152,12 +8490,35 @@ impl Render for Workspace {
             let root = self.current_project().path.clone();
             self.skills.insert(root.clone(), discover_skills(root.as_deref()));
         }
-        // The Files page lists the project root as soon as it is first shown.
+        // The Files page lists the project root asynchronously on first show so `render()` never blocks on disk I/O.
         if let Some(root_ref) = self.current_project().path.as_ref()
             && !self.listings.contains_key(root_ref)
         {
             let root = root_ref.clone();
-            self.listings.insert(root.clone(), list(&root, false));
+            if cfg!(test) {
+                self.listings.insert(root.clone(), list(&root, false));
+            } else if self.listings_loading.insert(root.clone()) {
+                let root_bg = root.clone();
+                cx.spawn(async move |this, cx| {
+                    let entries = cx
+                        .background_executor()
+                        .spawn(async move { list(&root_bg, false) })
+                        .await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.listings_loading.remove(&root);
+                        s.listings.insert(root, entries);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        // Warm cached effectiveness telemetry asynchronously off the UI thread.
+        if let Some(root_ref) = self.current_project().path.as_ref() {
+            let root_key = root_ref.to_string_lossy().into_owned();
+            if !self.effectiveness_cache.contains_key(&root_key) {
+                self.refresh_effectiveness_summary(root_key, cx);
+            }
         }
         let colors = palette(cx);
         let show_tabs = self.tabs.len() > 1

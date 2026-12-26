@@ -4484,3 +4484,75 @@ fn app_restart_reopens_last_active_thread(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+#[gpui::test]
+fn delete_any_thread_and_auto_delete_expired_threads(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("chat-e2e-del-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let project = base.join("demo");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = std::fs::canonicalize(&project).unwrap();
+    let config = config_for(&base, &project);
+    let mut d = boot(cx, &config);
+    d.settle();
+
+    let (old_id, recent_id, pinned_old_id, blank_id) = (101, 102, 103, 104);
+    d.act(|s, cx| {
+        let proj = s.project;
+        s.projects[proj].threads.clear();
+
+        let mut old = crate::model::Thread::new(old_id, 0);
+        old.title = "Old Thread".into();
+        old.created_at = Some(1_000_000);
+        old.active_at = Some(1_000_000);
+
+        let mut recent = crate::model::Thread::new(recent_id, 0);
+        recent.title = "Recent Thread".into();
+        recent.created_at = Some(90_000_000);
+        recent.active_at = Some(90_000_000);
+
+        let mut pinned_old = crate::model::Thread::new(pinned_old_id, 0);
+        pinned_old.title = "Pinned Old".into();
+        pinned_old.created_at = Some(1_000_000);
+        pinned_old.active_at = Some(1_000_000);
+        pinned_old.pinned_at = Some(2_000_000);
+
+        let mut blank = crate::model::Thread::new(blank_id, 0);
+        blank.title = "New thread".into();
+
+        s.projects[proj].threads.extend([old, recent, pinned_old, blank]);
+        s.thread = 0;
+        cx.notify();
+    });
+
+    // Auto-delete at now = 100_000_000: threads older than 86_400_000 ms (cutoff 13_600_000) are deleted,
+    // except pinned and blank threads.
+    let ws = d.ws.clone();
+    let changed = d
+        .cx
+        .update(|window, cx| ws.update(cx, |s, cx| s.auto_delete_expired_threads_at(100_000_000, window, cx)));
+    assert!(changed, "expected old unpinned thread to be auto-deleted");
+    d.settle();
+
+    let remaining: Vec<usize> = d.read(|s| s.projects[s.project].threads.iter().map(|t| t.id).collect());
+    assert!(!remaining.contains(&old_id), "old unpinned thread should be auto-deleted");
+    assert!(remaining.contains(&recent_id), "recent thread should be kept");
+    assert!(remaining.contains(&pinned_old_id), "pinned old thread should be kept");
+    assert!(remaining.contains(&blank_id), "blank thread without timestamp should be kept");
+
+    // Manual delete works on any non-archived, non-blank thread.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            let proj = s.project;
+            s.delete_thread(proj, recent_id, window, cx);
+        });
+    });
+    d.settle();
+
+    let remaining_after: Vec<usize> = d.read(|s| s.projects[s.project].threads.iter().map(|t| t.id).collect());
+    assert!(!remaining_after.contains(&recent_id), "manually deleted thread should be removed");
+
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}

@@ -36,3 +36,31 @@
 **Why (inferred):** `src/canvas/prototype.md` explicitly states native simulator builds are "slow, and HTML can look native", and `src/canvas.rs` notes flow arrows and Play mode read the same links so they cannot disagree.
 **Tradeoffs:** Prototypes are static HTML/CSS/JS approximations rather than live native views.
 **Alternatives considered:** Native Xcode/SwiftUI/Android Studio simulator screenshots (rejected in `src/canvas/prototype.md`).
+
+## Single-Meta-Tool MCP Proxy (`--mcp-proxy`) & Disk-Backed Spill Firewall
+**Date:** 2026-12-14
+**Why:** Keep external MCP tool schemas and >8 KiB tool responses out of the agent's context window by exposing only `discover_tools` / `call_tool` and spilling oversized payloads to disk behind `read_spill` handles.
+**Why (inferred):** `src/mcp_proxy.rs` and `src/spill_firewall.rs` headers state downstream tool schemas and oversized responses bloat the context window; introduced in commit `f723ea3` ("feat(agent): add spill firewall, MCP proxy, codebase query, and surgical context pack").
+**Tradeoffs:** Adds an extra discovery round-trip before calling downstream external MCP tools and requires maintaining local spill files.
+**Alternatives considered:** — not determinable from git history
+
+## Bundled On-Device Voice Helper (`chat-voice`) + Optional Handy Metal STT Worker
+**Date:** 2026-12-16
+**Why:** Run dictation entirely on-device without cloud STT dependencies or linking Swift frameworks directly into the Rust binary, while reusing `chat-voice --pcm` audio capture to feed Handy's headless `--transcribe-worker` (two-stage Parakeet preview + Qwen3-ASR refine).
+**Why (inferred):** Commit `8f9abe3` ("feat(voice): dictate prompts into the composer") notes `chat-voice` runs Apple's on-device `SpeechAnalyzer` (macOS 26) only while dictating and is skipped if `swiftc` is absent; `src/voice/handy.rs` notes `--transcribe-worker` skips Tauri/single-instance locks and stays warm across recordings (commit `8a00760`, `3e27a33`).
+**Tradeoffs:** Requires building and bundling a separate macOS Swift binary (`scripts/build-voice.sh`) and managing subprocess/pipe lifecycles.
+**Alternatives considered:** — not determinable from git history
+
+## Vendor GPUI 0.2.2 (`vendor/gpui`) via `[patch.crates-io]` for Frosted-Glass Backdrop Blur
+**Date:** 2026-12-22
+**Why:** Enable `MPSImageGaussianBlur` macOS Metal backdrop blur across GPUI panels and support a `gpui/runtime_shaders` build fallback when Xcode's Metal Toolchain is unavailable.
+**Why (inferred):** `Cargo.toml` and `vendor/gpui/NOTICE` document the Monocode-adapted frosted-glass Metal renderer patch (`1ae6f86`), and `scripts/build-app.sh` documents the runtime-shader fallback when `xcrun --sdk macosx metal` is missing.
+**Tradeoffs:** Must carry and forward-port local Metal renderer patches whenever upgrading upstream `gpui`.
+**Alternatives considered:** — not determinable from git history
+
+## Native Rust SQLite Index (`index.db`) with `#IR1` Machine IR & Byte/AST Slicing
+**Date:** 2026-12-24
+**Why:** Serve incremental FTS5/BM25/PageRank indexing, compact `#IR1` machine IR, O(1) `slice_bytes` / `ast_slice`, `review_context`, and `access_log` telemetry natively inside `chat --worktree-tool` with zero Python runtime dependency and prompt-cache-friendly frozen/volatile guidance splits.
+**Why (inferred):** Commits `37e2c0b` ("add incremental sync_index_db, #IR1 export, byte slicing, log distillation, and L2P pruning"), `8e1542c` ("expose get_machine_ir/slice_bytes and distill shadow verifier logs"), and `e1e1faf` ("add effectiveness summary query and Codebase Index readout").
+**Tradeoffs:** Duplicates indexing/IR logic in Rust (`src/codebase_index.rs`, `src/worktree_tool.rs`) alongside skill helper scripts.
+**Alternatives considered:** — not determinable from git history

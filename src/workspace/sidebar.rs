@@ -786,23 +786,18 @@ impl Workspace {
                         }),
                 ));
             }
-            if archived {
+            {
                 let del = weak.clone();
                 entries.push(crate::menu::Entry::Item(
-                    crate::menu::Item::new("Delete thread")
-                        .icon(IconName::Delete)
-                        .on_click(move |window, cx| {
-                            let _ = del.update(cx, |s, cx| s.delete_archived_thread(proj_idx, thread_id, window, cx));
-                        }),
-                ));
-            } else if deletable {
-                let del = weak.clone();
-                entries.push(crate::menu::Entry::Item(
-                    crate::menu::Item::new("Delete new thread")
-                        .icon(IconName::Delete)
-                        .on_click(move |window, cx| {
-                            let _ = del.update(cx, |s, cx| s.delete_unused_thread(thread_id, window, cx));
-                        }),
+                    crate::menu::Item::new(if deletable && !archived {
+                        "Delete new thread"
+                    } else {
+                        "Delete thread"
+                    })
+                    .icon(IconName::Delete)
+                    .on_click(move |window, cx| {
+                        let _ = del.update(cx, |s, cx| s.delete_thread(proj_idx, thread_id, window, cx));
+                    }),
                 ));
             }
             entries
