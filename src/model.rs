@@ -233,12 +233,41 @@ pub struct TurnRecord {
     pub context_used: Option<u64>,
 }
 
+/// Return the canonical telemetry key for a tool call. Recognizes native
+/// codebase-indexer MCP tools by title so `turn_tools` and the effectiveness
+/// summary can track indexed vs raw discovery ratios accurately.
+pub fn tally_tool_key(tool: &ToolCall) -> &'static str {
+    const INDEXED_TOOLS: [&str; 6] = [
+        "query_codebase",
+        "ast_slice",
+        "query_index_sql",
+        "get_machine_ir",
+        "slice_bytes",
+        "review_context",
+    ];
+    let lower = tool.title.to_ascii_lowercase();
+    for name in INDEXED_TOOLS {
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(name) {
+            let idx = start + rel;
+            let end = idx + name.len();
+            let left_ok = idx == 0 || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return name;
+            }
+            start = idx + 1;
+        }
+    }
+    kind_name(tool.kind)
+}
+
 /// Count what a turn's blocks did into `record`: tool calls by kind, the
 /// lines and files its finished edits changed, and permission answers.
 pub fn tally(turn: &[Block], record: &mut TurnRecord) {
-    let kind_of = |id: &str| {
+    let key_of = |id: &str| {
         turn.iter().find_map(|b| match b {
-            Block::Tool(t) if t.id == id => Some(t.kind),
+            Block::Tool(t) if t.id == id => Some(tally_tool_key(t)),
             _ => None,
         })
     };
@@ -254,7 +283,7 @@ pub fn tally(turn: &[Block], record: &mut TurnRecord) {
     for block in turn {
         match block {
             Block::Tool(t) => {
-                bump(kind_name(t.kind), 1, 0);
+                bump(tally_tool_key(t), 1, 0);
                 if t.status == Status::Done {
                     for d in &t.diffs {
                         let (a, r) = count(d.old.as_deref().unwrap_or(""), &d.new);
@@ -271,8 +300,8 @@ pub fn tally(turn: &[Block], record: &mut TurnRecord) {
                 Some(false) => {
                     denied += 1;
                     // Permissions saved before they named their call can't say which tool.
-                    if let Some(kind) = kind_of(&p.tool) {
-                        bump(kind_name(kind), 0, 1);
+                    if let Some(key) = key_of(&p.tool) {
+                        bump(key, 0, 1);
                     }
                 }
                 None => {}
@@ -6335,6 +6364,83 @@ mod tests {
             },
         });
         assert_eq!(t.tool_kind("1"), Some(Kind::Edit));
+    }
+
+    #[test]
+    fn tally_records_canonical_indexed_mcp_tool_names() {
+        let blocks = vec![
+            Block::Tool(ToolCall {
+                id: "t1".into(),
+                title: "mcp_chat_query_codebase".into(),
+                kind: Kind::Other,
+                status: Status::Done,
+                diffs: Vec::new(),
+                output: String::new(),
+                locations: Vec::new(),
+            }),
+            Block::Tool(ToolCall {
+                id: "t2".into(),
+                title: "chat/get_machine_ir".into(),
+                kind: Kind::Other,
+                status: Status::Done,
+                diffs: Vec::new(),
+                output: String::new(),
+                locations: Vec::new(),
+            }),
+            Block::Tool(ToolCall {
+                id: "t3".into(),
+                title: "slice_bytes src/lib.rs".into(),
+                kind: Kind::Read,
+                status: Status::Done,
+                diffs: Vec::new(),
+                output: String::new(),
+                locations: Vec::new(),
+            }),
+            Block::Tool(ToolCall {
+                id: "t4".into(),
+                title: "mcp_chat_review_context".into(),
+                kind: Kind::Other,
+                status: Status::Done,
+                diffs: Vec::new(),
+                output: String::new(),
+                locations: Vec::new(),
+            }),
+            Block::Tool(ToolCall {
+                id: "t5".into(),
+                title: "Read src/main.rs".into(),
+                kind: Kind::Read,
+                status: Status::Done,
+                diffs: Vec::new(),
+                output: String::new(),
+                locations: Vec::new(),
+            }),
+        ];
+        let mut rec = TurnRecord {
+            started_at: 0,
+            ended_at: 1000,
+            tokens: crate::agent::Tokens::default(),
+            models: Vec::new(),
+            cost: 0.0,
+            currency: Some("USD".into()),
+            tools: Vec::new(),
+            adds: 0,
+            dels: 0,
+            files: 0,
+            allowed: 0,
+            denied: 0,
+            stop: "finished",
+            rebuilt: false,
+            context_used: None,
+        };
+        tally(&blocks, &mut rec);
+        let map: std::collections::HashMap<&str, u32> =
+            rec.tools.iter().map(|(k, c, _)| (k.as_str(), *c)).collect();
+        assert_eq!(map.get("query_codebase"), Some(&1));
+        assert_eq!(map.get("get_machine_ir"), Some(&1));
+        assert_eq!(map.get("slice_bytes"), Some(&1));
+        assert_eq!(map.get("review_context"), Some(&1));
+        assert_eq!(map.get("Read"), Some(&1));
+        assert_eq!(map.get("Other"), None);
     }
 }
 

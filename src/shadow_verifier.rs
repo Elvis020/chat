@@ -38,10 +38,12 @@ pub struct ShadowVerifyResult {
 }
 
 const CARGO_ARGS: &[&str] = &["check", "--offline", "--quiet"];
+const LOCAL_TSC_ARGS: &[&str] = &["--noEmit"];
 const TSC_ARGS: &[&str] = &["--no-install", "tsc", "--noEmit"];
 const GO_ARGS: &[&str] = &["vet", "./..."];
 
 /// Detect the fastest non-destructive project check command for `root`.
+/// Prefers local `./node_modules/.bin/tsc` directly over `npx` to avoid ~400ms wrapper startup.
 pub fn detect_fast_check_command(
     root: &Path,
 ) -> Option<(&'static str, &'static [&'static str])> {
@@ -49,6 +51,9 @@ pub fn detect_fast_check_command(
         return Some(("cargo", CARGO_ARGS));
     }
     if root.join("tsconfig.json").is_file() {
+        if root.join("node_modules/.bin/tsc").is_file() {
+            return Some(("./node_modules/.bin/tsc", LOCAL_TSC_ARGS));
+        }
         return Some(("npx", TSC_ARGS));
     }
     if root.join("go.mod").is_file() {
